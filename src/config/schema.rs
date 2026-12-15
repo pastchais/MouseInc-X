@@ -1,0 +1,935 @@
+use crate::modules::ModuleId;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup_pending: bool,
+    pub modules: BTreeMap<ModuleId, bool>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub uninstalled: BTreeSet<ModuleId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<Extension>,
+    pub pointer: PointerConfig,
+    pub radial: RadialConfig,
+    #[serde(default)]
+    pub gesture: GestureConfig,
+    #[serde(default)]
+    pub hotkeys: HotkeysConfig,
+    #[serde(default)]
+    pub wheel_edge: WheelEdgeConfig,
+    #[serde(default)]
+    pub hot_corner: HotCornerConfig,
+    #[serde(default)]
+    pub window_enhance: WindowEnhanceConfig,
+    #[serde(default)]
+    pub clipboard: ClipboardConfig,
+    #[serde(default)]
+    pub theme: ThemeConfig,
+    #[serde(default)]
+    pub agent: AgentConfig,
+    #[serde(default)]
+    pub app_profiles: BTreeMap<String, AppPolicy>,
+}
+
+pub const MAX_EXTENSIONS: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Extension {
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    pub actions: Vec<Action>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemePreset {
+    #[default]
+    Graphite,
+    Tactile,
+    Fluent,
+}
+
+impl ThemePreset {
+    #[cfg(any(feature = "settings-ui", test))]
+    pub const ALL: [Self; 3] = [Self::Graphite, Self::Tactile, Self::Fluent];
+
+    #[cfg(any(feature = "settings-ui", test))]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Graphite => "石墨",
+            Self::Tactile => "暖橙",
+            Self::Fluent => "清透蓝",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemeAppearance {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+#[cfg(feature = "settings-ui")]
+impl ThemeAppearance {
+    pub const ALL: [Self; 3] = [Self::System, Self::Dark, Self::Light];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Dark => "深色",
+            Self::Light => "浅色",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThemeConfig {
+    pub preset: ThemePreset,
+    pub appearance: ThemeAppearance,
+    pub sync_overlays: bool,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            preset: ThemePreset::Graphite,
+            appearance: ThemeAppearance::System,
+            sync_overlays: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentConfig {
+    pub mcp_enabled: bool,
+    pub strict_background_only: bool,
+    pub allow_window_control: bool,
+    pub allow_app_launch: bool,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            mcp_enabled: true,
+            strict_background_only: true,
+            allow_window_control: true,
+            allow_app_launch: true,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppPolicy {
+    pub modules: BTreeMap<ModuleId, bool>,
+    pub profile_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub enum Style {
+    MagnifyCursor,
+    HaloRing,
+    MagnifyWithHalo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerSensitivityPreset {
+    Calm,
+    Balanced,
+    Sensitive,
+}
+
+impl PointerSensitivityPreset {
+    pub const ALL: [Self; 3] = [Self::Calm, Self::Balanced, Self::Sensitive];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Calm => "沉稳",
+            Self::Balanced => "均衡",
+            Self::Sensitive => "高灵敏",
+        }
+    }
+
+    #[cfg(feature = "settings-ui")]
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Calm => "大幅快甩或摇动 3 次",
+            Self::Balanced => "快甩或摇动 2 次",
+            Self::Sensitive => "轻甩即可放大",
+        }
+    }
+
+    pub fn apply(self, p: &mut PointerConfig) {
+        match self {
+            Self::Calm => {
+                p.fast_move_ratio = 0.48;
+                p.window_ms = 95;
+                p.shake_window_ms = 340;
+                p.shake_min_reversals = 4;
+                p.shake_amplitude_ratio = 0.06;
+            }
+            Self::Balanced => {
+                p.fast_move_ratio = 0.36;
+                p.window_ms = 110;
+                p.shake_window_ms = 350;
+                p.shake_min_reversals = 3;
+                p.shake_amplitude_ratio = 0.05;
+            }
+            Self::Sensitive => {
+                p.fast_move_ratio = 0.24;
+                p.window_ms = 120;
+                p.shake_window_ms = 360;
+                p.shake_min_reversals = 3;
+                p.shake_amplitude_ratio = 0.04;
+            }
+        }
+    }
+
+    pub fn detect(p: &PointerConfig) -> Option<Self> {
+        let mut probe = PointerConfig::default();
+        Self::ALL.into_iter().find(|&preset| {
+            preset.apply(&mut probe);
+            (probe.fast_move_ratio - p.fast_move_ratio).abs() <= f64::EPSILON
+                && probe.window_ms == p.window_ms
+                && probe.shake_window_ms == p.shake_window_ms
+                && probe.shake_min_reversals == p.shake_min_reversals
+                && (probe.shake_amplitude_ratio - p.shake_amplitude_ratio).abs() <= f64::EPSILON
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PointerConfig {
+    pub fast_move_enabled: bool,
+    pub shake_enabled: bool,
+    pub window_ms: u64,
+    pub fast_move_ratio: f64,
+    pub shake_window_ms: u64,
+    pub shake_min_reversals: usize,
+    pub shake_amplitude_ratio: f64,
+    pub grow_ms: u64,
+    pub hold_ms: u64,
+    pub shrink_ms: u64,
+    pub max_scale: f32,
+    pub style: Style,
+    pub pause_in_fullscreen: bool,
+    pub excluded_apps: Vec<String>,
+}
+
+impl Default for PointerConfig {
+    fn default() -> Self {
+        Self {
+            fast_move_enabled: true,
+            shake_enabled: true,
+            window_ms: 95,
+            fast_move_ratio: 0.48,
+            shake_window_ms: 340,
+            shake_min_reversals: 4,
+            shake_amplitude_ratio: 0.06,
+            grow_ms: 80,
+            hold_ms: 350,
+            shrink_ms: 160,
+            max_scale: 2.5,
+            style: Style::MagnifyCursor,
+            pause_in_fullscreen: true,
+            excluded_apps: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Mode {
+    Auto,
+    HoldAndFlick,
+    TapAndClick,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RadialConfig {
+    pub hotkey: String,
+    pub mode: Mode,
+    #[serde(default)]
+    pub light_theme: bool,
+    pub pages: Vec<Page>,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, Vec<Page>>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Page {
+    pub name: String,
+    pub items: Vec<RadialItem>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum RadialItem {
+    Action {
+        label: String,
+        action: Action,
+    },
+    SubMenu {
+        label: String,
+        pages: Vec<Page>,
+    },
+    DynamicSubMenu {
+        label: String,
+        kind: DynamicMenuKind,
+    },
+    #[serde(skip)]
+    Window {
+        label: String,
+        hwnd: isize,
+        path: String,
+    },
+}
+
+impl RadialItem {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Action { label, .. }
+            | Self::SubMenu { label, .. }
+            | Self::DynamicSubMenu { label, .. }
+            | Self::Window { label, .. } => label,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Copy, Serialize, Deserialize)]
+pub enum DynamicMenuKind {
+    ActiveWindows,
+    ModuleToggles,
+    ClipboardHistory,
+}
+#[derive(Clone, Debug, PartialEq, Copy, Serialize, Deserialize)]
+pub enum WindowOp {
+    ToggleTopMost,
+    Minimize,
+    ToggleMaximize,
+    Close,
+    CloseSimilar,
+    MoveToNextMonitor,
+    CycleOpacity,
+    LocateExecutable,
+}
+#[derive(Clone, Debug, PartialEq, Copy, Serialize, Deserialize)]
+pub enum Internal {
+    ReloadConfig,
+    OpenConfigFile,
+    PauseAll,
+    TogglePointerStyle,
+    OpenSettings,
+    ExcludeCurrentApp,
+    Exit,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum Action {
+    LaunchOrSwitch {
+        path: String,
+        #[serde(default)]
+        args: String,
+        #[serde(default)]
+        working_dir: String,
+        #[serde(default)]
+        admin: bool,
+        #[serde(default = "yes")]
+        switch_if_running: bool,
+        #[serde(default)]
+        toggle_minimize: bool,
+        #[serde(default)]
+        process_name: Option<String>,
+    },
+    OpenUrl {
+        url: String,
+    },
+    SendKeys {
+        keys: String,
+    },
+    PasteSnippet {
+        text: String,
+    },
+    WindowOp {
+        op: WindowOp,
+    },
+    ToggleModule {
+        module: ModuleId,
+    },
+    RunCommand {
+        command: String,
+        #[serde(default)]
+        hidden: bool,
+    },
+    PostMessage {
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    },
+    LegacyUnsupported {
+        raw: Vec<Vec<String>>,
+        note: String,
+    },
+    Sequence {
+        steps: Vec<Action>,
+    },
+    Delay {
+        ms: u64,
+    },
+    Internal {
+        command: Internal,
+    },
+    #[serde(skip)]
+    Switch {
+        hwnd: isize,
+    },
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GestureConfig {
+    pub draw_trace: bool,
+    pub draw_result: bool,
+    pub trace_arrow: bool,
+    pub trace_width: f32,
+    pub trace_color: String,
+    pub fail_color: String,
+    pub random_color: bool,
+    pub font_size: f32,
+    pub sensitive: u8,
+    pub start_distance: u32,
+    pub timeout_ms: u64,
+    pub wheel_switch: bool,
+    pub pause_in_fullscreen: bool,
+    pub excluded_apps: Vec<String>,
+    pub templates: Vec<GestureTemplate>,
+    pub global_rules: Vec<GestureRule>,
+    pub app_groups: Vec<GestureAppGroup>,
+}
+impl Default for GestureConfig {
+    fn default() -> Self {
+        Self {
+            draw_trace: true,
+            draw_result: true,
+            trace_arrow: true,
+            trace_width: 3.,
+            trace_color: "#10B981".into(),
+            fail_color: "#94A3B8".into(),
+            random_color: false,
+            font_size: 22.,
+            sensitive: 50,
+            start_distance: 15,
+            timeout_ms: 1000,
+            wheel_switch: true,
+            pause_in_fullscreen: true,
+            excluded_apps: vec![],
+            templates: default_gesture_templates(),
+            global_rules: vec![],
+            app_groups: vec![],
+        }
+    }
+}
+
+fn default_gesture_templates() -> Vec<GestureTemplate> {
+    let presets: &[(&str, &[[f32; 2]])] = &[
+        ("UP", &[[0., 100.], [0., 0.]]),
+        ("DOWN", &[[0., 0.], [0., 100.]]),
+        ("LEFT", &[[100., 0.], [0., 0.]]),
+        ("RIGHT", &[[0., 0.], [100., 0.]]),
+        ("\\ UP", &[[100., 100.], [0., 0.]]),
+        ("\\ DOWN", &[[0., 0.], [100., 100.]]),
+        ("/ UP", &[[0., 100.], [100., 0.]]),
+        ("/ DOWN", &[[100., 0.], [0., 100.]]),
+        ("UP-DOWN", &[[40., 100.], [50., 0.], [60., 100.]]),
+        ("DOWN-UP", &[[40., 0.], [50., 100.], [60., 0.]]),
+        ("LEFT-RIGHT", &[[100., 40.], [0., 50.], [100., 60.]]),
+        ("RIGHT-LEFT", &[[0., 40.], [100., 50.], [0., 60.]]),
+        ("DOWN-RIGHT", &[[0., 0.], [0., 100.], [100., 100.]]),
+        ("DOWN-LEFT", &[[100., 0.], [100., 100.], [0., 100.]]),
+        ("UP-RIGHT", &[[0., 100.], [0., 0.], [100., 0.]]),
+        ("UP-LEFT", &[[100., 100.], [100., 0.], [0., 0.]]),
+    ];
+    presets
+        .iter()
+        .map(|(sign, points)| GestureTemplate {
+            sign: (*sign).into(),
+            points: points.to_vec(),
+        })
+        .collect()
+}
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GestureTemplate {
+    pub sign: String,
+    pub points: Vec<[f32; 2]>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GestureRule {
+    pub sign: String,
+    pub name: String,
+    pub valid: bool,
+    pub actions: Vec<Action>,
+}
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GestureAppGroup {
+    pub name: String,
+    pub match_apps: Vec<String>,
+    pub ignore_global: bool,
+    pub rules: Vec<GestureRule>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HotkeyRule {
+    pub name: String,
+    pub keys: String,
+    pub valid: bool,
+    pub actions: Vec<Action>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HotkeysConfig {
+    pub rules: Vec<HotkeyRule>,
+    pub pause_in_fullscreen: bool,
+    pub excluded_apps: Vec<String>,
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            rules: vec![
+                HotkeyRule {
+                    name: "定位当前程序".into(),
+                    keys: "Ctrl+Alt+E".into(),
+                    valid: true,
+                    actions: vec![Action::WindowOp {
+                        op: WindowOp::LocateExecutable,
+                    }],
+                },
+                HotkeyRule {
+                    name: "切换窗口置顶".into(),
+                    keys: "Ctrl+Alt+T".into(),
+                    valid: true,
+                    actions: vec![Action::WindowOp {
+                        op: WindowOp::ToggleTopMost,
+                    }],
+                },
+                HotkeyRule {
+                    name: "暂停恢复 MouseInc-X".into(),
+                    keys: "Ctrl+Alt+M".into(),
+                    valid: true,
+                    actions: vec![Action::Internal {
+                        command: Internal::PauseAll,
+                    }],
+                },
+            ],
+            pause_in_fullscreen: true,
+            excluded_apps: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EdgeBinding {
+    pub name: String,
+    pub valid: bool,
+    pub up_actions: Vec<Action>,
+    pub down_actions: Vec<Action>,
+    pub press_actions: Vec<Action>,
+}
+
+impl Default for EdgeBinding {
+    fn default() -> Self {
+        Self {
+            name: "未命名边缘".into(),
+            valid: false,
+            up_actions: vec![],
+            down_actions: vec![],
+            press_actions: vec![],
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WheelEdgeConfig {
+    pub left: EdgeBinding,
+    pub right: EdgeBinding,
+    pub top: EdgeBinding,
+    pub bottom: EdgeBinding,
+    pub edge_width_dp: u32,
+    pub pause_in_fullscreen: bool,
+    pub excluded_apps: Vec<String>,
+}
+
+impl Default for WheelEdgeConfig {
+    fn default() -> Self {
+        let keys = |k: &str| vec![Action::SendKeys { keys: k.into() }];
+        Self {
+            left: EdgeBinding {
+                name: "音量调节".into(),
+                valid: true,
+                up_actions: keys("VolumeUp"),
+                down_actions: keys("VolumeDown"),
+                press_actions: keys("VolumeMute"),
+            },
+            top: EdgeBinding {
+                name: "标签页切换".into(),
+                valid: true,
+                up_actions: keys("Ctrl+PgUp"),
+                down_actions: keys("Ctrl+PgDn"),
+                press_actions: vec![],
+            },
+            right: EdgeBinding {
+                name: "快速翻页".into(),
+                valid: false,
+                up_actions: keys("PgUp"),
+                down_actions: keys("PgDn"),
+                press_actions: vec![],
+            },
+            bottom: EdgeBinding {
+                name: "程序切换".into(),
+                valid: false,
+                up_actions: keys("Ctrl+Alt+Shift+Tab"),
+                down_actions: keys("Ctrl+Alt+Tab"),
+                press_actions: keys("Space"),
+            },
+            edge_width_dp: 8,
+            pause_in_fullscreen: true,
+            excluded_apps: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CornerBinding {
+    pub name: String,
+    pub valid: bool,
+    pub actions: Vec<Action>,
+}
+
+impl Default for CornerBinding {
+    fn default() -> Self {
+        Self {
+            name: "未命名触发角".into(),
+            valid: false,
+            actions: vec![],
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HotCornerConfig {
+    pub top_left: CornerBinding,
+    pub top_right: CornerBinding,
+    pub bottom_left: CornerBinding,
+    pub bottom_right: CornerBinding,
+    pub corner_size_dp: u32,
+    pub dwell_ms: u64,
+    pub cooldown_ms: u64,
+    pub pause_in_fullscreen: bool,
+    pub excluded_apps: Vec<String>,
+}
+
+impl Default for HotCornerConfig {
+    fn default() -> Self {
+        let keys = |k: &str| vec![Action::SendKeys { keys: k.into() }];
+        Self {
+            top_left: CornerBinding {
+                name: "切换任务视图".into(),
+                valid: true,
+                actions: keys("Win+Tab"),
+            },
+            top_right: CornerBinding {
+                name: "关闭当前程序".into(),
+                valid: false,
+                actions: keys("Alt+F4"),
+            },
+            bottom_left: CornerBinding {
+                name: "开始菜单".into(),
+                valid: true,
+                actions: keys("Win"),
+            },
+            bottom_right: CornerBinding {
+                name: "显示桌面".into(),
+                valid: true,
+                actions: keys("Win+D"),
+            },
+            corner_size_dp: 8,
+            dwell_ms: 180,
+            cooldown_ms: 800,
+            pause_in_fullscreen: true,
+            excluded_apps: vec![],
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WindowEnhanceConfig {
+    pub alt_drag: bool,
+    pub alt_resize: bool,
+    pub wheel_through: bool,
+    pub wheel_natural: bool,
+    pub pause_in_fullscreen: bool,
+    pub excluded_apps: Vec<String>,
+}
+
+impl Default for WindowEnhanceConfig {
+    fn default() -> Self {
+        Self {
+            alt_drag: true,
+            alt_resize: true,
+            wheel_through: false,
+            wheel_natural: false,
+            pause_in_fullscreen: true,
+            excluded_apps: vec![],
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClipboardConfig {
+    pub max_items: usize,
+    pub max_chars: usize,
+    pub excluded_apps: Vec<String>,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            max_items: 24,
+            max_chars: 16384,
+            excluded_apps: vec![
+                "KeePass.exe".into(),
+                "1Password.exe".into(),
+                "Bitwarden.exe".into(),
+            ],
+        }
+    }
+}
+fn yes() -> bool {
+    true
+}
+
+pub fn item(label: &str, action: Action) -> RadialItem {
+    RadialItem::Action {
+        label: label.into(),
+        action,
+    }
+}
+fn page(name: &str, items: Vec<RadialItem>) -> Page {
+    Page {
+        name: name.into(),
+        items,
+    }
+}
+fn submenu(label: &str, items: Vec<RadialItem>) -> RadialItem {
+    RadialItem::SubMenu {
+        label: label.into(),
+        pages: vec![page(label, items)],
+    }
+}
+pub fn launch(label: &str, path: &str) -> RadialItem {
+    item(
+        label,
+        Action::LaunchOrSwitch {
+            path: path.into(),
+            args: String::new(),
+            working_dir: String::new(),
+            admin: false,
+            switch_if_running: true,
+            toggle_minimize: true,
+            process_name: match path {
+                "wt.exe" => Some("WindowsTerminal.exe".into()),
+                "calc.exe" => Some("CalculatorApp.exe".into()),
+                _ => None,
+            },
+        },
+    )
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        use Internal::*;
+        use WindowOp::*;
+        let keys = |label, keys: &str| item(label, Action::SendKeys { keys: keys.into() });
+        let op = |label, op| item(label, Action::WindowOp { op });
+        let internal = |label, command| item(label, Action::Internal { command });
+        let main = page(
+            "灵控主盘",
+            vec![
+                op("窗口置顶", ToggleTopMost),
+                item(
+                    "搜选中文字",
+                    Action::OpenUrl {
+                        url: "https://www.bing.com/search?q=%selection%".into(),
+                    },
+                ),
+                keys("系统截图", "Win+Shift+S"),
+                submenu(
+                    "常用程序",
+                    vec![
+                        launch("终端", "wt.exe"),
+                        launch("记事本", "notepad.exe"),
+                        launch("计算器", "calc.exe"),
+                        launch("资源管理器", "explorer.exe"),
+                        launch("任务管理器", "taskmgr.exe"),
+                        op("定位程序", LocateExecutable),
+                    ],
+                ),
+                RadialItem::SubMenu {
+                    label: "窗口与系统".into(),
+                    pages: vec![
+                        page(
+                            "窗口与系统",
+                            vec![
+                                RadialItem::DynamicSubMenu {
+                                    label: "活跃窗口".into(),
+                                    kind: DynamicMenuKind::ActiveWindows,
+                                },
+                                op("跨屏移动", MoveToNextMonitor),
+                                op("窗口半透明", CycleOpacity),
+                                keys("静音切换", "VolumeMute"),
+                                keys("播放暂停", "MediaPlayPause"),
+                                op("最小化", Minimize),
+                            ],
+                        ),
+                        page(
+                            "效率扩展",
+                            vec![
+                                RadialItem::DynamicSubMenu {
+                                    label: "剪贴板历史".into(),
+                                    kind: DynamicMenuKind::ClipboardHistory,
+                                },
+                                RadialItem::DynamicSubMenu {
+                                    label: "模块开关".into(),
+                                    kind: DynamicMenuKind::ModuleToggles,
+                                },
+                                internal("设置中心", OpenSettings),
+                                op("关闭同类", CloseSimilar),
+                                internal("排除手势", ExcludeCurrentApp),
+                                op("最大化", ToggleMaximize),
+                            ],
+                        ),
+                    ],
+                },
+                submenu(
+                    "MouseInc-X",
+                    vec![
+                        item(
+                            "指针放大",
+                            Action::ToggleModule {
+                                module: ModuleId::PointerLocator,
+                            },
+                        ),
+                        internal("定位样式", TogglePointerStyle),
+                        internal("重载配置", ReloadConfig),
+                        internal("打开配置", OpenConfigFile),
+                        internal("暂停全部", PauseAll),
+                        internal("退出", Exit),
+                    ],
+                ),
+            ],
+        );
+        let edit = page(
+            "快捷编辑",
+            vec![
+                keys("复制", "Ctrl+C"),
+                keys("粘贴", "Ctrl+V"),
+                keys("撤销", "Ctrl+Z"),
+                keys("前进", "Alt+Right"),
+                keys("后退", "Alt+Left"),
+                item(
+                    "常用片段",
+                    Action::PasteSnippet {
+                        text: "收到，谢谢！".into(),
+                    },
+                ),
+            ],
+        );
+        let browser = page(
+            "浏览器",
+            vec![
+                keys("新建标签", "Ctrl+T"),
+                keys("恢复标签", "Ctrl+Shift+T"),
+                keys("关闭标签", "Ctrl+W"),
+                keys("前进", "Alt+Right"),
+                keys("后退", "Alt+Left"),
+                keys("地址栏", "Ctrl+L"),
+            ],
+        );
+        Self {
+            schema_version: 1,
+            setup_pending: false,
+            modules: ModuleId::defaults(),
+            uninstalled: BTreeSet::new(),
+            extensions: Vec::new(),
+            pointer: PointerConfig::default(),
+            radial: RadialConfig {
+                hotkey: "Alt+Space".into(),
+                mode: Mode::Auto,
+                light_theme: false,
+                profiles: BTreeMap::from([(
+                    "browser".into(),
+                    vec![main.clone(), edit.clone(), browser],
+                )]),
+                pages: vec![main, edit],
+            },
+            gesture: GestureConfig::default(),
+            hotkeys: HotkeysConfig::default(),
+            wheel_edge: WheelEdgeConfig::default(),
+            hot_corner: HotCornerConfig::default(),
+            window_enhance: WindowEnhanceConfig::default(),
+            clipboard: ClipboardConfig::default(),
+            theme: ThemeConfig::default(),
+            agent: AgentConfig::default(),
+            app_profiles: BTreeMap::from([(
+                "msedge.exe".into(),
+                AppPolicy {
+                    profile_id: Some("browser".into()),
+                    modules: BTreeMap::from([(ModuleId::MouseGesture, false)]),
+                },
+            )]),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PointerConfig, PointerSensitivityPreset};
+
+    #[test]
+    fn sensitivity_presets_distinguish_custom_thresholds_and_shake_windows() {
+        let mut pointer = PointerConfig::default();
+        pointer.excluded_apps.push("game.exe".into());
+        for preset in PointerSensitivityPreset::ALL {
+            preset.apply(&mut pointer);
+            assert_eq!(PointerSensitivityPreset::detect(&pointer), Some(preset));
+            pointer.fast_move_ratio -= 0.01;
+            assert_eq!(PointerSensitivityPreset::detect(&pointer), None);
+            preset.apply(&mut pointer);
+            pointer.shake_window_ms += 1;
+            assert_eq!(PointerSensitivityPreset::detect(&pointer), None);
+        }
+    }
+}

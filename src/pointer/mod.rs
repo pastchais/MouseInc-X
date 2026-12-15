@@ -1,0 +1,206 @@
+pub mod cursor_capture;
+pub(crate) mod detector;
+pub(crate) mod overlay;
+use crate::{
+    config::Config,
+    modules::{ModuleId, context},
+    radial::overlay::Overlay,
+};
+use anyhow::{Result, ensure};
+use detector::{Detector, MotionSample};
+use windows::Win32::{
+    Foundation::*,
+    UI::{
+        Input::{KeyboardAndMouse::*, *},
+        WindowsAndMessaging::*,
+    },
+};
+pub const TIMER: usize = 11;
+
+pub fn raw_input(hwnd: HWND, on: bool) -> Result<()> {
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 1,
+        usUsage: 2,
+        dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+        hwndTarget: if on { hwnd } else { HWND::default() },
+    };
+    unsafe {
+        RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32)?;
+    }
+    Ok(())
+}
+pub fn buttons(l: LPARAM) -> Option<(u16, i16)> {
+    let mut raw = RAWINPUT::default();
+    let mut len = size_of::<RAWINPUT>() as u32;
+    unsafe {
+        let count = GetRawInputData(
+            HRAWINPUT(l.0 as _),
+            RID_INPUT,
+            Some((&raw mut raw).cast()),
+            &mut len,
+            size_of::<RAWINPUTHEADER>() as u32,
+        );
+        if count == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE.0 {
+            return None;
+        }
+        let b = raw.data.mouse.Anonymous.Anonymous;
+        Some((b.usButtonFlags, b.usButtonData as i16))
+    }
+}
+pub fn down(vk: u16) -> bool {
+    unsafe { GetAsyncKeyState(vk as i32) < 0 }
+}
+
+pub struct Pointer {
+    hwnd: HWND,
+    window: Overlay,
+    detector: Detector,
+    cache: cursor_capture::Cache,
+    timer: bool,
+    previewing: bool,
+    last_sample: Option<u64>,
+    foreground: HWND,
+    name: String,
+}
+impl Pointer {
+    pub fn new(hwnd: HWND) -> Result<Self> {
+        Ok(Self {
+            hwnd,
+            window: Overlay::new(true)?,
+            detector: Detector::default(),
+            cache: Default::default(),
+            timer: false,
+            previewing: false,
+            last_sample: None,
+            foreground: HWND::default(),
+            name: String::new(),
+        })
+    }
+    pub fn enable(&mut self, on: bool) -> Result<()> {
+        if !on {
+            self.interrupt();
+            self.cache = Default::default();
+        }
+        raw_input(self.hwnd, on)
+    }
+    pub fn interrupt(&mut self) {
+        self.previewing = false;
+        self.detector.interrupt();
+        self.last_sample = None;
+        if self.timer {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER);
+            }
+            self.window.hide();
+            self.timer = false;
+        }
+    }
+    fn allowed(&mut self, cfg: &Config) -> bool {
+        if [1, 2, 4, 5, 6].into_iter().any(down) {
+            return false;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if fg != self.foreground {
+            self.foreground = fg;
+            self.name = context::process_name(fg);
+        }
+        if cfg
+            .pointer
+            .excluded_apps
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&self.name))
+        {
+            return false;
+        }
+        if !self.previewing && !cfg.enabled_for(ModuleId::PointerLocator, &self.name) {
+            return false;
+        }
+        !cfg.pointer.pause_in_fullscreen || !context::fullscreen(fg)
+    }
+    pub fn input(&mut self, flags: u16, now: u64, cfg: &Config) -> Result<()> {
+        // Inspect every packet before coalescing motion, including horizontal wheels.
+        if flags & 0x0d55 != 0 {
+            self.interrupt();
+            return Ok(());
+        }
+        if self
+            .last_sample
+            .is_some_and(|t| now - t < detector::SAMPLE_INTERVAL_MS)
+        {
+            return Ok(());
+        }
+        self.last_sample = Some(now);
+        let Ok(cursor) = cursor_capture::current() else {
+            self.interrupt();
+            return Ok(());
+        };
+        if cursor.flags != CURSOR_SHOWING || !self.allowed(cfg) {
+            self.interrupt();
+            return Ok(());
+        }
+        let pt = cursor.ptScreenPos;
+        let Ok((rect, _)) = context::screen(pt) else {
+            self.interrupt();
+            return Ok(());
+        };
+        let sample = MotionSample {
+            timestamp_ms: now,
+            x: pt.x,
+            y: pt.y,
+            monitor_width: rect.right - rect.left,
+        };
+        if self.detector.sample(sample, &cfg.pointer) && !self.timer {
+            self.start(now, cfg)?;
+        }
+        Ok(())
+    }
+    pub fn preview(&mut self, now: u64, cfg: &Config) -> Result<()> {
+        self.previewing = true;
+        self.detector.trigger(now, &cfg.pointer);
+        if let Err(error) = self.start(now, cfg) {
+            self.interrupt();
+            return Err(error);
+        }
+        Ok(())
+    }
+    fn start(&mut self, now: u64, cfg: &Config) -> Result<()> {
+        ensure!(
+            unsafe { SetTimer(Some(self.hwnd), TIMER, 10, None) } != 0,
+            "指针定时器"
+        );
+        self.timer = true;
+        self.frame(now, cfg)
+    }
+    pub fn frame(&mut self, now: u64, cfg: &Config) -> Result<()> {
+        let Some(scale) = self.detector.scale(now, &cfg.pointer) else {
+            self.interrupt();
+            return Ok(());
+        };
+        let Ok(cursor) = cursor_capture::current() else {
+            self.interrupt();
+            return Ok(());
+        };
+        if cursor.flags != CURSOR_SHOWING || !self.allowed(cfg) {
+            self.interrupt();
+            return Ok(());
+        }
+        let Ok((_, dpi)) = context::screen(cursor.ptScreenPos) else {
+            self.interrupt();
+            return Ok(());
+        };
+        let Ok(image) = self.cache.get(cursor.hCursor, dpi) else {
+            self.interrupt();
+            return Ok(());
+        };
+        let pal = crate::theme::BrandPalette::resolve(&cfg.theme);
+        overlay::draw(
+            &self.window,
+            image,
+            cursor.ptScreenPos,
+            scale,
+            dpi,
+            cfg.pointer.style,
+            pal.halo,
+        )
+    }
+}

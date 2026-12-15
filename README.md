@@ -1,0 +1,36 @@
+# MouseInc-X
+
+MouseInc-X 是一款 Windows 鼠标工具，使用 Rust 2024 和 GPUI 构建。可在托盘打开设置中心，管理鼠标手势、指针定位、圆盘菜单、热键和窗口增强等模块。
+
+## 使用
+
+- **按应用试画**　进入「应用规则 → 试画手势」，选择目标进程并画一笔。切换应用可以复用这笔轨迹，查看匹配动作、规则来源和阻止原因。试画只显示结果，可在修正后对照草稿与已保存的配置。
+- **软件更新**　默认手动检查本仓库的稳定版，也可设置每日或每周检查。下载后会核对大小、SHA-256 和 Windows 签名状态。确认后安装并重启，安装失败时尝试恢复旧版本。[查看发布版本](https://github.com/pastchais/MouseInc-X/releases)
+- **日志诊断**　可在设置中心暂停记录或限时开启诊断。日志保存在 `%LOCALAPPDATA%\MouseInc-X\logs`。导出前可预览内容，确认后生成本地 JSON 文件，由你决定是否分享。
+- **旧版迁移**　检测到 MouseInc 2.13.4 且同目录的 `MouseInc.json` 可读取时，起始页才显示迁移入口。导入只读访问旧配置。便携版可先运行旧版，或在启动 MouseInc-X 前将环境变量 `MOUSEINC_LEGACY_DIR` 指向旧版 `MouseInc.exe` 所在目录。
+
+## 从源码构建
+
+在 Windows x64 上安装 Rust stable（MSVC 工具链）、Visual Studio C++ 构建工具和 Windows SDK。在仓库根目录运行以下命令。
+
+```powershell
+cargo build --release --locked
+cargo run --release --locked -- --settings
+```
+
+默认构建包含设置界面。使用 `cargo run --release --locked` 启动常驻程序。Cargo 默认将发布版写入 `target\release\MouseInc-X.exe`。
+
+## 验证
+
+```powershell
+cargo test --locked
+cargo test --locked --no-default-features
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --no-default-features -- -D warnings
+cargo run --locked -- --selftest
+```
+
+## 许可
+
+本项目尚未指定开源许可证。第三方依赖遵循各自的许可条款。

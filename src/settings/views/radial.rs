@@ -1,0 +1,377 @@
+use super::*;
+use crate::actions::hotkey_parse;
+use config::{Action, DynamicMenuKind, Mode, Page, RadialItem};
+fn new_page(name: String) -> Page {
+    Page {
+        name,
+        items: (1..=6)
+            .map(|i| {
+                config::item(
+                    &format!("动作 {i}"),
+                    Action::SendKeys {
+                        keys: "Ctrl+C".into(),
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+impl Settings {
+    pub fn pages_mut(&mut self) -> &mut Vec<Page> {
+        let radial = &mut self.draft.radial;
+        let mut pages = match &self.pos.profile {
+            Some(name) => radial.profiles.get_mut(name).unwrap(),
+            None => &mut radial.pages,
+        };
+        for &(page, slot) in &self.pos.parents {
+            let RadialItem::SubMenu { pages: nested, .. } = &mut pages[page].items[slot] else {
+                unreachable!()
+            };
+            pages = nested;
+        }
+        pages
+    }
+    pub fn item_mut(&mut self) -> &mut RadialItem {
+        let (page, slot) = (self.pos.page, self.pos.slot);
+        &mut self.pages_mut()[page].items[slot]
+    }
+    pub fn enter(&mut self) {
+        if matches!(self.item_mut(), RadialItem::SubMenu { .. }) {
+            self.pos.parents.push((self.pos.page, self.pos.slot));
+            self.pos.page = 0;
+            self.pos.slot = 0;
+            self.clear_controls();
+        }
+    }
+    fn profiles(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let mut names = vec!["全局默认".to_owned()];
+        names.extend(self.draft.radial.profiles.keys().cloned());
+        let selected = names
+            .iter()
+            .position(|n| Some(n) == self.pos.profile.as_ref())
+            .unwrap_or(0);
+        let profile = self.select("profile", names.clone(), selected, w, cx, move |s, i| {
+            s.pos = Position {
+                profile: (i != 0).then(|| names[i].clone()),
+                ..Default::default()
+            };
+            s.clear_controls();
+        });
+        let mut bar = row()
+            .flex_wrap()
+            .child(div().w(px(146.)).child(profile))
+            .child(button(cx, "new-profile", "+ 新建应用盘", |s| {
+                s.creating = !s.creating;
+                Ok(())
+            }));
+        if self.pos.profile.is_some() {
+            bar = bar.child(danger_btn(cx, "delete-profile", "删除应用盘", |s| {
+                let name = s.pos.profile.take().unwrap();
+                s.draft.radial.profiles.remove(&name);
+                for rule in s.draft.app_profiles.values_mut() {
+                    if rule.profile_id.as_ref() == Some(&name) {
+                        rule.profile_id = None
+                    }
+                }
+                s.pos = Default::default();
+                s.clear_controls();
+                Ok(())
+            }))
+        }
+        bar = bar
+            .child(div().flex_1())
+            .child("热键")
+            .child(div().w(px(126.)).child(self.input(
+                "呼出快捷键",
+                self.draft.radial.hotkey.clone(),
+                w,
+                cx,
+                |s, v| s.draft.radial.hotkey = v,
+            )))
+            .child(self.hotkey_recorder_btn("record-radial-hk", HotkeyTarget::Radial, cx))
+            .child(practice_button(cx, practice::Kind::Radial).primary());
+        let mut top = col().gap_2().child(bar);
+        if let Err(e) = hotkey_parse::parse(&self.draft.radial.hotkey) {
+            top = top.child(div().text_color(cx.theme().danger).child(e.to_string()))
+        }
+        if self.creating {
+            let (field, name) = self.new_name("新应用盘名称", w, cx);
+            top = top.child(row().child(field).child(button(
+                cx,
+                "add-profile",
+                "创建",
+                move |s| {
+                    ensure!(
+                        !name.is_empty()
+                            && name != "全局默认"
+                            && !s.draft.radial.profiles.contains_key(&name),
+                        "请填写唯一的应用盘名称"
+                    );
+                    s.draft
+                        .radial
+                        .profiles
+                        .insert(name.clone(), s.draft.radial.pages.clone());
+                    s.creating = false;
+                    s.pos = Position {
+                        profile: Some(name.clone()),
+                        ..Default::default()
+                    };
+                    s.clear_controls();
+                    Ok(())
+                },
+            )))
+        }
+        let mut modes = segment_group(cx);
+        for (title, mode) in [
+            ("智能选择", Mode::Auto),
+            ("按住划选", Mode::HoldAndFlick),
+            ("点击选择", Mode::TapAndClick),
+        ] {
+            modes = modes.child(segment(
+                cx,
+                title,
+                title,
+                self.draft.radial.mode == mode,
+                move |s| {
+                    s.draft.radial.mode = mode;
+                    Ok(())
+                },
+            ));
+        }
+        let hint = match self.draft.radial.mode {
+            Mode::Auto => "移向目标后松键选中，原地松键后可以点击。",
+            Mode::HoldAndFlick => "按住快捷键划向目标，松键选中。回到中心松键取消。",
+            Mode::TapAndClick => "松键后圆盘保持打开，点击目标选中。",
+        };
+        let mut options = row().flex_wrap().child(modes).child(div().flex_1());
+        if self.draft.theme.sync_overlays {
+            options = options.child(link_btn(
+                cx,
+                "wheel-theme-sync",
+                "圆盘跟随主题 ›",
+                |s| {
+                    s.go(6);
+                    Ok(())
+                },
+            ));
+        } else {
+            let mut colors = segment_group(cx);
+            for (light, label) in [(false, "深色"), (true, "浅色")] {
+                colors = colors.child(segment(
+                    cx,
+                    format!("wheel-{light}"),
+                    label,
+                    self.draft.radial.light_theme == light,
+                    move |s| {
+                        s.draft.radial.light_theme = light;
+                        Ok(())
+                    },
+                ));
+            }
+            options = options.child(note("圆盘配色", cx)).child(colors);
+        }
+        top.child(options).child(note(hint, cx))
+    }
+    pub fn radial(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let top = self.profiles(w, cx);
+        let mut pages = match &self.pos.profile {
+            Some(id) => &self.draft.radial.profiles[id],
+            None => &self.draft.radial.pages,
+        };
+        let mut trail = vec![];
+        for &(page, slot) in &self.pos.parents {
+            trail.push(pages[page].name.clone());
+            if let RadialItem::SubMenu { pages: next, .. } = &pages[page].items[slot] {
+                pages = next;
+            }
+        }
+        let page = &pages[self.pos.page];
+        let item = page.items[self.pos.slot].clone();
+        let mut left = card(cx).flex_1().min_w(px(324.)).p_3().gap_2();
+        if !trail.is_empty() {
+            trail.push(page.name.clone());
+            left = left.child(
+                row()
+                    .child(button(cx, "back", "← 返回上级", |s| {
+                        if let Some((page, slot)) = s.pos.parents.pop() {
+                            s.pos.page = page;
+                            s.pos.slot = slot;
+                            s.clear_controls()
+                        }
+                        Ok(())
+                    }))
+                    .child(note(trail.join(" › "), cx)),
+            );
+        }
+        let mut tabs = row().gap_2().flex_wrap();
+        for (i, p) in pages.iter().enumerate() {
+            tabs = tabs.child(pill_chip(
+                cx,
+                format!("page-{i}"),
+                p.name.clone(),
+                i == self.pos.page,
+                move |s| {
+                    s.pos.page = i;
+                    s.pos.slot = 0;
+                    s.clear_controls();
+                    Ok(())
+                },
+            ))
+        }
+        tabs = tabs.child(button(cx, "add-page", "+ 新增页", |s| {
+            let pages = s.pages_mut();
+            pages.push(new_page(format!("新页 {}", pages.len() + 1)));
+            s.pos.page = pages.len() - 1;
+            s.pos.slot = 0;
+            s.clear_controls();
+            Ok(())
+        }));
+        let multiple = pages.len() > 1;
+        let name = page.name.clone();
+        let wheel = self.wheel(&page.items, cx);
+        let mut rename =
+            row().child(
+                div()
+                    .flex_1()
+                    .child(self.input("页名", name, w, cx, |s, v| {
+                        let i = s.pos.page;
+                        s.pages_mut()[i].name = v
+                    })),
+            );
+        if multiple {
+            rename = rename.child(danger_btn(cx, "delete-page", "删除页", |s| {
+                let i = s.pos.page;
+                s.pages_mut().remove(i);
+                s.pos.page = i.saturating_sub(1);
+                s.pos.slot = 0;
+                s.clear_controls();
+                Ok(())
+            }))
+        }
+        left = left
+            .child(tabs)
+            .child(rename)
+            .child(row().justify_center().child(wheel))
+            .child(note(
+                "双击进入子盘，拖入程序、快捷方式或文件夹即可绑定。",
+                cx,
+            ));
+        let mut order = row().justify_center().gap_2();
+        for (title, offset) in [("← 与上一格互换", 5), ("与下一格互换 →", 1)] {
+            order = order.child(button(cx, title, title, move |s| {
+                let (page, slot) = (s.pos.page, s.pos.slot);
+                let next = (slot + offset) % 6;
+                s.pages_mut()[page].items.swap(slot, next);
+                s.pos.slot = next;
+                s.clear_controls();
+                Ok(())
+            }))
+        }
+        let right = self.inspector(item, w, cx);
+        top.child(
+            row()
+                .gap_3()
+                .items_start()
+                .child(left.child(order))
+                .child(right),
+        )
+    }
+    fn inspector(&mut self, item: RadialItem, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let i = self.pos.slot;
+        let mut panel = card(cx)
+            .w(px(360.))
+            .flex_shrink(1.)
+            .gap_2()
+            .child(heading(format!(
+                "扇区 {} · {}",
+                i + 1,
+                ["正上（12 点）", "右上", "右下", "正下", "左下", "左上"][i]
+            )))
+            .child(
+                self.input("扇区名称", item.label(), w, cx, |s, v| {
+                    match s.item_mut() {
+                        RadialItem::Action { label, .. }
+                        | RadialItem::SubMenu { label, .. }
+                        | RadialItem::DynamicSubMenu { label, .. } => *label = v,
+                        _ => (),
+                    }
+                }),
+            );
+        let kind = match item {
+            RadialItem::Action { .. } => 0,
+            RadialItem::SubMenu { .. } => 1,
+            _ => 2,
+        };
+        let mut types = segment_group(cx);
+        for (j, title) in ["执行动作", "二级子圆盘", "动态子盘"]
+            .into_iter()
+            .enumerate()
+        {
+            types = types.child(
+                segment(cx, title, title, j == kind, move |s| {
+                    if j != kind {
+                        let label = s.item_mut().label().to_string();
+                        *s.item_mut() = match j {
+                            0 => config::item(
+                                &label,
+                                Action::SendKeys {
+                                    keys: "Ctrl+C".into(),
+                                },
+                            ),
+                            1 => RadialItem::SubMenu {
+                                pages: vec![new_page(label.clone())],
+                                label,
+                            },
+                            _ => RadialItem::DynamicSubMenu {
+                                label,
+                                kind: DynamicMenuKind::ActiveWindows,
+                            },
+                        };
+                        s.clear_controls();
+                    }
+                    Ok(())
+                })
+                .flex_1(),
+            );
+        }
+        panel = panel.child(types);
+        match item {
+            RadialItem::Action { action, .. } => panel.child(self.action_editor(action, w, cx)),
+            RadialItem::SubMenu { .. } => panel.child(
+                button(cx, "enter", "进入编辑子盘 ›", |s| {
+                    s.enter();
+                    Ok(())
+                })
+                .primary(),
+            ),
+            RadialItem::DynamicSubMenu { kind, .. } => {
+                let dyn_idx = match kind {
+                    DynamicMenuKind::ActiveWindows => 0,
+                    DynamicMenuKind::ModuleToggles => 1,
+                    DynamicMenuKind::ClipboardHistory => 2,
+                };
+                panel.child(self.select(
+                    "dynamic",
+                    vec![
+                        "活跃窗口速切".into(),
+                        "模块开关".into(),
+                        "剪贴板历史".into(),
+                    ],
+                    dyn_idx,
+                    w,
+                    cx,
+                    |s, i| {
+                        if let RadialItem::DynamicSubMenu { kind, .. } = s.item_mut() {
+                            *kind = match i {
+                                0 => DynamicMenuKind::ActiveWindows,
+                                1 => DynamicMenuKind::ModuleToggles,
+                                _ => DynamicMenuKind::ClipboardHistory,
+                            }
+                        }
+                    },
+                ))
+            }
+            _ => panel,
+        }
+    }
+}

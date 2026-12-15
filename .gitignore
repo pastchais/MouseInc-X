@@ -1,0 +1,38 @@
+# Build and release outputs
+/target/
+/dist/
+*.exe
+*.pdb
+*.dll
+*.res
+*.exe.sha256
+
+# Local development and audit files
+/.serena/
+/.spec-workflow/
+/.vscode/
+/.idea/
+/tmp-audit/
+/tmp-setup/
+/docs/*-PLAN.md
+/prototype/
+
+# Personal settings, logs and exports
+MouseInc.json
+MouseInc-X.json*
+/logs/
+/backups/
+*.log
+*.bak
+*.tmp
+*.dmp
+*diagnostics*.json
+
+# Local secrets and signing material
+.env
+.env.*
+*.pfx
+*.p12
+*.pem
+*.key
+/.cargo/credentials*

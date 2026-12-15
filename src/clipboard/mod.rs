@@ -1,0 +1,203 @@
+use crate::{
+    actions::selection,
+    config::{Action, Config, Internal, Page, RadialItem, item},
+    modules::{ModuleId, context},
+};
+use anyhow::Result;
+use std::collections::VecDeque;
+use windows::Win32::{
+    Foundation::HWND,
+    System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener},
+    UI::WindowsAndMessaging::GetForegroundWindow,
+};
+
+pub struct ClipboardHistory {
+    hwnd: HWND,
+    listening: bool,
+    entries: VecDeque<String>,
+}
+
+impl ClipboardHistory {
+    pub fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            listening: false,
+            entries: VecDeque::new(),
+        }
+    }
+
+    pub fn enable(&mut self, on: bool) -> Result<()> {
+        if on && !self.listening {
+            unsafe {
+                AddClipboardFormatListener(self.hwnd)?;
+            }
+            self.listening = true;
+        } else if !on {
+            self.disable();
+        }
+        Ok(())
+    }
+
+    pub fn disable(&mut self) {
+        if self.listening {
+            unsafe {
+                let _ = RemoveClipboardFormatListener(self.hwnd);
+            }
+            self.listening = false;
+        }
+        self.entries.clear();
+    }
+
+    pub fn listening(&self) -> bool {
+        self.listening
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn items(&self) -> Vec<String> {
+        self.entries.iter().cloned().collect()
+    }
+
+    pub fn trim_to(&mut self, max_items: usize) {
+        self.entries.truncate(max_items);
+    }
+
+    pub fn push_text(&mut self, text: String, max_items: usize, max_chars: usize) -> bool {
+        if text.trim().is_empty() || text.chars().count() > max_chars {
+            return false;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e == &text) {
+            self.entries.remove(pos);
+        }
+        self.entries.push_front(text);
+        self.entries.truncate(max_items);
+        true
+    }
+
+    pub fn on_update(&mut self, cfg: &Config) {
+        if !self.listening
+            || selection::is_internal_op()
+            || selection::is_internal_sequence(selection::current_sequence())
+        {
+            return;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        let proc_name = context::process_name(fg);
+        if !proc_name.is_empty()
+            && (!cfg.enabled_for(ModuleId::ClipboardTools, &proc_name)
+                || cfg
+                    .clipboard
+                    .excluded_apps
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(&proc_name)))
+        {
+            return;
+        }
+        if let Ok(text) = selection::clipboard_text(self.hwnd) {
+            self.push_text(text, cfg.clipboard.max_items, cfg.clipboard.max_chars);
+        }
+    }
+}
+
+impl Drop for ClipboardHistory {
+    fn drop(&mut self) {
+        self.disable();
+    }
+}
+
+fn preview_label(index: usize, text: &str) -> String {
+    let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = format!("#{} ", index + 1);
+    for (n, ch) in compact.chars().enumerate() {
+        if n >= 12 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn to_radial_pages(entries: &[String], enabled: bool) -> Vec<Page> {
+    if entries.is_empty() {
+        let hint = if !enabled {
+            item(
+                "开启剪贴板",
+                Action::ToggleModule {
+                    module: ModuleId::ClipboardTools,
+                },
+            )
+        } else {
+            item(
+                "暂无记录",
+                Action::Internal {
+                    command: Internal::OpenSettings,
+                },
+            )
+        };
+        return vec![Page {
+            name: "剪贴板历史".into(),
+            items: vec![hint],
+        }];
+    }
+    let items: Vec<RadialItem> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            item(
+                &preview_label(i, text),
+                Action::PasteSnippet { text: text.clone() },
+            )
+        })
+        .collect();
+    let total = items.len().div_ceil(6);
+    items
+        .chunks(6)
+        .enumerate()
+        .map(|(idx, chunk)| Page {
+            name: if total > 1 {
+                format!("剪贴板 {}/{total}", idx + 1)
+            } else {
+                "剪贴板历史".into()
+            },
+            items: chunk.to_vec(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_evict_filter_and_paginate() {
+        let mut hist = ClipboardHistory::new(HWND::default());
+        assert!(!hist.push_text("   \n\t ".into(), 8, 100));
+        assert!(!hist.push_text("x".repeat(101), 8, 100));
+        for i in 1..=8 {
+            assert!(hist.push_text(format!("条目 {i}"), 7, 100));
+        }
+        // Entry 1 evicted, Entry 8 at top
+        assert_eq!(hist.items().len(), 7);
+        assert_eq!(hist.items()[0], "条目 8");
+        assert_eq!(hist.items()[6], "条目 2");
+
+        // Re-copying Entry 3 promotes it to front without duplicating
+        assert!(hist.push_text("条目 3".into(), 7, 100));
+        assert_eq!(hist.items().len(), 7);
+        assert_eq!(hist.items()[0], "条目 3");
+
+        let pages = to_radial_pages(&hist.items(), true);
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].items.len(), 6);
+        assert_eq!(pages[1].items.len(), 1);
+        assert!(pages[0].items[0].label().contains("条目 3"));
+
+        // Empty disabled hint offers toggle
+        let empty = to_radial_pages(&[], false);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].items[0].label(), "开启剪贴板");
+    }
+}

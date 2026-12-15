@@ -1,0 +1,209 @@
+macro_rules! icon {
+    ($path:literal) => {
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d=""#,
+            $path,
+            r#""/></svg>"#
+        ).as_bytes()
+    };
+}
+
+mod gesture_canvas;
+mod gif_player;
+mod legacy;
+mod maintenance;
+mod palette;
+mod practice;
+mod radial_canvas;
+mod setup;
+mod shell;
+mod state;
+mod views;
+use crate::{
+    config::{self, Config, ThemeConfig},
+    ipc::{self, Reply, Request},
+    modules::ModuleId,
+    search::{self, PAGES, Position},
+    theme::BrandPalette,
+};
+use anyhow::{Result, bail, ensure};
+use gpui_kit::{
+    component::{
+        ActiveTheme, Icon, Theme, ThemeMode, TitleBar,
+        button::*,
+        input::{Input, InputEvent, InputState},
+        slider::{Slider, SliderEvent, SliderState},
+        switch::Switch,
+    },
+    *,
+};
+use palette::SearchPalette;
+use setup::Setup;
+use shell::*;
+use state::*;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+const TITLE: &str = "MouseInc-X 设置中心";
+
+fn color(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+pub fn apply_theme(cfg: &ThemeConfig, cx: &mut App) {
+    let pal = BrandPalette::resolve(cfg);
+    Theme::change(
+        if pal.dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        },
+        None,
+        cx,
+    );
+    let fonts = cx.text_system().all_font_names();
+    let family = if fonts.iter().any(|name| name == "Microsoft YaHei UI") {
+        "Microsoft YaHei UI"
+    } else {
+        "Microsoft YaHei"
+    };
+    let mono = if fonts.iter().any(|name| name == "Cascadia Mono") {
+        "Cascadia Mono"
+    } else {
+        "Consolas"
+    };
+    Theme::update(cx, |t| {
+        t.font_family = family.into();
+        t.mono_font_family = mono.into();
+        t.radius = px(pal.radius);
+        t.radius_lg = px(pal.radius + 2.0);
+        t.shadow = false;
+        t.focus_ring = true;
+        t.colors.background = color(pal.bg);
+        t.colors.foreground = color(pal.fg);
+        t.colors.sidebar = color(pal.sidebar);
+        t.colors.title_bar = color(pal.sidebar);
+        t.colors.title_bar_border = color(pal.border);
+        t.colors.sidebar_foreground = color(pal.fg);
+        t.colors.sidebar_accent = color(pal.nav_active_bg);
+        t.colors.sidebar_accent_foreground = color(pal.nav_active_fg);
+        t.colors.sidebar_border = color(pal.border);
+        t.colors.sidebar_primary = color(pal.accent);
+        t.colors.sidebar_primary_foreground = color(pal.accent_fg);
+        t.colors.border = color(pal.border);
+        // In gpui-component, `colors.input` is the border color of Input / Select controls.
+        t.colors.input = color(pal.border);
+        t.colors.ring = color(pal.accent);
+        t.colors.caret = color(pal.accent);
+        t.colors.selection = color(pal.accent).opacity(0.28);
+        t.colors.popover = color(pal.popover);
+        t.colors.popover_foreground = color(pal.fg);
+        t.colors.muted = color(pal.card);
+        t.colors.muted_foreground = color(pal.muted);
+        t.colors.accent = color(pal.hover);
+        t.colors.accent_foreground = color(pal.fg);
+        t.colors.primary = color(pal.accent);
+        t.colors.primary_hover = color(pal.accent_hover);
+        t.colors.primary_active = color(pal.accent_active);
+        t.colors.primary_foreground = color(pal.accent_fg);
+        t.colors.button = color(pal.card);
+        t.colors.button_hover = color(pal.hover);
+        t.colors.button_active = color(pal.nav_active_bg);
+        t.colors.button_foreground = color(pal.fg);
+        t.colors.button_primary = color(pal.accent);
+        t.colors.button_primary_hover = color(pal.accent_hover);
+        t.colors.button_primary_active = color(pal.accent_active);
+        t.colors.button_primary_foreground = color(pal.accent_fg);
+        t.colors.button_secondary = color(pal.card);
+        t.colors.button_secondary_hover = color(pal.hover);
+        t.colors.button_secondary_active = color(pal.nav_active_bg);
+        t.colors.button_secondary_foreground = color(pal.fg);
+        t.colors.secondary = color(pal.card);
+        t.colors.secondary_hover = color(pal.hover);
+        t.colors.secondary_active = color(pal.nav_active_bg);
+        t.colors.secondary_foreground = color(pal.fg);
+        t.colors.list = color(pal.card);
+        t.colors.list_hover = color(pal.hover);
+        t.colors.list_active = color(pal.nav_active_bg);
+        t.colors.list_active_border = color(pal.accent);
+        t.colors.slider_bar = color(pal.accent);
+        t.colors.slider_thumb = color(if pal.dark { 0xf8fafc } else { 0xffffff });
+        t.colors.progress_bar = color(pal.accent);
+        t.colors.switch = color(pal.switch_off);
+        t.colors.danger = color(if pal.dark { 0xff8980 } else { 0xb91c1c });
+        t.colors.danger_hover = color(0xdc2626);
+        t.colors.danger_active = color(0xb91c1c);
+        t.colors.danger_foreground = color(0xffffff);
+        t.colors.button_danger = color(0xef4444);
+        t.colors.button_danger_hover = color(0xdc2626);
+        t.colors.button_danger_active = color(0xb91c1c);
+        t.colors.button_danger_foreground = color(0xffffff);
+    });
+}
+
+pub fn run(path: PathBuf) -> Result<()> {
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+            System::Threading::CreateMutexW,
+            UI::WindowsAndMessaging::*,
+        },
+        core::{HSTRING, w},
+    };
+    let _single = crate::Instance(unsafe {
+        CreateMutexW(None, false, w!("Local\\MouseIncX_Settings_Mutex"))?
+    });
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        for _ in 0..60 {
+            if let Ok(hwnd) = unsafe { FindWindowW(None, &HSTRING::from(TITLE)) } {
+                unsafe {
+                    if IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        bail!("已有设置中心正在启动，请稍后重试")
+    }
+    let cfg = config::load(&path)?;
+    let name = ipc::pipe_name(&path)?;
+    let failure = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let result = failure.clone();
+    gpui_kit::application()
+        .with_assets(assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            apply_theme(&cfg.theme, cx);
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
+            let opts = WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some(TITLE.into()),
+                    ..TitleBar::title_bar_options()
+                }),
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1160.), px(750.)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(920.), px(620.))),
+                ..TitleBar::window_options()
+            };
+            if let Err(e) = gpui_kit::open_window(opts, cx, move |win, cx| {
+                cx.new(|cx| Settings::new(path, name, cfg, win, cx))
+            }) {
+                *failure.borrow_mut() = Some(e);
+                cx.quit();
+            }
+        });
+    match result.take() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+use gpui_kit::prelude::FluentBuilder;
