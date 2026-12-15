@@ -1,0 +1,70 @@
+name: Windows
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+
+jobs:
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt,clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked --no-default-features
+      - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo run --locked -- --selftest
+
+  package:
+    if: github.event_name != 'pull_request' && !github.event.deleted
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - run: cargo build --locked --release
+      - run: cargo run --locked --release -- --selftest
+      - run: ./.github/package.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: MouseInc-X-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [check, package]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && github.repository == 'pastchais/MouseInc-X'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: MouseInc-X-windows-x86_64
+      - name: Verify assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          exe="MouseInc-X-${GITHUB_REF_NAME}-windows-x86_64.exe"
+          sha256sum --check "$exe.sha256"
+          gh release create "$GITHUB_REF_NAME" "$exe" "$exe.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "MouseInc-X $GITHUB_REF_NAME" --notes-file release-notes.md

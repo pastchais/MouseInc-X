@@ -31,6 +31,15 @@ cargo clippy --locked --all-targets --no-default-features -- -D warnings
 cargo run --locked -- --selftest
 ```
 
+## Windows 构建与发布
+
+向 `main` 推送或提交拉取请求时，[Windows 工作流](https://github.com/pastchais/MouseInc-X/actions/workflows/windows.yml) 会执行上面的验证。`main` 推送和手动运行还会生成试构建包，可在对应运行的 Artifacts 中下载。
+
+发布稳定版时，先同步 `Cargo.toml` 和 `Cargo.lock` 的版本，在 `docs/releases/vX.Y.Z.md` 写好版本说明。向本仓库推送与版本完全匹配的新标签 `vX.Y.Z` 后，工作流会在检查和构建通过后创建 GitHub Release。版本说明包含 SHA-256，更新器按以下名称读取附件。
+
+- `MouseInc-X-vX.Y.Z-windows-x86_64.exe`
+- `MouseInc-X-vX.Y.Z-windows-x86_64.exe.sha256`
+
 ## 许可
 
 本项目尚未指定开源许可证。第三方依赖遵循各自的许可条款。
