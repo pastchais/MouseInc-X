@@ -10,6 +10,7 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
+    sync::Mutex,
 };
 use tempfile::{NamedTempFile, TempPath};
 use url::Url;
@@ -17,6 +18,7 @@ use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub const SOURCE: &str = "https://api.github.com/repos/pastchais/MouseInc-X/releases";
 const MAX_EXE: u64 = 256 * 1024 * 1024;
+static FETCH_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -43,8 +45,38 @@ impl Default for Options {
 }
 
 impl Options {
+    fn sources(&self) -> Vec<String> {
+        let mut sources = Vec::new();
+        for source in self
+            .source
+            .split([';', '\n', '\r'])
+            .map(str::trim)
+            .filter(|source| !source.is_empty())
+            .chain(std::iter::once(SOURCE))
+        {
+            if !sources.iter().any(|current| current == source) {
+                sources.push(source.to_owned());
+            }
+        }
+        sources
+    }
+
     pub fn validate(&self) -> Result<()> {
-        https(&self.source)?;
+        ensure!(
+            !self
+                .source
+                .split([';', '\n', '\r'])
+                .all(|source| source.trim().is_empty()),
+            "至少需要一个更新源"
+        );
+        for source in self
+            .source
+            .split([';', '\n', '\r'])
+            .map(str::trim)
+            .filter(|source| !source.is_empty())
+        {
+            https(source)?;
+        }
         ensure!(matches!(self.hours, 0 | 24 | 168), "检查频率无效");
         if !self.proxy.is_empty() {
             let url = Url::parse(&self.proxy).context("代理地址格式错误")?;
@@ -147,13 +179,13 @@ fn system_tool(name: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-fn fetch(options: &Options, raw: &str, limit: u64, file: &Path) -> Result<()> {
-    ensure!(
-        options.installed && !options.offline,
-        "更新已停用或处于离线模式"
-    );
-    options.validate()?;
-    let url = https(raw)?;
+fn curl_download(
+    options: &Options,
+    url: &Url,
+    limit: u64,
+    file: &Path,
+    resume: bool,
+) -> Result<(String, bool, Option<i32>)> {
     let mut cmd = system_tool("curl.exe")?;
     cmd.args([
         "-q",
@@ -177,6 +209,9 @@ fn fetch(options: &Options, raw: &str, limit: u64, file: &Path) -> Result<()> {
     .arg("--output")
     .arg(file)
     .args(["--write-out", "%{http_code}"]);
+    if resume {
+        cmd.args(["--continue-at", "-"]);
+    }
     if !options.proxy.is_empty() {
         cmd.arg("--proxy").arg(&options.proxy);
     }
@@ -185,14 +220,109 @@ fn fetch(options: &Options, raw: &str, limit: u64, file: &Path) -> Result<()> {
         .arg(url.as_str())
         .output()
         .context("无法运行系统 curl.exe")?;
-    let status = String::from_utf8_lossy(&output.stdout);
+    let status = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((status, output.status.success(), output.status.code()))
+}
+
+fn fetch_one(options: &Options, raw: &str, limit: u64, file: &Path) -> Result<()> {
     ensure!(
-        output.status.success() && status == "200",
-        "下载中断或网络不可用（HTTP {status}，curl {}），请检查网络、代理和发布地址",
-        output.status
+        options.installed && !options.offline,
+        "更新已停用或处于离线模式"
     );
+    options.validate()?;
+    let url = https(raw)?;
+    let existing = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    ensure!(existing <= limit, "续传文件超过大小限制");
+    if existing == limit && existing > 0 {
+        return Ok(());
+    }
+    let (status, success, code) = curl_download(options, &url, limit, file, existing > 0)?;
+    if restart_for_resume_response(existing, &status, success, code)? {
+        fs::File::create(file)?.set_len(0)?;
+        let (restarted, success, _) = curl_download(options, &url, limit, file, false)?;
+        ensure!(
+            success && restarted == "200",
+            "服务器忽略断点续传，完整下载失败（HTTP {restarted}）"
+        );
+    }
     ensure!(file.metadata()?.len() <= limit, "响应超过大小限制");
     Ok(())
+}
+
+fn restart_for_resume_response(
+    existing: u64,
+    status: &str,
+    success: bool,
+    code: Option<i32>,
+) -> Result<bool> {
+    if existing > 0 && status == "200" && (success || code == Some(33)) {
+        return Ok(true);
+    }
+    ensure!(
+        success && matches!(status, "200" | "206"),
+        "下载中断或网络不可用（HTTP {status}，curl 退出码 {code:?}），请检查网络、代理和发布地址"
+    );
+    Ok(false)
+}
+
+fn part_path(identity: &str) -> Result<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("缺少 LOCALAPPDATA")?)
+        .join("MouseInc-X")
+        .join("updates");
+    fs::create_dir_all(&root)?;
+    let mut sha = Sha256::new();
+    sha.update(identity.as_bytes());
+    Ok(root.join(format!("{:x}.part", sha.finalize())))
+}
+
+fn try_sources<T>(
+    sources: &[String],
+    part: &Path,
+    mut attempt: impl FnMut(&str, &Path) -> Result<T>,
+) -> Result<T> {
+    let mut errors = Vec::new();
+    for source in sources {
+        match attempt(source, part) {
+            Ok(result) => return Ok(result),
+            Err(error) => errors.push(format!("{source} · {error:#}")),
+        }
+    }
+    bail!("所有更新线路均失败：{}", errors.join("；"))
+}
+
+fn fetch_sources<T>(
+    options: &Options,
+    sources: &[String],
+    limit: u64,
+    file: &Path,
+    identity: &str,
+    mut validate: impl FnMut(&Path) -> Result<T>,
+) -> Result<T> {
+    let _guard = FETCH_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("更新下载锁损坏"))?;
+    let part = part_path(identity)?;
+    let result = try_sources(sources, &part, |source, part| {
+        let downloaded = match fetch_one(options, source, limit, part) {
+            Ok(()) => Ok(()),
+            Err(first) if part.metadata().is_ok_and(|meta| meta.len() > 0) => {
+                fetch_one(options, source, limit, part)
+                    .with_context(|| format!("首次失败：{first:#}"))
+            }
+            Err(error) => Err(error),
+        };
+        downloaded?;
+        match validate(part) {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                fs::remove_file(part)?;
+                Err(error)
+            }
+        }
+    })?;
+    fs::copy(&part, file)?;
+    fs::remove_file(part)?;
+    Ok(result)
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -218,8 +348,14 @@ pub fn check(options: &Options) -> Result<Check> {
     record(Event::UpdateCheck);
     let result = (|| -> Result<Release> {
         let file = NamedTempFile::new()?.into_temp_path();
-        fetch(options, &options.source, 4 * 1024 * 1024, &file)?;
-        select(&fs::read(file)?, options.beta)
+        fetch_sources(
+            options,
+            &options.sources(),
+            4 * 1024 * 1024,
+            &file,
+            &format!("release-index-{}", std::process::id()),
+            |path| select(&fs::read(path)?, options.beta),
+        )
     })();
     let mut check = Check {
         time: diagnostics::now(),
@@ -290,6 +426,19 @@ fn verify(path: &Path, size: u64, hash: &str) -> Result<()> {
     Ok(())
 }
 
+fn official_asset_url(tag: &str, name: &str) -> String {
+    format!("https://github.com/pastchais/MouseInc-X/releases/download/{tag}/{name}")
+}
+
+fn asset_sources(release: &Release, asset: &Asset, name: &str) -> Vec<String> {
+    let mut sources = vec![asset.browser_download_url.clone()];
+    let official = official_asset_url(&release.tag_name, name);
+    if sources[0] != official {
+        sources.push(official);
+    }
+    sources
+}
+
 fn signature(path: &Path) -> Result<bool> {
     let result = system_tool(r"WindowsPowerShell\v1.0\powershell.exe")?
         .env_remove("PSModulePath")
@@ -337,20 +486,37 @@ pub fn download(options: &Options, release: &Release) -> Result<Package> {
         "此版本包含暂不支持的分离签名，请手动验证"
     );
     let temp = NamedTempFile::new()?.into_temp_path();
-    fetch(options, &sum.browser_download_url, sum.size, &temp)?;
-    ensure!(temp.metadata()?.len() == sum.size, "校验文件下载中断");
-    let hash = checksum(&fs::read_to_string(temp)?, &name)?;
+    let hash = fetch_sources(
+        options,
+        &asset_sources(release, sum, &format!("{name}.sha256")),
+        sum.size,
+        &temp,
+        &format!("{name}.sha256"),
+        |file| {
+            ensure!(file.metadata()?.len() == sum.size, "校验文件下载中断");
+            checksum(&fs::read_to_string(file)?, &name)
+        },
+    )?;
     let path = tempfile::Builder::new()
         .suffix(".exe")
         .tempfile()?
         .into_temp_path();
-    fetch(options, &exe.browser_download_url, exe.size, &path)?;
-    verify(&path, exe.size, &hash)?;
-    let signed = signature(&path)?;
-    ensure!(
-        signed || !signature(&std::env::current_exe()?)?,
-        "已签名版本禁止升级到无签名程序"
-    );
+    let signed = fetch_sources(
+        options,
+        &asset_sources(release, exe, &name),
+        exe.size,
+        &path,
+        &name,
+        |file| {
+            verify(file, exe.size, &hash)?;
+            let signed = signature(file)?;
+            ensure!(
+                signed || !signature(&std::env::current_exe()?)?,
+                "已签名版本禁止升级到无签名程序"
+            );
+            Ok(signed)
+        },
+    )?;
     record(Event::UpdateVerified);
     Ok(Package {
         path,
@@ -363,6 +529,56 @@ pub fn download(options: &Options, release: &Release) -> Result<Package> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordered_sources_fall_back_and_include_official_github() -> Result<()> {
+        let options = Options {
+            source: "https://mirror.example/releases;https://backup.example/releases".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            options.sources(),
+            [
+                "https://mirror.example/releases",
+                "https://backup.example/releases",
+                SOURCE,
+            ]
+        );
+
+        let sources = options.sources();
+        let mut attempted = Vec::new();
+        let dir = tempfile::tempdir()?;
+        let part = dir.path().join("release.part");
+        let selected = try_sources(&sources, &part, |source: &str, part: &Path| {
+            attempted.push(source.to_owned());
+            if source == sources[0] {
+                fs::write(part, b"incomplete mirror data")?;
+                fs::remove_file(part)?;
+                bail!("线路不可用")
+            }
+            fs::write(part, b"validated official data")?;
+            Ok(source.to_owned())
+        })?;
+        assert_eq!(selected, sources[1]);
+        assert_eq!(attempted, sources[..2]);
+        assert_eq!(fs::read(part)?, b"validated official data");
+
+        let duplicate = Options {
+            source: format!("https://mirror.example/releases;{SOURCE}"),
+            ..Default::default()
+        };
+        assert_eq!(duplicate.sources().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn range_fallback_restarts_when_the_server_ignores_resume() {
+        assert!(restart_for_resume_response(128, "200", true, None).unwrap());
+        assert!(restart_for_resume_response(128, "200", false, Some(33)).unwrap());
+        assert!(!restart_for_resume_response(128, "206", true, None).unwrap());
+        assert!(restart_for_resume_response(128, "200", false, Some(18)).is_err());
+        assert!(!restart_for_resume_response(0, "200", true, None).unwrap());
+    }
+
     #[test]
     fn windows_signature_must_be_valid_or_explicitly_absent() -> Result<()> {
         assert!(signature_status("HashMismatch").is_err());
@@ -384,7 +600,7 @@ mod tests {
             offline: true,
             ..Default::default()
         };
-        assert!(fetch(&offline, SOURCE, 100, temp.path()).is_err());
+        assert!(fetch_one(&offline, SOURCE, 100, temp.path()).is_err());
         fs::write(temp.path(), b"abc")?;
         let hash = checksum(
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  x.exe",
@@ -394,6 +610,26 @@ mod tests {
         assert!(verify(temp.path(), 4, &hash).is_err());
         assert!(verify(temp.path(), 3, &"0".repeat(64)).is_err());
         assert!(checksum(&format!("{hash} other.exe"), "x.exe").is_err());
+        let release = Release {
+            tag_name: "v0.9.0".into(),
+            published_at: None,
+            body: None,
+            prerelease: false,
+            draft: false,
+            assets: Vec::new(),
+        };
+        let asset = Asset {
+            name: "MouseInc-X-v0.9.0-windows-x86_64.exe".into(),
+            browser_download_url: "https://mirror.example/file.exe".into(),
+            size: 1,
+        };
+        assert_eq!(
+            asset_sources(&release, &asset, &asset.name),
+            [
+                "https://mirror.example/file.exe",
+                "https://github.com/pastchais/MouseInc-X/releases/download/v0.9.0/MouseInc-X-v0.9.0-windows-x86_64.exe",
+            ]
+        );
         Ok(())
     }
 }

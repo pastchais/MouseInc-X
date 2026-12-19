@@ -216,7 +216,7 @@ pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
         if !s.mask(edge).has(input) {
             return false;
         }
-        let fg = unsafe { GetForegroundWindow() };
+        let fg = context::window_at_point(info.pt, unsafe { GetForegroundWindow() });
         if s.pause_in_fullscreen && context::fullscreen(fg) {
             return false;
         }

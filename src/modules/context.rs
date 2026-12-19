@@ -65,6 +65,14 @@ pub fn process_name(hwnd: HWND) -> String {
         .and_then(|p| p.rsplit('\\').next().map(str::to_lowercase))
         .unwrap_or_default()
 }
+pub fn window_at_point(point: POINT, fallback: HWND) -> HWND {
+    let window = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+    if window.is_invalid() {
+        fallback
+    } else {
+        window
+    }
+}
 pub fn shell_window(hwnd: HWND) -> bool {
     let mut buf = [0; 128];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
@@ -93,20 +101,57 @@ pub fn fullscreen(hwnd: HWND) -> bool {
         return false;
     }
     unsafe {
-        if matches!(
-            SHQueryUserNotificationState(),
-            Ok(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
-        ) {
+        let state = SHQueryUserNotificationState();
+        if hwnd == GetForegroundWindow()
+            && matches!(
+                state,
+                Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+            )
+        {
             return true;
         }
         let mut r = RECT::default();
-        if GetWindowRect(hwnd, &mut r).is_err() || IsZoomed(hwnd).as_bool() {
+        if GetWindowRect(hwnd, &mut r).is_err() {
             return false;
         }
         let Ok(info) = monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) else {
             return false;
         };
-        let m = info.rcMonitor;
-        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+        covers_monitor(r, info.rcMonitor, IsZoomed(hwnd).as_bool())
+    }
+}
+
+fn covers_monitor(window: RECT, monitor: RECT, maximized: bool) -> bool {
+    !maximized
+        && window.left <= monitor.left
+        && window.top <= monitor.top
+        && window.right >= monitor.right
+        && window.bottom >= monitor.bottom
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_geometry_requires_unmaximized_monitor_coverage() {
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert!(covers_monitor(monitor, monitor, false));
+        assert!(!covers_monitor(monitor, monitor, true));
+        assert!(!covers_monitor(
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1919,
+                bottom: 1080,
+            },
+            monitor,
+            false
+        ));
     }
 }

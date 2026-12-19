@@ -454,7 +454,10 @@ impl Settings {
                 )),
         );
         panel = panel
-            .child(note(format!("更新源 · {}", opt.source), cx))
+            .child(note(
+                format!("更新线路 · {} · 官方 GitHub 自动回退", opt.source),
+                cx,
+            ))
             .child(note(
                 format!(
                     "代理 · {}",
@@ -466,7 +469,7 @@ impl Settings {
                 ),
                 cx,
             ));
-        let (source, url) = self.new_name("HTTPS Releases 地址", w, cx);
+        let (source, url) = self.new_name("HTTPS Releases 地址，可用分号分隔线路", w, cx);
         let (proxy, address) = self.new_name("代理地址，留空跟随环境", w, cx);
         panel
             .child(
