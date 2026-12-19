@@ -3,6 +3,7 @@ pub mod hotkey_parse;
 mod input_sim;
 pub mod launcher;
 pub mod selection;
+pub(crate) mod volume;
 mod window_ops;
 use crate::{
     config::*,

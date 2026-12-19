@@ -1,4 +1,4 @@
-use super::hotkey_parse::parse;
+use super::{hotkey_parse::parse, volume};
 use crate::pointer::down;
 use anyhow::{Result, ensure};
 use windows::Win32::{
@@ -55,6 +55,13 @@ fn send(target: HWND, events: &[INPUT]) -> Result<()> {
 }
 pub fn chord(target: HWND, text: &str) -> Result<()> {
     let chord = parse(text)?;
+    if chord.modifiers == 0 && volume::is_volume_key(chord.key) {
+        ensure!(
+            !target.is_invalid() && unsafe { GetForegroundWindow() } == target,
+            "前台窗口已变化，取消发送"
+        );
+        return volume::adjust_key(chord.key);
+    }
     let mut events = release_modifiers();
     let mods: Vec<_> = chord.modifier_keys().collect();
     events.extend(mods.iter().map(|&vk| key(vk, false)));

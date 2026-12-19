@@ -254,6 +254,34 @@ impl Settings {
                 )
             }
         }
-        body.child(diff).child(history)
+        let about = card(cx).gap_2().child(heading("关于 MouseInc-X")).child(
+            row()
+                .flex_wrap()
+                .justify_between()
+                .child(note(
+                    format!("版本 v{} · Windows x64", env!("CARGO_PKG_VERSION")),
+                    cx,
+                ))
+                .child(
+                    row()
+                        .child(button(cx, "about-project", "项目主页", |_| {
+                            crate::actions::launcher::shell(
+                                "https://github.com/pastchais/MouseInc-X",
+                                "",
+                                "",
+                                false,
+                            )
+                        }))
+                        .child(button(cx, "about-releases", "发布记录", |_| {
+                            crate::actions::launcher::shell(
+                                "https://github.com/pastchais/MouseInc-X/releases",
+                                "",
+                                "",
+                                false,
+                            )
+                        })),
+                ),
+        );
+        body.child(diff).child(history).child(about)
     }
 }

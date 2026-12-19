@@ -146,7 +146,7 @@ pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
                 if state.phase != Phase::Idle {
                     return false;
                 }
-                let fg = unsafe { GetForegroundWindow() };
+                let fg = context::window_at_point(info.pt, unsafe { GetForegroundWindow() });
                 // The settings canvas accepts right-drag too. Bypass global dispatch even
                 // on the first click, before Windows activates the settings window.
                 let target = unsafe { GetAncestor(WindowFromPoint(info.pt), GA_ROOT) };
