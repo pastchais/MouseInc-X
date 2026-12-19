@@ -133,7 +133,6 @@ impl Release {
             found.next().is_none() && (1..=limit).contains(&file.size),
             "附件重复或大小异常"
         );
-        https(&file.browser_download_url)?;
         Ok(file)
     }
 }
@@ -255,6 +254,9 @@ fn restart_for_resume_response(
     success: bool,
     code: Option<i32>,
 ) -> Result<bool> {
+    if existing > 0 && status == "416" {
+        return Ok(true);
+    }
     if existing > 0 && status == "200" && (success || code == Some(33)) {
         return Ok(true);
     }
@@ -288,6 +290,60 @@ fn try_sources<T>(
         }
     }
     bail!("所有更新线路均失败：{}", errors.join("；"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AssetPair {
+    checksum_url: String,
+    executable_url: String,
+}
+
+fn safe_asset_url(raw: &str) -> Option<String> {
+    https(raw).ok().map(Into::into)
+}
+
+fn asset_pairs(
+    release: &Release,
+    checksum: &Asset,
+    executable: &Asset,
+    checksum_name: &str,
+    executable_name: &str,
+) -> Vec<AssetPair> {
+    let mut pairs = Vec::new();
+    if let (Some(checksum_url), Some(executable_url)) = (
+        safe_asset_url(&checksum.browser_download_url),
+        safe_asset_url(&executable.browser_download_url),
+    ) {
+        pairs.push(AssetPair {
+            checksum_url,
+            executable_url,
+        });
+    }
+    let official = AssetPair {
+        checksum_url: official_asset_url(&release.tag_name, checksum_name),
+        executable_url: official_asset_url(&release.tag_name, executable_name),
+    };
+    if !pairs.contains(&official) {
+        pairs.push(official);
+    }
+    pairs
+}
+
+fn try_asset_pairs<T>(
+    pairs: &[AssetPair],
+    mut attempt: impl FnMut(&AssetPair) -> Result<T>,
+) -> Result<T> {
+    let mut errors = Vec::new();
+    for pair in pairs {
+        match attempt(pair) {
+            Ok(result) => return Ok(result),
+            Err(error) => errors.push(format!(
+                "校验和 {} 与程序 {}：{error:#}",
+                pair.checksum_url, pair.executable_url
+            )),
+        }
+    }
+    bail!("所有更新附件线路均失败：{}", errors.join("；"))
 }
 
 fn fetch_sources<T>(
@@ -430,15 +486,6 @@ fn official_asset_url(tag: &str, name: &str) -> String {
     format!("https://github.com/pastchais/MouseInc-X/releases/download/{tag}/{name}")
 }
 
-fn asset_sources(release: &Release, asset: &Asset, name: &str) -> Vec<String> {
-    let mut sources = vec![asset.browser_download_url.clone()];
-    let official = official_asset_url(&release.tag_name, name);
-    if sources[0] != official {
-        sources.push(official);
-    }
-    sources
-}
-
 fn signature(path: &Path) -> Result<bool> {
     let result = system_tool(r"WindowsPowerShell\v1.0\powershell.exe")?
         .env_remove("PSModulePath")
@@ -485,38 +532,42 @@ pub fn download(options: &Options, release: &Release) -> Result<Package> {
             .any(|a| a.name.ends_with(".sig") || a.name.ends_with(".asc")),
         "此版本包含暂不支持的分离签名，请手动验证"
     );
-    let temp = NamedTempFile::new()?.into_temp_path();
-    let hash = fetch_sources(
-        options,
-        &asset_sources(release, sum, &format!("{name}.sha256")),
-        sum.size,
-        &temp,
-        &format!("{name}.sha256"),
-        |file| {
-            ensure!(file.metadata()?.len() == sum.size, "校验文件下载中断");
-            checksum(&fs::read_to_string(file)?, &name)
-        },
-    )?;
+    let checksum_path = NamedTempFile::new()?.into_temp_path();
     let path = tempfile::Builder::new()
         .suffix(".exe")
         .tempfile()?
         .into_temp_path();
-    let signed = fetch_sources(
-        options,
-        &asset_sources(release, exe, &name),
-        exe.size,
-        &path,
-        &name,
-        |file| {
-            verify(file, exe.size, &hash)?;
-            let signed = signature(file)?;
-            ensure!(
-                signed || !signature(&std::env::current_exe()?)?,
-                "已签名版本禁止升级到无签名程序"
-            );
-            Ok(signed)
-        },
-    )?;
+    let pairs = asset_pairs(release, sum, exe, &format!("{name}.sha256"), &name);
+    let (hash, signed) = try_asset_pairs(&pairs, |pair| {
+        let hash = fetch_sources(
+            options,
+            std::slice::from_ref(&pair.checksum_url),
+            sum.size,
+            &checksum_path,
+            &format!("{name}.sha256"),
+            |file| {
+                ensure!(file.metadata()?.len() == sum.size, "校验文件下载中断");
+                checksum(&fs::read_to_string(file)?, &name)
+            },
+        )?;
+        let signed = fetch_sources(
+            options,
+            std::slice::from_ref(&pair.executable_url),
+            exe.size,
+            &path,
+            &name,
+            |file| {
+                verify(file, exe.size, &hash)?;
+                let signed = signature(file)?;
+                ensure!(
+                    signed || !signature(&std::env::current_exe()?)?,
+                    "已签名版本禁止升级到无签名程序"
+                );
+                Ok(signed)
+            },
+        )?;
+        Ok((hash, signed))
+    })?;
     record(Event::UpdateVerified);
     Ok(Package {
         path,
@@ -575,7 +626,9 @@ mod tests {
         assert!(restart_for_resume_response(128, "200", true, None).unwrap());
         assert!(restart_for_resume_response(128, "200", false, Some(33)).unwrap());
         assert!(!restart_for_resume_response(128, "206", true, None).unwrap());
+        assert!(restart_for_resume_response(128, "416", false, Some(22)).unwrap());
         assert!(restart_for_resume_response(128, "200", false, Some(18)).is_err());
+        assert!(restart_for_resume_response(0, "416", false, Some(22)).is_err());
         assert!(!restart_for_resume_response(0, "200", true, None).unwrap());
     }
 
@@ -618,18 +671,108 @@ mod tests {
             draft: false,
             assets: Vec::new(),
         };
-        let asset = Asset {
+        let executable = Asset {
             name: "MouseInc-X-v0.9.0-windows-x86_64.exe".into(),
             browser_download_url: "https://mirror.example/file.exe".into(),
+            size: 3,
+        };
+        let sum = Asset {
+            name: format!("{}.sha256", executable.name),
+            browser_download_url: "https://mirror.example/file.exe.sha256".into(),
             size: 1,
         };
+        let pairs = asset_pairs(&release, &sum, &executable, &sum.name, &executable.name);
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].checksum_url, sum.browser_download_url);
+        assert_eq!(pairs[0].executable_url, executable.browser_download_url);
         assert_eq!(
-            asset_sources(&release, &asset, &asset.name),
-            [
-                "https://mirror.example/file.exe",
-                "https://github.com/pastchais/MouseInc-X/releases/download/v0.9.0/MouseInc-X-v0.9.0-windows-x86_64.exe",
-            ]
+            pairs[1].checksum_url,
+            official_asset_url(&release.tag_name, &sum.name)
         );
+        assert_eq!(
+            pairs[1].executable_url,
+            official_asset_url(&release.tag_name, &executable.name)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_primary_asset_urls_leave_the_official_pair_available() {
+        let mut release = Release {
+            tag_name: "v0.9.0".into(),
+            published_at: None,
+            body: None,
+            prerelease: false,
+            draft: false,
+            assets: Vec::new(),
+        };
+        let sum = Asset {
+            name: "MouseInc-X-v0.9.0-windows-x86_64.exe.sha256".into(),
+            browser_download_url: "http://mirror.example/file.sha256".into(),
+            size: 1,
+        };
+        let executable = Asset {
+            name: "MouseInc-X-v0.9.0-windows-x86_64.exe".into(),
+            browser_download_url: "not a URL".into(),
+            size: 1,
+        };
+        release.assets = vec![sum.clone(), executable.clone()];
+        assert!(release.asset(&sum.name, 10).is_ok());
+        assert!(release.asset(&executable.name, 10).is_ok());
+        let pairs = asset_pairs(&release, &sum, &executable, &sum.name, &executable.name);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(
+            pairs[0].checksum_url,
+            official_asset_url(&release.tag_name, &sum.name)
+        );
+        assert_eq!(
+            pairs[0].executable_url,
+            official_asset_url(&release.tag_name, &executable.name)
+        );
+    }
+
+    #[test]
+    fn checksum_failure_retries_the_matching_official_executable_pair() -> Result<()> {
+        let release = Release {
+            tag_name: "v0.9.0".into(),
+            published_at: None,
+            body: None,
+            prerelease: false,
+            draft: false,
+            assets: Vec::new(),
+        };
+        let checksum_name = "MouseInc-X-v0.9.0-windows-x86_64.exe.sha256";
+        let executable_name = "MouseInc-X-v0.9.0-windows-x86_64.exe";
+        let pairs = asset_pairs(
+            &release,
+            &Asset {
+                name: checksum_name.into(),
+                browser_download_url: "https://mirror.example/file.exe.sha256".into(),
+                size: 1,
+            },
+            &Asset {
+                name: executable_name.into(),
+                browser_download_url: "https://mirror.example/file.exe".into(),
+                size: 3,
+            },
+            checksum_name,
+            executable_name,
+        );
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let mut attempted = Vec::new();
+        let selected = try_asset_pairs(&pairs, |pair| {
+            attempted.push(pair.clone());
+            let provided = if pair == &pairs[0] {
+                "0".repeat(64)
+            } else {
+                expected.to_owned()
+            };
+            let hash = checksum(&provided, executable_name)?;
+            ensure!(hash == expected, "SHA-256 不匹配");
+            Ok(pair.clone())
+        })?;
+        assert_eq!(attempted, pairs);
+        assert_eq!(selected, pairs[1]);
         Ok(())
     }
 }

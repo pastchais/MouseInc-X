@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, ensure};
-use std::marker::PhantomData;
+use std::{
+    marker::PhantomData,
+    sync::{OnceLock, mpsc},
+};
 use windows::{
     Win32::{
         Foundation::RPC_E_CHANGED_MODE,
@@ -41,13 +44,14 @@ impl Drop for Apartment {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Level {
+    scalar: f32,
     percent: u8,
     muted: bool,
 }
 
 impl Level {
     fn audible(self) -> bool {
-        !self.muted && self.percent > 0
+        !self.muted && self.scalar > 0.0
     }
 }
 
@@ -60,7 +64,7 @@ fn next_scalar(scalar: f32, vk: u16) -> Option<f32> {
 }
 
 fn should_play(vk: u16, before: Level, after: Level) -> bool {
-    vk != VOLUME_MUTE && before.percent != after.percent && after.audible()
+    vk != VOLUME_MUTE && before.scalar != after.scalar && after.audible()
 }
 
 pub(crate) fn is_volume_key(vk: u16) -> bool {
@@ -88,8 +92,10 @@ fn read_level(endpoint: &IAudioEndpointVolume) -> Result<Level> {
             .context("读取输出音量失败")?
     };
     let muted = unsafe { endpoint.GetMute().context("读取静音状态失败")? }.as_bool();
+    let scalar = scalar.clamp(0.0, 1.0);
     Ok(Level {
-        percent: (scalar.clamp(0.0, 1.0) * 100.0).round() as u8,
+        scalar,
+        percent: (scalar * 100.0).round() as u8,
         muted,
     })
 }
@@ -121,17 +127,45 @@ fn wav(percent: u8) -> Vec<u8> {
     out
 }
 
-fn play(percent: u8) -> Result<()> {
-    let bytes = wav(percent);
-    let played = unsafe {
+fn play(bytes: &[u8]) -> bool {
+    unsafe {
         PlaySoundA(
             PCSTR(bytes.as_ptr()),
             None,
             SND_MEMORY | SND_SYNC | SND_NODEFAULT,
         )
-    };
-    ensure!(played.as_bool(), "音量反馈播放失败");
-    Ok(())
+        .as_bool()
+    }
+}
+
+fn enqueue(sender: &mpsc::Sender<u8>, percent: u8) -> Result<()> {
+    sender.send(percent).context("音量反馈播放线程已退出")
+}
+
+fn playback_sender() -> Result<&'static mpsc::Sender<u8>> {
+    static PLAYBACK: OnceLock<std::result::Result<mpsc::Sender<u8>, String>> = OnceLock::new();
+    match PLAYBACK.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("MouseInc-X volume feedback".into())
+            .spawn(move || {
+                while let Ok(percent) = receiver.recv() {
+                    let bytes = wav(percent);
+                    if !play(&bytes) {
+                        crate::diagnostics::record(crate::diagnostics::Event::DispatchFailed);
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(sender)
+    }) {
+        Ok(sender) => Ok(sender),
+        Err(error) => anyhow::bail!("无法启动音量反馈播放线程：{error}"),
+    }
+}
+
+fn queue_play(percent: u8) -> Result<()> {
+    enqueue(playback_sender()?, percent)
 }
 
 pub(crate) fn adjust_key(vk: u16) -> Result<()> {
@@ -139,7 +173,7 @@ pub(crate) fn adjust_key(vk: u16) -> Result<()> {
     let _apartment = Apartment::enter()?;
     let endpoint = endpoint()?;
     let before = read_level(&endpoint)?;
-    if let Some(scalar) = next_scalar(f32::from(before.percent) / 100.0, vk) {
+    if let Some(scalar) = next_scalar(before.scalar, vk) {
         unsafe { endpoint.SetMasterVolumeLevelScalar(scalar, std::ptr::null()) }.context(
             if vk == VOLUME_UP {
                 "增大系统音量失败"
@@ -152,7 +186,7 @@ pub(crate) fn adjust_key(vk: u16) -> Result<()> {
     }
     let after = read_level(&endpoint)?;
     if should_play(vk, before, after) {
-        play(after.percent)?;
+        queue_play(after.percent)?;
     }
     Ok(())
 }
@@ -181,6 +215,7 @@ mod tests {
     fn muted_or_zero_levels_are_not_audible() {
         assert!(
             !Level {
+                scalar: 0.0,
                 percent: 0,
                 muted: false
             }
@@ -188,6 +223,7 @@ mod tests {
         );
         assert!(
             !Level {
+                scalar: 0.8,
                 percent: 80,
                 muted: true
             }
@@ -195,6 +231,7 @@ mod tests {
         );
         assert!(
             Level {
+                scalar: 0.8,
                 percent: 80,
                 muted: false
             }
@@ -205,6 +242,7 @@ mod tests {
     #[test]
     fn volume_feedback_skips_mute_zero_and_unchanged_levels() {
         let normal = Level {
+            scalar: 0.5,
             percent: 50,
             muted: false,
         };
@@ -212,6 +250,7 @@ mod tests {
             VOLUME_UP,
             normal,
             Level {
+                scalar: 0.52,
                 percent: 52,
                 ..normal
             }
@@ -221,6 +260,7 @@ mod tests {
             VOLUME_MUTE,
             normal,
             Level {
+                scalar: 0.5,
                 muted: true,
                 ..normal
             }
@@ -228,10 +268,12 @@ mod tests {
         assert!(!should_play(
             VOLUME_DOWN,
             Level {
+                scalar: 0.02,
                 percent: 2,
                 ..normal
             },
             Level {
+                scalar: 0.0,
                 percent: 0,
                 ..normal
             }
@@ -239,10 +281,12 @@ mod tests {
         assert!(!should_play(
             VOLUME_UP,
             Level {
+                scalar: 1.0,
                 percent: 100,
                 ..normal
             },
             Level {
+                scalar: 1.0,
                 percent: 100,
                 ..normal
             }
@@ -256,5 +300,31 @@ mod tests {
         assert_eq!(next_scalar(0.0, VOLUME_DOWN), Some(0.0));
         assert_eq!(next_scalar(0.5, VOLUME_MUTE), None);
         assert_eq!(next_scalar(0.5, 179), None);
+    }
+
+    #[test]
+    fn raw_scalar_detects_changes_hidden_by_rounded_percent() {
+        let before = Level {
+            scalar: 0.995,
+            percent: 100,
+            muted: false,
+        };
+        let after = Level {
+            scalar: 1.0,
+            percent: 100,
+            muted: false,
+        };
+        assert!(should_play(VOLUME_UP, before, after));
+        assert!(!should_play(VOLUME_UP, after, after));
+    }
+
+    #[test]
+    fn playback_requests_keep_fifo_order() -> Result<()> {
+        let (sender, receiver) = mpsc::channel();
+        for percent in [22, 24, 26] {
+            enqueue(&sender, percent)?;
+        }
+        assert_eq!(receiver.try_iter().collect::<Vec<_>>(), [22, 24, 26]);
+        Ok(())
     }
 }
