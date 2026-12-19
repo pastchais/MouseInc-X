@@ -267,24 +267,31 @@ fn restart_for_resume_response(
     Ok(false)
 }
 
-fn part_path(identity: &str) -> Result<PathBuf> {
+fn part_path_in(root: &Path, identity: &str, source: &str) -> PathBuf {
+    let mut sha = Sha256::new();
+    sha.update(identity.as_bytes());
+    sha.update([0]);
+    sha.update(source.as_bytes());
+    root.join(format!("{:x}.part", sha.finalize()))
+}
+
+fn part_path(identity: &str, source: &str) -> Result<PathBuf> {
     let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("缺少 LOCALAPPDATA")?)
         .join("MouseInc-X")
         .join("updates");
     fs::create_dir_all(&root)?;
-    let mut sha = Sha256::new();
-    sha.update(identity.as_bytes());
-    Ok(root.join(format!("{:x}.part", sha.finalize())))
+    Ok(part_path_in(&root, identity, source))
 }
 
 fn try_sources<T>(
     sources: &[String],
-    part: &Path,
+    mut part_path: impl FnMut(&str) -> Result<PathBuf>,
     mut attempt: impl FnMut(&str, &Path) -> Result<T>,
 ) -> Result<T> {
     let mut errors = Vec::new();
     for source in sources {
-        match attempt(source, part) {
+        let part = part_path(source)?;
+        match attempt(source, &part) {
             Ok(result) => return Ok(result),
             Err(error) => errors.push(format!("{source} · {error:#}")),
         }
@@ -357,28 +364,31 @@ fn fetch_sources<T>(
     let _guard = FETCH_LOCK
         .lock()
         .map_err(|_| anyhow::anyhow!("更新下载锁损坏"))?;
-    let part = part_path(identity)?;
-    let result = try_sources(sources, &part, |source, part| {
-        let downloaded = match fetch_one(options, source, limit, part) {
-            Ok(()) => Ok(()),
-            Err(first) if part.metadata().is_ok_and(|meta| meta.len() > 0) => {
-                fetch_one(options, source, limit, part)
-                    .with_context(|| format!("首次失败：{first:#}"))
-            }
-            Err(error) => Err(error),
-        };
-        downloaded?;
-        match validate(part) {
-            Ok(result) => Ok(result),
-            Err(error) => {
-                fs::remove_file(part)?;
-                Err(error)
-            }
-        }
-    })?;
-    fs::copy(&part, file)?;
-    fs::remove_file(part)?;
-    Ok(result)
+    try_sources(
+        sources,
+        |source| part_path(identity, source),
+        |source, part| {
+            let downloaded = match fetch_one(options, source, limit, part) {
+                Ok(()) => Ok(()),
+                Err(first) if part.metadata().is_ok_and(|meta| meta.len() > 0) => {
+                    fetch_one(options, source, limit, part)
+                        .with_context(|| format!("首次失败：{first:#}"))
+                }
+                Err(error) => Err(error),
+            };
+            downloaded?;
+            let result = match validate(part) {
+                Ok(result) => result,
+                Err(error) => {
+                    fs::remove_file(part)?;
+                    return Err(error);
+                }
+            };
+            fs::copy(part, file)?;
+            fs::remove_file(part)?;
+            Ok(result)
+        },
+    )
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -598,26 +608,65 @@ mod tests {
         let sources = options.sources();
         let mut attempted = Vec::new();
         let dir = tempfile::tempdir()?;
-        let part = dir.path().join("release.part");
-        let selected = try_sources(&sources, &part, |source: &str, part: &Path| {
-            attempted.push(source.to_owned());
-            if source == sources[0] {
-                fs::write(part, b"incomplete mirror data")?;
-                fs::remove_file(part)?;
-                bail!("线路不可用")
-            }
-            fs::write(part, b"validated official data")?;
-            Ok(source.to_owned())
-        })?;
+        let selected = try_sources(
+            &sources,
+            |source| Ok(part_path_in(dir.path(), "release-index", source)),
+            |source: &str, part: &Path| {
+                attempted.push(source.to_owned());
+                if source == sources[0] {
+                    fs::write(part, b"incomplete mirror data")?;
+                    bail!("线路不可用")
+                }
+                fs::write(part, b"validated official data")?;
+                Ok(source.to_owned())
+            },
+        )?;
         assert_eq!(selected, sources[1]);
         assert_eq!(attempted, sources[..2]);
-        assert_eq!(fs::read(part)?, b"validated official data");
+        assert_eq!(
+            fs::read(part_path_in(dir.path(), "release-index", &sources[0]))?,
+            b"incomplete mirror data"
+        );
+        assert_eq!(
+            fs::read(part_path_in(dir.path(), "release-index", &sources[1]))?,
+            b"validated official data"
+        );
 
         let duplicate = Options {
             source: format!("https://mirror.example/releases;{SOURCE}"),
             ..Default::default()
         };
         assert_eq!(duplicate.sources().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_mirror_download_does_not_seed_the_official_resume_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sources = [
+            "https://mirror.example/file.exe".to_owned(),
+            "https://github.com/pastchais/MouseInc-X/releases/download/v0.9.0/file.exe".to_owned(),
+        ];
+        let mut attempts = Vec::new();
+        let selected = try_sources(
+            &sources,
+            |source| Ok(part_path_in(dir.path(), "file.exe", source)),
+            |source, part| {
+                attempts.push((source.to_owned(), part.to_path_buf()));
+                if source == sources[0] {
+                    fs::write(part, b"mirror-only prefix")?;
+                    bail!("连接中断")
+                }
+                ensure!(!part.exists(), "官方线路继承了镜像残片");
+                fs::write(part, b"complete official file")?;
+                Ok(source.to_owned())
+            },
+        )?;
+
+        assert_eq!(selected, sources[1]);
+        assert_ne!(attempts[0].1, attempts[1].1);
+        assert_eq!(fs::read(&attempts[0].1)?, b"mirror-only prefix");
+        assert_eq!(fs::read(&attempts[1].1)?, b"complete official file");
         Ok(())
     }
 
