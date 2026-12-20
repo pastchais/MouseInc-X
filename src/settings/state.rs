@@ -257,7 +257,9 @@ fn send(client: &mut Client, r: Request) -> Result<Reply> {
     }
 }
 fn compatibility_error(version: &str) -> Option<String> {
-    if Version::parse(version).is_ok_and(|v| v >= Version::new(0, 14, 0)) {
+    if Version::parse(version).is_ok_and(|v| {
+        (v >= Version::new(0, 1, 0) && v < Version::new(0, 2, 0)) || v >= Version::new(0, 14, 0)
+    }) {
         return None;
     }
     Some(format!(
@@ -1265,13 +1267,18 @@ mod tests {
     }
 
     #[test]
-    fn version_gate_rejects_legacy_and_unrecognized_cores() {
+    fn version_gate_accepts_supported_cores_and_rejects_legacy_cores() {
         assert!(compatibility_error("0.9.1").is_some());
         assert!(compatibility_error("0.10.0").is_some());
         assert!(compatibility_error("0.11.0-rc.1").is_some());
         assert!(compatibility_error("unknown").is_some());
         assert!(compatibility_error("0.11.0").is_some());
+        assert!(compatibility_error("0.1.0-rc.1").is_some());
+        assert!(compatibility_error("0.1.0").is_none());
+        assert!(compatibility_error("0.1.1").is_none());
+        assert!(compatibility_error("0.2.0").is_some());
         assert!(compatibility_error("0.14.0").is_none());
+        assert!(compatibility_error(env!("CARGO_PKG_VERSION")).is_none());
     }
 
     #[test]
