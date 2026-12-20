@@ -203,14 +203,7 @@ impl HotCornerEngine {
             return Ok(None);
         }
         let proc_name = context::process_name(fg);
-        if !proc_name.is_empty()
-            && (!cfg.enabled_for(ModuleId::HotCorner, &proc_name)
-                || cfg
-                    .hot_corner
-                    .excluded_apps
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(&proc_name)))
-        {
+        if !cfg.module_policy(ModuleId::HotCorner, &proc_name).effective {
             self.detector.reset();
             return Ok(None);
         }

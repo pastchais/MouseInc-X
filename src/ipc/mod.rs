@@ -2,12 +2,16 @@
 pub mod client;
 pub mod server;
 use crate::{
-    config::{self, Config},
+    config::{self, Config, retired_module},
     modules::ModuleId,
 };
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, value::StringDeserializer},
+};
 use std::{
+    collections::BTreeMap,
     io::{BufRead, Read, Write},
     path::Path,
 };
@@ -48,6 +52,8 @@ pub enum Request {
     SetPaused(bool),
     SetPractice(bool),
     TriggerPointerPreview,
+    #[cfg(feature = "settings-ui")]
+    TriggerEchoPreview,
     TriggerRadialPreview {
         profile_id: Option<String>,
         page_index: usize,
@@ -65,13 +71,40 @@ pub enum Reply {
         paused: bool,
         preview_active: bool,
         config_path: String,
+        #[serde(deserialize_with = "read_running_modules")]
         running: Vec<ModuleId>,
+        #[serde(default, deserialize_with = "read_module_switches")]
+        module_switches: BTreeMap<ModuleId, bool>,
         hotkey_error: Option<String>,
         #[serde(default)]
         hotkey_conflicts: Vec<String>,
     },
     Error(String),
 }
+
+// 先读取旧核心状态，再由设置中心提示所需版本。
+fn read_running_modules<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ModuleId>, D::Error> {
+    Vec::<String>::deserialize(deserializer)?
+        .into_iter()
+        .filter(|id| !retired_module(id))
+        .map(|id| ModuleId::deserialize(StringDeserializer::<D::Error>::new(id)))
+        .collect()
+}
+
+fn read_module_switches<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<ModuleId, bool>, D::Error> {
+    BTreeMap::<String, bool>::deserialize(deserializer)?
+        .into_iter()
+        .filter(|(id, _)| !retired_module(id))
+        .map(|(id, on)| {
+            ModuleId::deserialize(StringDeserializer::<D::Error>::new(id)).map(|id| (id, on))
+        })
+        .collect()
+}
+
 fn read<T: DeserializeOwned>(stream: &mut impl BufRead) -> Result<Option<Message<T>>> {
     let mut bytes = Vec::new();
     if stream
@@ -107,6 +140,42 @@ mod tests {
     use windows::Win32::{
         Foundation::*, System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::*,
     };
+
+    #[test]
+    fn decodes_status_from_core_with_retired_modules() -> Result<()> {
+        let mut frame = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "request_id": 2,
+            "body": {"Status": {
+                "version": "0.10.0",
+                "paused": false,
+                "preview_active": false,
+                "config_path": "MouseInc-X.json",
+                "running": ["Keycast", "ActionHistory", "LiveEcho"],
+                "module_switches": {"ActionHistory": true, "Keycast": true, "LiveEcho": true},
+                "hotkey_error": null
+            }}
+        }))?;
+        frame.push(b'\n');
+        let reply = read::<Reply>(&mut frame.as_slice())?.unwrap();
+        match reply.body {
+            Reply::Status {
+                version,
+                running,
+                module_switches,
+                ..
+            } => {
+                assert_eq!(version, "0.10.0");
+                assert_eq!(running, vec![ModuleId::LiveEcho]);
+                assert_eq!(
+                    module_switches,
+                    BTreeMap::from([(ModuleId::LiveEcho, true)])
+                );
+            }
+            _ => panic!("预期状态响应"),
+        }
+        Ok(())
+    }
 
     #[test]
     fn pipe_roundtrip_disconnect_restores_saved_config() -> Result<()> {

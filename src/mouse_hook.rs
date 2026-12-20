@@ -1,4 +1,4 @@
-use crate::{enhance, gesture};
+use crate::{enhance, gesture, presentation::echo};
 use anyhow::Result;
 use std::cell::Cell;
 use windows::Win32::{
@@ -12,7 +12,12 @@ thread_local! {
 }
 
 pub fn set_radial_visible(visible: bool) {
-    RADIAL_VISIBLE.with(|c| c.set(visible));
+    let was_visible = RADIAL_VISIBLE.with(|c| c.replace(visible));
+    if visible && !was_visible {
+        echo::dismiss_mouse();
+        crate::drag_tools::cancel();
+        enhance::window_enhance::cancel();
+    }
 }
 
 unsafe extern "system" fn shared_hook_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -28,13 +33,18 @@ unsafe extern "system" fn shared_hook_proc(code: i32, w: WPARAM, l: LPARAM) -> L
             | WM_LBUTTONUP
             | WM_MBUTTONDOWN
             | WM_MBUTTONUP
+            | WM_XBUTTONDOWN
+            | WM_XBUTTONUP
             | WM_MOUSEMOVE
             | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
     ) {
         return unsafe { CallNextHookEx(None, code, w, l) };
     }
     let info = unsafe { &*(l.0 as *const MSLLHOOKSTRUCT) };
-    if info.flags & LLMHF_INJECTED != 0 || RADIAL_VISIBLE.with(Cell::get) {
+    if info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0
+        || RADIAL_VISIBLE.with(Cell::get)
+    {
         return unsafe { CallNextHookEx(None, code, w, l) };
     }
 
@@ -43,15 +53,24 @@ unsafe extern "system" fn shared_hook_proc(code: i32, w: WPARAM, l: LPARAM) -> L
         return LRESULT(1);
     }
     // Priority 2: MouseGesture (right-button gestures & right-hold wheel switch)
-    if gesture::on_mouse_hook(msg, info) {
-        return LRESULT(1);
+    match gesture::on_mouse_hook(msg, info) {
+        gesture::HookResult::Consume => return LRESULT(1),
+        gesture::HookResult::PassThrough => {
+            crate::drag_tools::observe_mouse(msg, info);
+            echo::observe_mouse(msg, info);
+            return unsafe { CallNextHookEx(None, code, w, l) };
+        }
+        gesture::HookResult::Continue => {}
     }
     // Priority 3: WheelEdge (screen edge scroll / middle click)
     if enhance::wheel_edge::on_mouse_hook(msg, info) {
         return LRESULT(1);
     }
     // Priority 4: WindowEnhance wheel-through & natural scroll
-    if enhance::window_enhance::on_wheel_hook(msg, info) {
+    let handled_wheel = enhance::window_enhance::on_wheel_hook(msg, info);
+    crate::drag_tools::observe_mouse(msg, info);
+    echo::observe_mouse(msg, info);
+    if handled_wheel {
         return LRESULT(1);
     }
 
@@ -60,7 +79,7 @@ unsafe extern "system" fn shared_hook_proc(code: i32, w: WPARAM, l: LPARAM) -> L
 
 /// Single shared low-level mouse hook owned by the daemon.
 /// Installed strictly when at least one hook-dependent module
-/// (`MouseGesture`, `WheelEdge`, `WindowEnhance`) is running.
+/// (`MouseGesture`, `WheelEdge`, `WindowEnhance`, or mouse feedback) is running.
 #[derive(Default)]
 pub struct MouseHook {
     hook: Option<HHOOK>,

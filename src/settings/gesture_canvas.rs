@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::GestureConfig;
+use crate::config::{Action, GestureConfig};
 use crate::gesture::{edit, recognizer, resolver};
 use std::{cell::Cell, rc::Rc};
 
@@ -24,31 +24,34 @@ pub(super) struct Trial {
 }
 
 impl Trial {
-    fn summary(
+    pub(super) fn summary(
         &self,
         cfg: &Config,
         app: &str,
         resolved: Option<&resolver::ResolvedRule>,
     ) -> String {
-        if let Some(reason) = resolver::blocked_reason(cfg, app) {
-            return reason.into();
-        }
+        let blocked = resolver::blocked_reason(cfg, app);
         if self.too_short {
-            return format!("移动距离不足 · 起笔 {} dp", cfg.gesture.start_distance);
+            return blocked.map(str::to_owned).unwrap_or_else(|| {
+                format!("移动距离不足 · 起笔 {} dp", cfg.gesture.start_distance)
+            });
         }
         let Some(hit) = self.matched() else {
-            return "未匹配模板".into();
+            return blocked.unwrap_or("未匹配模板").into();
         };
+        let sign = recognized_sign(&hit.sign);
+        if let Some(reason) = blocked {
+            return format!("{sign} · {reason}");
+        }
         let Some(rule) = resolved else {
-            return format!("已识别 {}，当前应用没有对应动作", hit.sign);
+            return format!("{sign} · 当前应用没有对应动作");
         };
-        let action = rule
-            .rule
-            .actions
-            .first()
-            .map(Settings::action_summary)
-            .unwrap_or_else(|| "尚未添加动作".into());
-        format!("{} · {} · 来源 {}", rule.rule.name, action, rule.source)
+        format!(
+            "{sign} · {} · {} · {}",
+            rule.rule.name,
+            rule.source,
+            binding_actions(&rule.rule.actions)
+        )
     }
 
     pub(super) fn evaluate(cfg: &GestureConfig, points: &[[f32; 2]]) -> Self {
@@ -88,6 +91,56 @@ impl Trial {
             .first()
             .filter(|c| c.score >= self.threshold)
     }
+}
+
+fn recognized_sign(sign: &str) -> String {
+    let direction = crate::presentation::Source::direction_label(sign);
+    format!("手势 {}", direction.as_deref().unwrap_or(sign))
+}
+
+fn binding_actions(actions: &[Action]) -> String {
+    match actions {
+        [] => "尚未添加动作".into(),
+        [only] => Settings::action_summary(only),
+        [first, ..] => format!(
+            "{} 等 {} 个动作",
+            Settings::action_summary(first),
+            actions.len()
+        ),
+    }
+}
+
+fn validate_trial_hit(cfg: &Config, app: &str, expected: &resolver::ResolvedRule) -> Result<()> {
+    let rules = resolver::resolve(cfg, Some(app));
+    let current = rules.get(&expected.rule.sign);
+    ensure!(current == Some(expected), "规则已变更，请重新确认试画结果");
+    Ok(())
+}
+
+fn add_trial_stroke(
+    gesture: &mut GestureConfig,
+    app: &str,
+    points: &[[f32; 2]],
+) -> Result<(usize, usize)> {
+    let mut next = gesture.clone();
+    let scope = views::app_rules::ensure_gesture_scope(&mut next, app)?;
+    let signs = edit::signs(&next);
+    let mut suffix = 1;
+    let sign = loop {
+        let sign = format!("自定义 {suffix}");
+        if !signs
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&sign))
+            && edit::reference_count(&next, &sign) == 0
+        {
+            break sign;
+        }
+        suffix += 1;
+    };
+    edit::save_template(&mut next, None, &sign, points)?;
+    let index = edit::new_rule(&mut next, scope, Some(&sign))?;
+    *gesture = next;
+    Ok((scope, index))
 }
 
 fn stroke_path(origin: Point<Pixels>, pts: &[[f32; 2]]) -> Option<Path> {
@@ -157,7 +210,7 @@ impl Settings {
         let cfg = &self.draft;
         let mut panel = col().gap_1();
         let summary = trial.summary(cfg, app, resolved);
-        if self.dirty() {
+        if self.dirty() && !self.gesture_points.is_empty() {
             let saved = Trial::evaluate(&self.saved.gesture, &self.gesture_points);
             let rules = resolver::resolve(&self.saved, Some(app));
             let old = saved.matched().and_then(|hit| rules.get(&hit.sign));
@@ -170,10 +223,11 @@ impl Settings {
         } else {
             panel = panel.child(heading(summary));
         }
-        let target = app.to_owned();
-        if let Some(reason) = resolver::blocked_reason(cfg, app) {
+        let blocked = resolver::blocked_reason(cfg, app);
+        if let Some(reason) = blocked {
+            let target = app.to_owned();
             if reason == "已排除" {
-                return panel.child(button(
+                panel = panel.child(button(
                     cx,
                     "trial-include",
                     format!("从排除名单移除 {app}"),
@@ -185,10 +239,14 @@ impl Settings {
                         Ok(())
                     },
                 ));
+            } else {
+                panel = panel.child(button(cx, "trial-policy", "查看应用开关", move |s| {
+                    s.correct_policy(&target)
+                }));
             }
-            return panel.child(button(cx, "trial-policy", "查看应用开关", move |s| {
-                s.correct_policy(&target)
-            }));
+        }
+        if self.gesture_points.is_empty() {
+            return panel;
         }
         if trial.too_short {
             return panel.child(link_btn(
@@ -202,45 +260,80 @@ impl Settings {
             ));
         }
         let Some(hit) = trial.matched() else {
-            return panel.child(note("请重新试画或调整识别灵敏度", cx));
+            let target = app.to_owned();
+            return panel.child(
+                button(
+                    cx,
+                    "trial-new-gesture",
+                    "用这条轨迹新建手势",
+                    move |s| {
+                        let (scope, index) =
+                            add_trial_stroke(&mut s.draft.gesture, &target, &s.gesture_points)?;
+                        s.open_gesture_rule(scope, Some(index));
+                        s.toast("手势已加入草稿，添加动作后可启用");
+                        Ok(())
+                    },
+                )
+                .primary(),
+            );
         };
         let sign = hit.sign.clone();
         let mut links = row().flex_wrap();
-        if let Some(rule) = resolved
-            && rule.source != "全局"
-        {
-            let source = rule.source.clone();
-            links = links.child(button(cx, "trial-edit", "编辑组内规则", move |s| {
-                let Some(index) = s
-                    .draft
-                    .gesture
-                    .app_groups
-                    .iter()
-                    .position(|g| g.name == source)
-                else {
-                    bail!("应用组已变更，请重新试画")
-                };
-                let rules = &s.draft.gesture.app_groups[index].rules;
-                let Some(rule) = edit::binding_index(rules, &sign) else {
-                    bail!("规则已变更，请重新试画")
-                };
-                s.open_gesture_rule(index + 1, Some(rule));
-                Ok(())
-            }));
-        } else {
+        if let Some(rule) = resolved {
+            let label = if rule.scope == 0 {
+                "全局规则"
+            } else {
+                "组内规则"
+            };
+            let target = app.to_owned();
+            let matched = rule.clone();
+            links = links.child(
+                button(cx, "trial-edit", format!("编辑{label}"), move |s| {
+                    validate_trial_hit(&s.draft, &target, &matched)?;
+                    s.open_gesture_rule(matched.scope, Some(matched.index));
+                    Ok(())
+                })
+                .primary(),
+            );
+            let target = app.to_owned();
+            let matched = rule.clone();
+            links = links.child(button(
+                cx,
+                "trial-disable-rule",
+                format!("停用{label}"),
+                move |s| {
+                    validate_trial_hit(&s.draft, &target, &matched)?;
+                    edit::update_binding(
+                        &mut s.draft.gesture,
+                        matched.scope,
+                        matched.index,
+                        &matched.rule.sign,
+                        false,
+                    )?;
+                    s.toast("规则已在草稿中停用");
+                    Ok(())
+                },
+            ));
+            if rule.scope > 0 {
+                let apps = &cfg.gesture.app_groups[rule.scope - 1].match_apps;
+                if apps.len() > 1 {
+                    panel = panel.child(note(format!("共享组规则 · {}", apps.join("、")), cx));
+                }
+            }
+        }
+        if resolved.is_none_or(|rule| rule.scope == 0) {
             let shared = cfg
                 .gesture
                 .app_groups
                 .iter()
                 .find(|g| g.match_apps.iter().any(|a| a.eq_ignore_ascii_case(app)))
                 .is_some_and(|g| g.match_apps.len() > 1);
-            let label = if shared {
-                "在共享组中绑定"
-            } else if resolved.is_some() {
-                "为此应用单独设置"
-            } else {
-                "绑定动作"
+            let label = match (resolved.is_some(), shared) {
+                (true, true) => "在共享组中绑定",
+                (true, false) => "为此应用单独设置",
+                (false, _) => "用这条轨迹新建手势",
             };
+            let target = app.to_owned();
             links = links.child(button(cx, "trial-override", label, move |s| {
                 let scope = views::app_rules::ensure_gesture_scope(&mut s.draft.gesture, &target)?;
                 s.bind_gesture(scope, Some(&sign))
@@ -295,15 +388,6 @@ impl Settings {
                         panel = panel.child(note(format!("{label} · {}", names.join("、")), cx));
                     }
                 }
-                if rule.source == "全局" {
-                    let key = hit.sign.clone();
-                    panel = panel.child(link_btn(
-                        cx,
-                        "trial-edit-global",
-                        "编辑全局来源",
-                        move |s| s.bind_gesture(0, Some(&key)),
-                    ));
-                }
             }
         }
         panel
@@ -318,14 +402,11 @@ impl Settings {
     ) -> Div {
         let gesture = &self.draft.gesture;
         if trial.too_short {
-            return note(
-                format!("再画远一点，离起点至少 {} dp", gesture.start_distance),
-                cx,
-            );
+            return note(format!("轨迹过短 · 至少 {} dp", gesture.start_distance), cx);
         }
         let Some(hit) = trial.matched() else {
             let Some(nearest) = trial.candidates.first() else {
-                return note("没有可识别的模板，可将这条轨迹保存为模板", cx);
+                return note("未匹配模板", cx);
             };
             return note(
                 format!(
@@ -340,7 +421,7 @@ impl Settings {
         let sign = hit.sign.clone();
         let local = edit::rules(gesture, scope);
         let existing = edit::binding_index(local, &sign).map(|i| &local[i]);
-        let inherited = scope > 0 && resolved.is_some_and(|r| r.source == "全局");
+        let inherited = scope > 0 && resolved.is_some_and(|r| r.scope == 0);
         let action = match (existing, inherited, scope) {
             (Some(_), _, 0) => "编辑全局规则",
             (Some(_), _, _) => "编辑本组规则",
@@ -362,15 +443,7 @@ impl Settings {
                 ),
         );
         if let Some(r) = resolved {
-            let summary = match r.rule.actions.as_slice() {
-                [] => "尚未添加动作".to_owned(),
-                [only] => Self::action_summary(only),
-                [first, ..] => format!(
-                    "{} 等 {} 个动作",
-                    Self::action_summary(first),
-                    r.rule.actions.len()
-                ),
-            };
+            let summary = binding_actions(&r.rule.actions);
             result = result
                 .child(format!("{} · {}", r.rule.name, summary))
                 .child(note(
@@ -415,17 +488,12 @@ impl Settings {
             cx.notify();
         }
     }
-    pub(super) fn gesture_pad(
-        &mut self,
-        selected_scope: usize,
-        trial: &Trial,
-        resolved: Option<&resolver::ResolvedRule>,
-        win: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    pub(super) fn trial_board(&self, trial: &Trial, cx: &Context<Self>) -> Div {
         let points = &self.gesture_points;
         let selected = self.gesture_template;
-        let current = selected.map(|i| self.draft.gesture.templates[i].sign.clone());
+        let current = selected
+            .and_then(|i| self.draft.gesture.templates.get(i))
+            .map(|t| t.sign.clone());
 
         let stroke_color: Hsla = if self.gesture_drawing || trial.matched().is_some() {
             cx.theme().primary
@@ -496,9 +564,9 @@ impl Settings {
                         .child(
                             note(
                                 if selected.is_some() {
-                                    "按住左键重绘，留空保留原轨迹"
+                                    "按住左键重绘"
                                 } else {
-                                    "按住左键试画，松开查看匹配结果"
+                                    "按住左键试画"
                                 },
                                 cx,
                             )
@@ -579,7 +647,23 @@ impl Settings {
                     })),
             );
         }
-        let mut panel = col().gap_2().child(title).child(board);
+        col().gap_2().child(title).child(board)
+    }
+
+    pub(super) fn gesture_pad(
+        &mut self,
+        selected_scope: usize,
+        trial: &Trial,
+        resolved: Option<&resolver::ResolvedRule>,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut panel = self.trial_board(trial, cx);
+        let points = &self.gesture_points;
+        let selected = self.gesture_template;
+        let current = selected
+            .and_then(|i| self.draft.gesture.templates.get(i))
+            .map(|t| t.sign.clone());
 
         if let Some(app) = &self.trial_app {
             if !self.status.online {
@@ -592,12 +676,10 @@ impl Settings {
             {
                 return panel.child(self.app_result(app, trial, resolved, cx));
             }
-            return panel.child(note("按住鼠标试画，切换目标可复用轨迹。", cx));
+            return panel;
         }
 
-        if points.is_empty() {
-            panel = panel.child(note("仅预览匹配结果。切换应用组可对比同一笔轨迹。", cx));
-        } else if !self.gesture_drawing {
+        if !points.is_empty() && !self.gesture_drawing {
             panel = panel.child(self.trial_result(selected_scope, trial, resolved, cx));
             let target = current
                 .as_ref()
@@ -655,7 +737,7 @@ impl Settings {
         if let (Some(index), Some(sign)) = (selected, current) {
             let count = edit::reference_count(&self.draft.gesture, &sign);
             if count > 0 {
-                panel = panel.child(note(format!("会同步更新引用此模板的 {count} 条规则"), cx));
+                panel = panel.child(note(format!("引用此模板的规则 · {count}"), cx));
             }
             let local =
                 edit::binding_index(edit::rules(&self.draft.gesture, selected_scope), &sign);
@@ -694,7 +776,7 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{GestureConfig, Trial, accepts_sample};
+    use super::{GestureConfig, Trial, accepts_sample, add_trial_stroke, edit, validate_trial_hit};
 
     #[test]
     fn same_stroke_follows_runtime_and_leaves_config_untouched() {
@@ -724,7 +806,7 @@ mod tests {
                 ignore_global: false,
             },
             GestureAppGroup {
-                name: "第二组".into(),
+                name: "浏览器".into(),
                 match_apps: vec!["CHROME.EXE".into()],
                 rules: vec![rule("次组")],
                 ignore_global: false,
@@ -737,12 +819,28 @@ mod tests {
             assert_eq!(key, "LEFT");
             let runtime = resolver::resolve(cfg, Some(app));
             let summary = trial.summary(cfg, app, runtime.get(key));
+            assert!(summary.contains("手势 ←"), "{summary}");
             assert!(summary.contains(expected), "{summary}");
             assert!(crate::config::diff::compute_diff(&before, cfg).is_empty());
         };
         let saved = cfg.clone();
         check(&cfg, "explorer.exe", "全局关闭");
-        check(&cfg, "chrome.exe", "首条");
+        check(&cfg, "chrome.exe", "首条 · 浏览器 · 快捷键 Ctrl+W");
+        let matched = resolver::resolve(&cfg, Some("chrome.exe"))["LEFT"].clone();
+        assert_eq!((matched.scope, matched.index), (1, 0));
+        assert_eq!(matched.same_scope_conflicts, ["重复"]);
+        assert_eq!(matched.overridden, ["浏览器 · 次组", "全局 · 全局关闭"]);
+        validate_trial_hit(&cfg, "chrome.exe", &matched).unwrap();
+        edit::update_binding(
+            &mut cfg.gesture,
+            matched.scope,
+            matched.index,
+            "LEFT",
+            false,
+        )
+        .unwrap();
+        assert!(validate_trial_hit(&cfg, "chrome.exe", &matched).is_err());
+        check(&cfg, "chrome.exe", "重复");
         cfg.gesture.app_groups[0].rules.clear();
         check(&cfg, "chrome.exe", "次组");
         cfg.gesture.app_groups[1].rules.clear();
@@ -759,6 +857,25 @@ mod tests {
         cfg.gesture.excluded_apps.push("EXPLORER.EXE".into());
         check(&cfg, "explorer.exe", "已排除");
         check(&saved, "chrome.exe", "首条");
+    }
+
+    #[test]
+    fn unmatched_stroke_creates_a_new_disabled_app_binding() -> anyhow::Result<()> {
+        let mut gesture = GestureConfig::default();
+        let stroke = [[0., 0.], [80., 30.], [10., 65.]];
+        edit::save_template(&mut gesture, None, "自定义 1", &stroke)?;
+        edit::new_rule(&mut gesture, 0, Some("自定义 2"))?;
+        let before = gesture.clone();
+        assert!(add_trial_stroke(&mut gesture, "chrome.exe", &[]).is_err());
+        assert!(gesture == before);
+        let (scope, index) = add_trial_stroke(&mut gesture, "chrome.exe", &stroke)?;
+        let app_group = &gesture.app_groups[scope - 1];
+        assert_eq!(app_group.match_apps, ["chrome.exe"]);
+        let binding = &app_group.rules[index];
+        assert_eq!(binding.sign, "自定义 3");
+        assert!(!binding.valid);
+        assert_eq!(gesture.templates.last().unwrap().points, stroke);
+        Ok(())
     }
 
     #[test]

@@ -32,6 +32,23 @@ struct Animation {
     hold_until: u64,
 }
 
+/// 临界阻尼曲线归一化：无过冲、起止速度平滑。
+pub(crate) fn critically_damped(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let raw = 1.0 - (1.0 + 8.0 * t) * (-8.0 * t).exp();
+    let end = 1.0 - 9.0 * (-8.0f32).exp();
+    (raw / end).clamp(0.0, 1.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointerEffect {
+    pub scale: f32,
+    /// 整体淡入/淡出系数 0..1（雷达波纹、暗角与光环共享）。
+    pub fade: f32,
+    /// 持续循环的波纹相位（秒）。
+    pub ripple: f32,
+}
+
 impl Detector {
     pub fn interrupt(&mut self) {
         self.samples.clear();
@@ -117,23 +134,75 @@ impl Detector {
             hold_until: now + p.grow_ms + p.hold_ms,
         });
     }
-    pub fn scale(&mut self, now: u64, p: &PointerConfig) -> Option<f32> {
-        let a = self.animation.as_ref()?;
-        let elapsed = now.saturating_sub(a.start);
-        if elapsed < p.grow_ms {
-            let t = elapsed as f32 / p.grow_ms as f32;
-            return Some(p.max_scale - (p.max_scale - a.initial) * (1. - t).powi(3));
-        }
-        if now <= a.hold_until {
-            return Some(p.max_scale);
-        }
-        let t = (now - a.hold_until) as f32 / p.shrink_ms as f32;
-        if t >= 1. {
+    pub fn effect(&mut self, now: u64, p: &PointerConfig, motion: bool) -> Option<PointerEffect> {
+        if !motion {
+            let a = self.animation.as_ref()?;
+            if now <= a.hold_until {
+                return Some(PointerEffect {
+                    scale: p.max_scale,
+                    fade: 1.0,
+                    ripple: 0.0,
+                });
+            }
             self.animation = None;
             return None;
         }
-        Some(p.max_scale - (p.max_scale - 1.) * t * t * (3. - 2. * t))
+        let a = self.animation.as_ref()?;
+        let elapsed = now.saturating_sub(a.start);
+        if elapsed < p.grow_ms {
+            let t = elapsed as f32 / p.grow_ms.max(1) as f32;
+            let eased = critically_damped(t);
+            return Some(PointerEffect {
+                scale: p.max_scale - (p.max_scale - a.initial) * (1.0 - eased),
+                fade: eased,
+                ripple: elapsed as f32 / 1000.0,
+            });
+        }
+        if now <= a.hold_until {
+            return Some(PointerEffect {
+                scale: p.max_scale,
+                fade: 1.0,
+                ripple: elapsed as f32 / 1000.0,
+            });
+        }
+        let t = (now - a.hold_until) as f32 / p.shrink_ms.max(1) as f32;
+        if t >= 1.0 {
+            self.animation = None;
+            return None;
+        }
+        let eased = critically_damped(t);
+        Some(PointerEffect {
+            scale: p.max_scale - (p.max_scale - 1.0) * eased,
+            fade: 1.0 - eased,
+            ripple: elapsed as f32 / 1000.0,
+        })
     }
+    pub fn scale(&mut self, now: u64, p: &PointerConfig) -> Option<f32> {
+        self.effect(now, p, true).map(|effect| effect.scale)
+    }
+}
+
+/// 拖拽中的水平轻摇判定：只统计 X 轴往复段数，复用指针快甩的方向翻转算法。
+pub(crate) fn horizontal_shake(
+    samples: &[(u64, i32, i32)],
+    now: u64,
+    window_ms: u64,
+    monitor_width: i32,
+    amplitude_ratio: f64,
+    min_reversals: usize,
+) -> bool {
+    let mut points = samples
+        .iter()
+        .filter(|sample| now.saturating_sub(sample.0) <= window_ms);
+    let Some(first) = points.next() else {
+        return false;
+    };
+    let mut axis = Axis::new(first.1);
+    let threshold = monitor_width as f64 * amplitude_ratio;
+    for sample in points {
+        axis.push(sample.1, threshold);
+    }
+    axis.segments >= min_reversals
 }
 
 // Track local extrema so small counter-movements don't erase a sustained leg.
@@ -179,6 +248,34 @@ mod tests {
             monitor_width: 1000,
         }
     }
+    #[test]
+    fn horizontal_shake_counts_horizontal_reversals_only() {
+        let horizontal = [
+            (0, 0, 0),
+            (20, 100, 0),
+            (40, 0, 0),
+            (60, 100, 0),
+            (80, 0, 0),
+        ];
+        assert!(horizontal_shake(&horizontal, 80, 340, 1000, 0.06, 4));
+        let vertical = [
+            (0, 0, 0),
+            (20, 0, 100),
+            (40, 0, 0),
+            (60, 0, 100),
+            (80, 0, 0),
+        ];
+        assert!(!horizontal_shake(&vertical, 80, 340, 1000, 0.06, 4));
+        let old = [
+            (0, 0, 0),
+            (20, 100, 0),
+            (40, 0, 0),
+            (60, 100, 0),
+            (80, 0, 0),
+        ];
+        assert!(!horizontal_shake(&old, 1000, 340, 1000, 0.06, 4));
+    }
+
     #[test]
     fn tracking_ignores_duplicates_and_uses_the_starting_monitor() {
         let mut detector = Detector::default();
@@ -308,7 +405,20 @@ mod tests {
         assert_eq!(d.scale(80, &p), Some(2.5));
         d.trigger(400, &p);
         assert_eq!(d.scale(750, &p), Some(2.5));
-        assert_eq!(d.scale(830, &p), Some(1.75));
+        let shrink = d.scale(830, &p).unwrap();
+        assert!((shrink - (2.5 - 1.5 * critically_damped(0.5))).abs() < 1e-4);
         assert_eq!(d.scale(910, &p), None);
+    }
+    #[test]
+    fn reduced_motion_jumps_without_transition_frames() {
+        let mut d = Detector::default();
+        let p = PointerConfig::default();
+        d.trigger(0, &p);
+        let effect = d.effect(10, &p, false).unwrap();
+        assert_eq!(effect.scale, p.max_scale);
+        assert_eq!(effect.fade, 1.0);
+        assert_eq!(effect.ripple, 0.0);
+        assert!(d.effect(431, &p, false).is_none());
+        assert_eq!(d.effect(431, &p, true), None);
     }
 }

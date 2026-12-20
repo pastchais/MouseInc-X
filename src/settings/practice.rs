@@ -9,6 +9,7 @@ use crate::{
     gesture::overlay::{HudSpec, render_hud_offscreen},
     modules::{ModuleId, context},
     radial::overlay::Overlay,
+    theme::{BrandPalette, hex_rgb},
 };
 use anyhow::{Context, Result, ensure};
 use std::{sync::OnceLock, time::Instant};
@@ -67,8 +68,9 @@ pub fn run(kind: Kind, cfg: Config) -> Result<Option<f64>> {
     Ok(None)
 }
 
-fn accent() -> Color {
-    Color::from_rgba8(53, 213, 156, 255)
+fn palette_color(color: u32, alpha: u8) -> Color {
+    let [r, g, b] = hex_rgb(color);
+    Color::from_rgba8(r, g, b, alpha)
 }
 
 fn contains(rect: RECT, pt: POINT) -> bool {
@@ -80,13 +82,41 @@ fn key_pressed(msg: &MSG) -> Option<u16> {
         .then_some(msg.wParam.0 as u16)
 }
 
+/// 隐藏设置窗口后的恢复护栏：即使打开练习的后续步骤失败，也会把设置窗口重新显示出来。
+struct RestoreGuard {
+    hwnd: HWND,
+    armed: bool,
+}
+
+impl RestoreGuard {
+    fn restore(hwnd: HWND, active: bool) {
+        unsafe {
+            let _ = ShowWindow(hwnd, if active { SW_SHOW } else { SW_SHOWNOACTIVATE });
+            if active {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
+impl Drop for RestoreGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            Self::restore(self.hwnd, true);
+        }
+    }
+}
+
 struct Desktop {
     screen: RECT,
+    // 进入练习时锁定当前显示器的 Per-Monitor DPI，后续所有像素换算只读这一份值。
     dpi: u32,
     unit: f32,
+    palette: BrandPalette,
     input: Overlay,
     settings: HWND,
     hint: Overlay,
+    flash: Overlay,
     clock: Instant,
     last_input: u64,
     last_point: POINT,
@@ -105,6 +135,20 @@ impl Desktop {
         let unit = (dpi as f32 / 96.)
             .min(width as f32 / 480.)
             .min(height as f32 / 400.);
+        let palette = BrandPalette::resolve(&cfg.theme);
+        ensure!(
+            unsafe { GetForegroundWindow() } == settings,
+            "已切换窗口，练习已取消"
+        );
+        // 先隐藏设置窗口，再创建全屏遮罩，保证实测期间用户只看到真实屏幕。
+        unsafe {
+            let _ = ShowWindow(settings, SW_HIDE);
+            ensure!(!IsWindowVisible(settings).as_bool(), "无法隐藏设置窗口");
+        }
+        let mut guard = RestoreGuard {
+            hwnd: settings,
+            armed: true,
+        };
         let input = Overlay::interactive()?;
         let mut shade = Pixmap::new(width as u32, height as u32).context("无法创建桌面练习背景")?;
         // A non-zero alpha over the whole client area keeps clicks on this window.
@@ -116,7 +160,7 @@ impl Desktop {
             };
             let thickness = (size as f32 * dpi as f32 / 96.).round().max(1.);
             let mut paint = Paint::default();
-            paint.set_color_rgba8(53, 213, 156, 172);
+            paint.set_color(palette_color(palette.accent, 172));
             let w = width as f32;
             let h = height as f32;
             let horizontal = if kind == Kind::WheelEdge {
@@ -142,7 +186,6 @@ impl Desktop {
         }
         input.show(&shade, screen.left, screen.top, 255)?;
         unsafe {
-            ensure!(GetForegroundWindow() == settings, "已切换窗口，练习已取消");
             let _ = SetForegroundWindow(input.0);
             ensure!(GetForegroundWindow() == input.0, "无法激活桌面练习窗口");
             let _ = SetFocus(Some(input.0));
@@ -153,19 +196,17 @@ impl Desktop {
             );
         }
         let hint = Overlay::new(true)?;
-        unsafe {
-            ensure!(
-                ShowWindowAsync(settings, SW_HIDE).as_bool(),
-                "无法隐藏设置窗口"
-            )
-        };
+        let flash = Overlay::new(true)?;
+        guard.armed = false;
         Ok(Self {
             screen,
             dpi,
             unit,
+            palette,
             input,
             settings,
             hint,
+            flash,
             clock: Instant::now(),
             last_input: 0,
             last_point: pt,
@@ -176,20 +217,56 @@ impl Desktop {
         self.clock.elapsed().as_millis() as u64
     }
 
-    fn hint(&self, title: &str, subtitle: &str) -> Result<()> {
+    fn accent(&self) -> Color {
+        palette_color(self.palette.accent, 255)
+    }
+
+    /// 顶部极简单行状态条：当前步骤 + Esc 返回。
+    fn status(&self, text: &str) -> Result<()> {
+        let line = format!("{text}  ·  Esc 返回");
         let pix = render_hud_offscreen(
             &HudSpec {
-                title,
-                subtitle: Some(subtitle),
-                accent: accent(),
+                title: &line,
+                subtitle: None,
+                accent: self.accent(),
                 matched: true,
-                font_size: 18.,
+                font_size: 16.,
+                direction: None,
+                cancelled: false,
+                cursor: None,
+                opacity: 1.0,
             },
             self.unit,
         )?;
         let x = (self.screen.left + self.screen.right - pix.width() as i32) / 2;
-        self.hint
-            .show(&pix, x, self.screen.top + (24. * self.unit) as i32, 255)
+        let y = (self.screen.top + (20. * self.unit) as i32)
+            .min((self.screen.bottom - pix.height() as i32).max(self.screen.top));
+        self.hint.show(&pix, x, y, 255)
+    }
+
+    fn show_flash(&self, pix: &Pixmap, cursor: POINT) -> Result<()> {
+        let margin = (8. * self.unit).round() as i32;
+        let gap_x = (18. * self.unit).round() as i32;
+        let gap_y = (22. * self.unit).round() as i32;
+        let width = pix.width() as i32;
+        let height = pix.height() as i32;
+        let mut x = cursor.x + gap_x;
+        let mut y = cursor.y + gap_y;
+        if x + width > self.screen.right - margin {
+            x = cursor.x - width - gap_x;
+        }
+        if y + height > self.screen.bottom - margin {
+            y = cursor.y - height - gap_y;
+        }
+        let max_x = (self.screen.right - width - margin).max(self.screen.left + margin);
+        let max_y = (self.screen.bottom - height - margin).max(self.screen.top + margin);
+        x = x.clamp(self.screen.left + margin, max_x);
+        y = y.clamp(self.screen.top + margin, max_y);
+        self.flash.show(pix, x, y, 255)
+    }
+
+    fn hide_flash(&self) {
+        self.flash.hide();
     }
 
     fn next(&mut self) -> Result<Option<MSG>> {
@@ -225,6 +302,8 @@ impl Desktop {
                         return Ok(Some(msg));
                     }
                     WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | WM_HOTKEY => {
+                        // 键盘/热键消息不带可靠坐标，用真实光标位置支持任意位置呼出。
+                        msg.pt = context::cursor_pos()?;
                         self.last_input = now;
                         return Ok(Some(msg));
                     }
@@ -244,11 +323,11 @@ impl Drop for Desktop {
     fn drop(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.input.0), 1);
-            let active = GetForegroundWindow() == self.input.0;
-            let _ = ShowWindowAsync(
-                self.settings,
-                if active { SW_SHOW } else { SW_SHOWNOACTIVATE },
-            );
+            let active = GetForegroundWindow() == self.input.0 || GetFocus() == self.input.0;
+            self.flash.hide();
+            self.hint.hide();
+            self.input.hide();
+            RestoreGuard::restore(self.settings, active);
         }
     }
 }

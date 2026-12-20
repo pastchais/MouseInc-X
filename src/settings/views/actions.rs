@@ -1,6 +1,6 @@
 use super::*;
 use component::input::{Textarea, TextareaState};
-use config::{Action, Internal, RadialItem, WindowOp};
+use config::{Action, Internal, RadialItem, VolumeOp, WindowOp};
 use windows::{
     Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::GetActiveWindow},
     core::{PWSTR, w},
@@ -25,7 +25,7 @@ fn browse() -> Result<Option<String>> {
     }
     Ok(None)
 }
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 13] = [
     "启动或切换程序",
     "打开网址",
     "发送组合键",
@@ -37,6 +37,7 @@ const NAMES: [&str; 12] = [
     "动作序列",
     "等待",
     "发送窗口消息",
+    "系统音量",
     "旧版待适配",
 ];
 fn preset(i: usize) -> Action {
@@ -81,6 +82,7 @@ fn preset(i: usize) -> Action {
             wparam: 0,
             lparam: 0,
         },
+        11 => Action::SystemVolume { op: VolumeOp::Up },
         _ => Action::LegacyUnsupported {
             raw: vec![],
             note: "旧版动作".into(),
@@ -100,7 +102,8 @@ fn index(a: &Action) -> usize {
         Action::Sequence { .. } => 8,
         Action::Delay { .. } => 9,
         Action::PostMessage { .. } => 10,
-        Action::LegacyUnsupported { .. } => 11,
+        Action::SystemVolume { .. } => 11,
+        Action::LegacyUnsupported { .. } => 12,
         Action::Switch { .. } => unreachable!(),
     }
 }
@@ -108,32 +111,14 @@ impl Settings {
     pub fn action_summary(a: &Action) -> String {
         match a {
             Action::SendKeys { keys } => format!("快捷键 {keys}"),
+            Action::SystemVolume { op } => op.label().into(),
             Action::LaunchOrSwitch { path, .. } => format!("启动 {path}"),
             Action::OpenUrl { url } => format!("网址 {url}"),
             Action::PasteSnippet { .. } => "粘贴片段".into(),
-            Action::WindowOp { op } => match op {
-                WindowOp::ToggleTopMost => "窗口置顶",
-                WindowOp::Minimize => "窗口最小化",
-                WindowOp::ToggleMaximize => "最大化/还原",
-                WindowOp::Close => "关闭窗口",
-                WindowOp::CloseSimilar => "关闭同类窗口",
-                WindowOp::MoveToNextMonitor => "跨屏移动",
-                WindowOp::CycleOpacity => "窗口半透明",
-                WindowOp::LocateExecutable => "定位程序位置",
-            }
-            .into(),
+            Action::WindowOp { op } => op.label().into(),
             Action::ToggleModule { module } => format!("切换 {}", module.label()),
             Action::RunCommand { command, .. } => format!("命令 {command}"),
-            Action::Internal { command } => match command {
-                Internal::ReloadConfig => "重新加载配置",
-                Internal::OpenConfigFile => "打开配置文件",
-                Internal::PauseAll => "暂停/恢复全部",
-                Internal::TogglePointerStyle => "切换指针样式",
-                Internal::OpenSettings => "打开设置中心",
-                Internal::ExcludeCurrentApp => "排除当前程序",
-                Internal::Exit => "退出 MouseInc-X",
-            }
-            .into(),
+            Action::Internal { command } => command.label().into(),
             Action::PostMessage { msg, wparam, .. } => format!("消息 {msg}/{wparam}"),
             Action::LegacyUnsupported { note, .. } => format!("待适配：{note}"),
             Action::Sequence { steps } => format!("序列 ({} 步)", steps.len()),
@@ -224,11 +209,9 @@ impl Settings {
             move |s, i| {
                 if i != kind {
                     *s.action_mut() = if i == 5 {
-                        let Some(module) = ModuleId::AVAILABLE
-                            .into_iter()
-                            .find(|&id| s.draft.installed(id))
+                        let Some(module) = ModuleId::builtins().find(|&id| s.draft.installed(id))
                         else {
-                            s.error = "请先安装一个模块".into();
+                            s.error = "请先添加一个模块".into();
                             s.controls = Controls::default();
                             return;
                         };
@@ -384,27 +367,25 @@ impl Settings {
                 body = body.child(insert);
             }
             Action::SendKeys { keys } => {
-                body = body
-                    .child(note("组合键（支持点击录制或点选常用键）", cx))
-                    .child(
-                        row()
-                            .child(div().flex_1().min_w_0().child(self.input(
-                                "如 Ctrl+Shift+C",
-                                keys.clone(),
-                                w,
-                                cx,
-                                |s, v| {
-                                    if let Action::SendKeys { keys } = s.action_mut() {
-                                        *keys = v
-                                    }
-                                },
-                            )))
-                            .child(self.hotkey_recorder_btn(
-                                "record-sendkeys",
-                                HotkeyTarget::ActionSendKeys,
-                                cx,
-                            )),
-                    );
+                body = body.child(note("组合键", cx)).child(
+                    row()
+                        .child(div().flex_1().min_w_0().child(self.input(
+                            "如 Ctrl+Shift+C",
+                            keys.clone(),
+                            w,
+                            cx,
+                            |s, v| {
+                                if let Action::SendKeys { keys } = s.action_mut() {
+                                    *keys = v
+                                }
+                            },
+                        )))
+                        .child(self.hotkey_recorder_btn(
+                            "record-sendkeys",
+                            HotkeyTarget::ActionSendKeys,
+                            cx,
+                        )),
+                );
                 let mut quick = row().flex_wrap().gap_1();
                 for preset_key in ["Ctrl+C", "Ctrl+V", "Ctrl+W", "Alt+Tab", "Win+Shift+S"] {
                     quick = quick.child(pill_chip(
@@ -422,8 +403,34 @@ impl Settings {
                     ));
                 }
                 body = body.child(quick);
+                if let Some(op) = VolumeOp::from_legacy_key(&keys) {
+                    body = body.child(button(
+                        cx,
+                        "use-system-volume",
+                        "切换此动作",
+                        move |s| {
+                            *s.action_mut() = Action::SystemVolume { op };
+                            s.controls = Controls::default();
+                            Ok(())
+                        },
+                    ));
+                }
                 if let Err(e) = crate::actions::hotkey_parse::parse(&keys) {
                     body = body.child(div().text_color(cx.theme().danger).child(e.to_string()))
+                }
+            }
+            Action::SystemVolume { op } => {
+                let ops = [VolumeOp::Up, VolumeOp::Down, VolumeOp::ToggleMute];
+                body = body.child(self.select(
+                    "volume-op",
+                    ops.map(|v| v.label().to_owned()).to_vec(),
+                    ops.iter().position(|&v| v == op).unwrap(),
+                    w,
+                    cx,
+                    move |s, i| *s.action_mut() = Action::SystemVolume { op: ops[i] },
+                ));
+                if self.view != 5 || self.enhance_tab != 1 {
+                    body = body.child(self.volume_controls(cx));
                 }
             }
             Action::PasteSnippet { text } => {
@@ -472,6 +479,10 @@ impl Settings {
                     MoveToNextMonitor,
                     CycleOpacity,
                     LocateExecutable,
+                    LeftHalf,
+                    RightHalf,
+                    Center,
+                    RestoreLayout,
                 ];
                 body = body.child(
                     self.select(
@@ -485,6 +496,10 @@ impl Settings {
                             "移到下一显示器",
                             "循环透明度",
                             "定位程序",
+                            "左半屏",
+                            "右半屏",
+                            "窗口居中",
+                            "恢复上次布局",
                         ]
                         .map(String::from)
                         .to_vec(),
@@ -496,8 +511,7 @@ impl Settings {
                 );
             }
             Action::ToggleModule { module } => {
-                let available: Vec<_> = ModuleId::AVAILABLE
-                    .into_iter()
+                let available: Vec<_> = ModuleId::builtins()
                     .filter(|&id| self.draft.installed(id))
                     .collect();
                 let mut labels: Vec<_> = available.iter().map(|m| m.label().to_string()).collect();
@@ -505,7 +519,11 @@ impl Settings {
                     .iter()
                     .position(|&id| id == module)
                     .unwrap_or_else(|| {
-                        labels.push(format!("{}（未安装）", module.label()));
+                        labels.push(if module == ModuleId::BongoCat {
+                            "BongoCat 桌宠（在功能模块中启停）".into()
+                        } else {
+                            format!("{}（未添加）", module.label())
+                        });
                         labels.len() - 1
                     });
                 body = body.child(self.select("module", labels, selected, w, cx, move |s, i| {

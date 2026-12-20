@@ -85,13 +85,9 @@ impl ClipboardHistory {
         }
         let fg = unsafe { GetForegroundWindow() };
         let proc_name = context::process_name(fg);
-        if !proc_name.is_empty()
-            && (!cfg.enabled_for(ModuleId::ClipboardTools, &proc_name)
-                || cfg
-                    .clipboard
-                    .excluded_apps
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(&proc_name)))
+        if !cfg
+            .module_policy(ModuleId::ClipboardTools, &proc_name)
+            .effective
         {
             return;
         }
@@ -139,6 +135,7 @@ pub fn to_radial_pages(entries: &[String], enabled: bool) -> Vec<Page> {
         };
         return vec![Page {
             name: "剪贴板历史".into(),
+            sectors: 6,
             items: vec![hint],
         }];
     }
@@ -157,6 +154,7 @@ pub fn to_radial_pages(entries: &[String], enabled: bool) -> Vec<Page> {
         .chunks(6)
         .enumerate()
         .map(|(idx, chunk)| Page {
+            sectors: 6,
             name: if total > 1 {
                 format!("剪贴板 {}/{total}", idx + 1)
             } else {

@@ -480,9 +480,9 @@ pub fn import_suite(path: &Path) -> Result<LegacySuite> {
         right: convert_edge(legacy.wheel_edge.right, we_def.right, &mut hk_report),
         top: convert_edge(legacy.wheel_edge.top, we_def.top, &mut hk_report),
         bottom: convert_edge(legacy.wheel_edge.bottom, we_def.bottom, &mut hk_report),
-        edge_width_dp: we_def.edge_width_dp,
         pause_in_fullscreen: legacy.ignore_fullscreen,
         excluded_apps: legacy.excludes.clone(),
+        ..we_def
     };
     let hc_def = HotCornerConfig::default();
     let hot_corner = HotCornerConfig {
@@ -509,6 +509,7 @@ pub fn import_suite(path: &Path) -> Result<LegacySuite> {
         excluded_apps: legacy.excludes.clone(),
     };
     let window_enhance = WindowEnhanceConfig {
+        snap: Default::default(),
         alt_drag: legacy.alt_drag,
         alt_resize: true,
         wheel_through: legacy.wheel_through,

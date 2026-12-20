@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod actions;
 mod app;
+mod bongocat;
 mod clipboard;
 mod config;
 mod diagnostics;
+mod drag_tools;
 mod enhance;
 mod gesture;
 mod hotkeys;
@@ -12,6 +14,7 @@ mod mcp;
 mod modules;
 mod mouse_hook;
 mod pointer;
+mod presentation;
 mod radial;
 #[cfg(any(feature = "settings-ui", test))]
 #[path = "settings/search.rs"]
@@ -67,10 +70,23 @@ fn run() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let mut path = None;
     let mut mode = String::new();
+    #[cfg(feature = "settings-ui")]
+    let mut settings_module = None;
     let mut gif_sign = None;
     let mut gif_out = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            #[cfg(feature = "settings-ui")]
+            Some("--settings-module") => {
+                ensure!(
+                    mode == "--settings" && settings_module.is_none(),
+                    "请在 --settings 后指定一个模块"
+                );
+                let name = args.next().context("缺少模块名称")?;
+                settings_module = Some(serde_json::from_value(serde_json::Value::String(
+                    name.to_string_lossy().into_owned(),
+                ))?);
+            }
             Some("--config") => {
                 path = Some(PathBuf::from(args.next().context("缺少 --config 路径")?))
             }
@@ -115,7 +131,7 @@ fn run() -> Result<()> {
     }
     if mode == "--settings" {
         #[cfg(feature = "settings-ui")]
-        return settings::run(path);
+        return settings::run(path, settings_module);
         #[cfg(not(feature = "settings-ui"))]
         bail!("此构建未包含 settings-ui");
     }

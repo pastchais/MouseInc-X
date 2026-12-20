@@ -12,15 +12,7 @@ impl Settings {
             .child(
                 row()
                     .justify_between()
-                    .child(
-                        col()
-                            .gap_0()
-                            .child(heading("MCP 服务器"))
-                            .child(note(
-                                "让 Kettu、Claude Code、Codex、Cursor 等 Agent 通过 MCP 协议或 Skill 直接配置与操作 MouseInc-X。",
-                                cx,
-                            )),
-                    )
+                    .child(heading("MCP 服务器"))
                     .child(toggle(cx, "agent-mcp", ag.mcp_enabled, |s, on| {
                         s.draft.agent.mcp_enabled = on;
                     })),
@@ -34,11 +26,7 @@ impl Settings {
                     .border_color(cx.theme().primary)
                     .bg(cx.theme().background)
                     .gap_2()
-                    .child(kbd("严格后台保护", cx))
-                    .child(note(
-                        "后台操作保留当前鼠标位置和窗口焦点。",
-                        cx,
-                    )),
+                    .child(kbd("严格后台保护", cx)),
             )
             .child(
                 row()
@@ -48,21 +36,14 @@ impl Settings {
                             .gap_0()
                             .child("允许后台调整窗口位置、大小、置顶和透明度"),
                     )
-                    .child(toggle(
-                        cx,
-                        "agent-win",
-                        ag.allow_window_control,
-                        |s, on| s.draft.agent.allow_window_control = on,
-                    )),
+                    .child(toggle(cx, "agent-win", ag.allow_window_control, |s, on| {
+                        s.draft.agent.allow_window_control = on
+                    })),
             )
             .child(
                 row()
                     .justify_between()
-                    .child(
-                        col()
-                            .gap_0()
-                            .child("允许后台静默启动程序与命令"),
-                    )
+                    .child(col().gap_0().child("允许后台静默启动程序与命令"))
                     .child(toggle(cx, "agent-launch", ag.allow_app_launch, |s, on| {
                         s.draft.agent.allow_app_launch = on;
                     })),
@@ -123,7 +104,7 @@ impl Settings {
         let tools = [
             (
                 "mouseinc_get_status / set_module",
-                "查询运行状态，开关已安装的模块",
+                "查询运行状态，启用或停用已添加的模块",
             ),
             (
                 "mouseinc_set_theme / set_pointer_sensitivity",

@@ -12,6 +12,7 @@ use crate::{
     },
     mouse_hook::{self, MouseHook},
     pointer::{self, Pointer},
+    presentation::{self, Operation, Outcome, Presentation, Source},
     radial::{self, Choice, Radial},
     tray::{self, Tray},
 };
@@ -92,11 +93,14 @@ struct App {
     radial: Radial,
     gesture: GestureEngine,
     hotkeys: Hotkeys,
+    presentation: Presentation,
+    drag_tools: crate::drag_tools::DragTools,
     hot_corner: HotCornerEngine,
     clipboard: ClipboardHistory,
     mouse_hook: MouseHook,
     tray: Tray,
-    pending: Option<(InvocationContext, VecDeque<Action>)>,
+    picker: Option<(tray::ExtensionPicker, InvocationContext, u32, Source)>,
+    pending: Option<(InvocationContext, VecDeque<Action>, Source)>,
 }
 impl App {
     fn cancel_pending(&mut self) {
@@ -110,10 +114,19 @@ impl App {
         crate::diagnostics::record(crate::diagnostics::Event::DispatchFailed);
         self.tray.notify(msg);
     }
+    fn claim_hotkey(&mut self, params: LPARAM) {
+        if let Err(error) = self.presentation.claim_hotkey(params, &self.cfg) {
+            self.report(&format!("键鼠回显失败：{error:#}"));
+        }
+    }
     fn sync(&mut self) -> Result<()> {
+        actions::volume::reset(self.hwnd);
+        self.picker = None;
+        // 先释放旧组合，允许在圆盘、指令面板和全局规则间交换热键。
+        self.hotkeys.disable();
         self.hotkey_error = None;
         self.gesture.sync_config(&self.cfg);
-        for id in ModuleId::AVAILABLE {
+        for id in ModuleId::builtins() {
             use crate::diagnostics::{Event, record};
             let running = self.modules.get(&id).is_some_and(|m| m.running);
             let mut enabled = self.cfg.needs_listener(id);
@@ -122,6 +135,10 @@ impl App {
                 self.paused || (self.practice_owner.is_some() && id != ModuleId::ClipboardTools);
             if id == ModuleId::PointerLocator {
                 enabled &= self.cfg.pointer.fast_move_enabled || self.cfg.pointer.shake_enabled;
+            }
+            if id == ModuleId::LiveEcho {
+                let echo = &self.cfg.live_echo;
+                enabled &= echo.keyboard || echo.mouse || echo.actions;
             }
             let hotkey = &self.cfg.radial.hotkey;
             let result =
@@ -163,12 +180,19 @@ impl App {
         enhance::wheel_edge::sync(self.modules[&ModuleId::WheelEdge].running, &self.cfg);
         enhance::window_enhance::sync(self.modules[&ModuleId::WindowEnhance].running, &self.cfg);
         self.clipboard.trim_to(self.cfg.clipboard.max_items);
+        let suspended = self.paused || self.practice_owner.is_some();
+        self.drag_tools.sync(&self.cfg, suspended)?;
 
         let need_mouse_hook = !self.paused
             && (self.modules[&ModuleId::MouseGesture].running
                 || self.modules[&ModuleId::WheelEdge].running
-                || self.modules[&ModuleId::WindowEnhance].running);
+                || self.modules[&ModuleId::WindowEnhance].running
+                || self.modules[&ModuleId::SuperDrag].running
+                || self.modules[&ModuleId::SelectionBar].running
+                || (self.modules[&ModuleId::LiveEcho].running && self.cfg.live_echo.mouse));
         self.mouse_hook.sync(need_mouse_hook)?;
+        self.presentation
+            .sync(&self.cfg, self.modules[&ModuleId::LiveEcho].running)?;
         Ok(())
     }
     fn configure(&mut self, new: Config, persist: bool) -> Result<()> {
@@ -185,6 +209,7 @@ impl App {
         self.radial.close()?;
         mouse_hook::set_radial_visible(false);
         self.gesture.cancel();
+        crate::drag_tools::cancel();
         enhance::window_enhance::cancel();
         self.pointer.interrupt();
         let previous = std::mem::replace(&mut self.cfg, new);
@@ -217,7 +242,7 @@ impl App {
             return Err(e);
         }
         if previous.extensions != self.cfg.extensions
-            || ModuleId::AVAILABLE.into_iter().any(|id| {
+            || ModuleId::builtins().any(|id| {
                 (previous.modules[&id] && !self.cfg.modules[&id])
                     || (previous.installed(id) && !self.cfg.installed(id))
                     || (previous.needs_listener(id) && !self.cfg.needs_listener(id))
@@ -245,7 +270,8 @@ impl App {
                 c.pointer.style = match c.pointer.style {
                     Style::MagnifyCursor => Style::HaloRing,
                     Style::HaloRing => Style::MagnifyWithHalo,
-                    Style::MagnifyWithHalo => Style::MagnifyCursor,
+                    Style::MagnifyWithHalo => Style::Spotlight,
+                    Style::Spotlight => Style::MagnifyCursor,
                 };
                 self.configure(c, true)
             }
@@ -272,6 +298,7 @@ impl App {
                 self.radial.close()?;
                 mouse_hook::set_radial_visible(false);
                 self.gesture.cancel();
+                crate::drag_tools::cancel();
                 enhance::window_enhance::cancel();
                 self.pointer.interrupt();
                 self.paused = !self.paused;
@@ -291,7 +318,12 @@ impl App {
             }
         }
     }
-    fn execute(&mut self, ctx: InvocationContext, mut queue: VecDeque<Action>) -> Result<()> {
+    fn execute(
+        &mut self,
+        ctx: InvocationContext,
+        mut queue: VecDeque<Action>,
+        source: Source,
+    ) -> Result<()> {
         ensure!(self.pending.is_none(), "上一动作序列仍在等待");
         ensure!(
             !self.paused && self.practice_owner.is_none(),
@@ -303,6 +335,7 @@ impl App {
                     for a in steps.into_iter().rev() {
                         queue.push_front(a);
                     }
+                    continue;
                 }
                 Action::Delay { ms } if ms > 0 => {
                     ensure!(ms <= i32::MAX as u64, "Delay 超出系统定时器范围");
@@ -310,18 +343,44 @@ impl App {
                         unsafe { SetTimer(Some(self.hwnd), DELAY, ms as u32, None) } != 0,
                         "动作定时器"
                     );
-                    self.pending = Some((ctx, queue));
+                    self.pending = Some((ctx, queue, source));
                     return Ok(());
                 }
-                Action::Delay { .. } => {}
-                Action::ToggleModule { module } => self.toggle(module)?,
-                Action::Internal { command } => {
-                    self.internal(command)?;
-                    if self.paused || matches!(command, Internal::Exit) {
-                        break;
-                    }
+                Action::Delay { .. } => continue,
+                _ => (),
+            }
+            let result = match action {
+                Action::ToggleModule { module } => self.toggle(module).map(|()| None),
+                Action::Internal { command } => self.internal(command).map(|()| None),
+                _ => actions::execute(self.hwnd, &ctx, &action, &self.cfg),
+            };
+            let has_volume_hud = result.is_ok()
+                && matches!(action, Action::SystemVolume { .. })
+                && self.cfg.wheel_edge.volume.show_osd;
+            if self.presentation.active() && !has_volume_hud {
+                let op = Operation::from_action(&action, result.as_ref().ok().copied().flatten());
+                let outcome = if result.is_ok() {
+                    Outcome::Succeeded
+                } else {
+                    Outcome::Failed
+                };
+                if let Err(error) = self
+                    .presentation
+                    .emit(&self.cfg, &ctx, &source, op, outcome)
+                {
+                    self.report(&format!("键鼠回显失败：{error:#}"));
                 }
-                _ => actions::execute(self.hwnd, &ctx, &action)?,
+            }
+            result?;
+            if self.paused
+                || matches!(
+                    action,
+                    Action::Internal {
+                        command: Internal::Exit
+                    }
+                )
+            {
+                break;
             }
         }
         Ok(())
@@ -342,6 +401,9 @@ impl App {
             return Ok(());
         }
         self.pointer.interrupt();
+        self.gesture.cancel();
+        crate::drag_tools::cancel();
+        enhance::window_enhance::cancel();
         self.radial
             .set_clipboard_context(self.clipboard.items(), self.clipboard.listening());
         self.radial.open(
@@ -353,63 +415,78 @@ impl App {
         )
     }
     fn menu(&mut self) -> Result<()> {
+        use tray::Command;
         let mut ctx = InvocationContext::capture()?;
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(ctx.target_hwnd, Some(&mut pid)) };
         self.radial.close()?;
         mouse_hook::set_radial_visible(false);
         self.gesture.cancel();
+        crate::drag_tools::cancel();
         enhance::window_enhance::cancel();
         self.pointer.interrupt();
         let suspended = self.paused || self.practice_owner.is_some();
-        let cmd = self.tray.menu(&self.cfg, suspended)?;
-        if let Some(index) = tray::extension_index(cmd) {
-            ensure!(!suspended, "请先恢复运行");
-            ensure!(self.pending.is_none(), "上一动作序列仍在等待");
-            let Some(extension) = self.cfg.extensions.get(index).filter(|item| item.enabled) else {
-                return Ok(());
-            };
-            let actions = extension.actions.clone();
-            if !ctx.target_hwnd.is_invalid() && !context::shell_window(ctx.target_hwnd) {
-                actions::launcher::activate(ctx.target_hwnd)?;
-            }
-            return self.execute(ctx, actions.into());
-        }
-        let now = self.clock.elapsed().as_millis() as u64;
-        let mut c = self.cfg.clone();
-        match cmd {
-            tray::SETTINGS => return self.settings(),
-            tray::POINTER => return self.toggle(ModuleId::PointerLocator),
-            tray::FAST => c.pointer.fast_move_enabled ^= true,
-            tray::SHAKE => c.pointer.shake_enabled ^= true,
-            tray::RADIAL => return self.toggle(ModuleId::RadialMenu),
-            tray::GESTURE => return self.toggle(ModuleId::MouseGesture),
-            tray::HOTKEYS => return self.toggle(ModuleId::Hotkeys),
-            tray::WHEEL_EDGE => return self.toggle(ModuleId::WheelEdge),
-            tray::HOT_CORNER => return self.toggle(ModuleId::HotCorner),
-            tray::WINDOW_ENHANCE => return self.toggle(ModuleId::WindowEnhance),
-            tray::CLIPBOARD => return self.toggle(ModuleId::ClipboardTools),
-            tray::PREVIEW => {
-                self.cfg.require_installed(ModuleId::PointerLocator)?;
-                ensure!(self.practice_owner.is_none(), "请先退出桌面练习");
-                ensure!(!self.paused, "请先恢复全部模块");
-                return self.pointer.preview(now, &self.cfg);
-            }
-            tray::OPEN => {
+        match self.tray.menu(&self.cfg, suspended)? {
+            Some(Command::Settings) => self.settings(),
+            Some(Command::OpenConfig) => self.internal(Internal::OpenConfigFile),
+            Some(Command::ReloadConfig) => self.internal(Internal::ReloadConfig),
+            Some(Command::Pause) => self.internal(Internal::PauseAll),
+            Some(Command::Exit) => self.internal(Internal::Exit),
+            Some(Command::Pin(TrayPin::ToggleModule { module })) => self.toggle(module),
+            Some(Command::Pin(TrayPin::OpenBongoCat)) => crate::bongocat::open(&self.cfg),
+            Some(Command::Pin(TrayPin::OpenRadial)) => {
                 ctx.open_cursor_pos = context::cursor_pos()?;
                 if !ctx.target_hwnd.is_invalid() && !context::shell_window(ctx.target_hwnd) {
                     actions::launcher::activate(ctx.target_hwnd)?;
                 }
-                return self.open(ctx, true);
+                self.open(ctx, true)
             }
-            tray::MAGNIFY => c.pointer.style = Style::MagnifyCursor,
-            tray::HALO => c.pointer.style = Style::HaloRing,
-            tray::BOTH => c.pointer.style = Style::MagnifyWithHalo,
-            tray::CONFIG => return self.internal(Internal::OpenConfigFile),
-            tray::RELOAD => return self.internal(Internal::ReloadConfig),
-            tray::PAUSE => return self.internal(Internal::PauseAll),
-            tray::EXIT => return self.internal(Internal::Exit),
-            _ => return Ok(()),
+            Some(Command::Extensions) => {
+                if let Some((picker, ..)) = &self.picker
+                    && picker.is_window(ctx.target_hwnd)
+                {
+                    picker.focus();
+                    return Ok(());
+                }
+                ensure!(pid != 0, "找不到当前窗口，请切换到目标应用后再打开扩展");
+                self.picker = None;
+                self.picker = Some((
+                    tray::ExtensionPicker::open(self.hwnd, &self.cfg)?,
+                    ctx,
+                    pid,
+                    Source::Extension,
+                ));
+                Ok(())
+            }
+            None => Ok(()),
         }
-        self.configure(c, true)
+    }
+
+    fn finish_picker(&mut self) -> Result<()> {
+        let Some(result) = self
+            .picker
+            .as_ref()
+            .and_then(|(picker, ..)| picker.take_result())
+        else {
+            return Ok(());
+        };
+        let (_, ctx, pid, source) = self.picker.take().expect("面板已经返回选择");
+        let Some(selection) = result? else {
+            return Ok(());
+        };
+        let tray::Selection::Extension(index) = selection;
+        let Some(extension) = self.cfg.extensions.get(index).filter(|item| item.enabled) else {
+            anyhow::bail!("扩展已变化，请重新选择");
+        };
+        let actions = extension.actions.clone();
+        ensure!(self.pending.is_none(), "上一动作序列仍在等待");
+        let mut current = 0;
+        unsafe { GetWindowThreadProcessId(ctx.target_hwnd, Some(&mut current)) };
+        ensure!(current == pid, "原目标窗口已关闭，请重新选择指令");
+        if !context::shell_window(ctx.target_hwnd) {
+            actions::launcher::activate(ctx.target_hwnd)?;
+        }
+        self.execute(ctx, actions.into(), source)
     }
     fn raw(&mut self, msg: &MSG, now: u64) -> Result<()> {
         let Some((flags, delta)) = pointer::buttons(msg.lParam) else {
@@ -450,7 +527,11 @@ impl App {
                         && self.practice_owner.is_none()
                         && w == radial::ID as usize =>
                 {
-                    self.open(InvocationContext::capture()?, false)?
+                    let was_visible = self.radial.visible();
+                    self.open(InvocationContext::capture()?, false)?;
+                    if self.cfg.live_echo.actions && (was_visible || self.radial.visible()) {
+                        self.claim_hotkey(msg.lParam);
+                    }
                 }
                 WM_HOTKEY
                     if !self.paused
@@ -458,31 +539,44 @@ impl App {
                         && w >= hotkeys::BASE_ID as usize =>
                 {
                     if let Some((ctx, list)) = self.hotkeys.handle(w as i32, &self.cfg) {
-                        self.execute(ctx, VecDeque::from(list))?;
+                        if self.pending.is_none()
+                            && (self.cfg.live_echo.actions || has_volume_feedback(&list, &self.cfg))
+                        {
+                            self.claim_hotkey(msg.lParam);
+                        }
+                        self.execute(ctx, VecDeque::from(list), Source::Hotkey)?;
                     }
                 }
                 radial::KEY => choice = self.radial.key(w, &self.cfg)?,
                 gesture::EVENT => {
                     let pointer = &mut self.pointer;
                     let fired = self.gesture.drain(&self.cfg, now, || pointer.interrupt())?;
-                    for (ctx, list) in fired {
-                        self.execute(ctx, VecDeque::from(list))?;
+                    for (ctx, list, source) in fired {
+                        self.execute(ctx, VecDeque::from(list), source)?;
                     }
                 }
                 enhance::WHEEL_EDGE_EVENT => {
-                    for (ctx, list) in enhance::wheel_edge::drain(&self.cfg) {
-                        self.execute(ctx, VecDeque::from(list))?;
+                    for (ctx, list) in enhance::wheel_edge::drain(&self.cfg)? {
+                        self.execute(ctx, VecDeque::from(list), Source::WheelEdge)?;
                     }
                 }
-                enhance::WINDOW_ENHANCE_EVENT => enhance::window_enhance::drain(),
+                enhance::WINDOW_ENHANCE_EVENT => enhance::window_enhance::drain()?,
+                WM_TIMER if w == enhance::window_enhance::SNAP_TIMER => {
+                    enhance::window_enhance::tick()?
+                }
+                crate::drag_tools::EVENT => self.drag_tools.dispatch(&self.cfg)?,
+                WM_TIMER if w == crate::drag_tools::TIMER => self.drag_tools.tick(&self.cfg)?,
                 WM_CLIPBOARDUPDATE => self.clipboard.on_update(&self.cfg),
-                WM_TIMER if w == gesture::TIMER => self.gesture.timeout(),
+                WM_TIMER if w == gesture::TIMER => self.gesture.timeout(&self.cfg),
+                WM_TIMER if w == actions::volume::TIMER => actions::volume::tick(self.hwnd)?,
+                WM_TIMER if w == presentation::TIMER => self.presentation.tick(&self.cfg)?,
+                presentation::UPDATE => self.presentation.update(&self.cfg)?,
                 WM_TIMER if w == enhance::HOT_CORNER_TIMER => {
                     if let Some((ctx, list)) =
                         self.hot_corner
                             .tick(now, &self.cfg, self.radial.visible())?
                     {
-                        self.execute(ctx, VecDeque::from(list))?;
+                        self.execute(ctx, VecDeque::from(list), Source::HotCorner)?;
                     }
                 }
                 radial::FRAME => choice = self.radial.frame(&self.cfg)?,
@@ -491,8 +585,8 @@ impl App {
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), DELAY);
                     }
-                    if let Some((ctx, queue)) = self.pending.take() {
-                        self.execute(ctx, queue)?;
+                    if let Some((ctx, queue, source)) = self.pending.take() {
+                        self.execute(ctx, queue, source)?;
                     }
                 }
                 NOTIFY if matches!(msg.lParam.0 as u32, WM_RBUTTONUP | WM_CONTEXTMENU) => {
@@ -505,17 +599,21 @@ impl App {
             }
         }
         if let Some((ctx, action)) = choice {
-            self.execute(ctx, VecDeque::from([action]))?;
+            self.execute(ctx, VecDeque::from([action]), Source::Radial)?;
         }
         mouse_hook::set_radial_visible(self.radial.visible());
         Ok(())
     }
     fn settings(&self) -> Result<()> {
-        std::process::Command::new(std::env::current_exe()?)
-            .arg("--settings")
-            .arg("--config")
-            .arg(&self.path)
-            .spawn()?;
+        self.open_settings(None)
+    }
+    fn open_settings(&self, module: Option<ModuleId>) -> Result<()> {
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command.arg("--settings").arg("--config").arg(&self.path);
+        if let Some(id) = module {
+            command.arg("--settings-module").arg(format!("{id:?}"));
+        }
+        command.spawn()?;
         Ok(())
     }
     fn request(&mut self, owner: u64, request: Request) -> Result<Reply> {
@@ -563,6 +661,12 @@ impl App {
                     paused: self.paused || self.practice_owner.is_some(),
                     preview_active: self.preview.is_some(),
                     config_path: self.path.display().to_string(),
+                    module_switches: self
+                        .preview
+                        .as_ref()
+                        .map_or(&self.cfg, |(_, saved)| saved)
+                        .modules
+                        .clone(),
                     running: self
                         .modules
                         .iter()
@@ -619,6 +723,7 @@ impl App {
                 self.radial.close()?;
                 mouse_hook::set_radial_visible(false);
                 self.gesture.cancel();
+                crate::drag_tools::cancel();
                 enhance::window_enhance::cancel();
                 self.pointer.interrupt();
                 self.practice_owner = Some(owner);
@@ -641,6 +746,11 @@ impl App {
                 ensure!(!self.paused, "请先恢复全部模块");
                 self.radial.close()?;
                 self.pointer.preview(now, &self.cfg)?;
+            }
+            #[cfg(feature = "settings-ui")]
+            TriggerEchoPreview => {
+                ensure!(!self.paused, "请先恢复全部模块");
+                self.presentation.preview(&self.cfg)?;
             }
             TriggerRadialPreview {
                 profile_id,
@@ -725,18 +835,29 @@ impl App {
                 }
                 continue;
             }
-            if let Err(e) = self.route(&msg) {
+            let handled = self
+                .picker
+                .as_ref()
+                .is_some_and(|(picker, ..)| picker.message(&msg));
+            if !handled && let Err(e) = self.route(&msg) {
                 self.pointer.interrupt();
                 let _ = self.radial.close();
                 mouse_hook::set_radial_visible(false);
                 self.gesture.cancel();
+                crate::drag_tools::cancel();
                 enhance::window_enhance::cancel();
                 self.report(&format!("{e:#}"));
             }
-            if msg.message != radial::FRAME {
+            if !handled && msg.message != radial::FRAME {
                 unsafe {
+                    if self.picker.is_some() {
+                        let _ = TranslateMessage(&msg);
+                    }
                     DispatchMessageW(&msg);
                 }
+            }
+            if let Err(error) = self.finish_picker() {
+                self.report(&format!("{error:#}"));
             }
         }
     }
@@ -762,17 +883,23 @@ pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
         tray,
         gesture: GestureEngine::with_hwnd(hwnd)?,
         hotkeys: Hotkeys::new(hwnd),
+        presentation: Presentation::new(hwnd),
+        drag_tools: crate::drag_tools::DragTools::new(hwnd),
         hot_corner: HotCornerEngine::new(hwnd),
         clipboard: ClipboardHistory::new(hwnd),
         mouse_hook: MouseHook::default(),
+        picker: None,
         pending: None,
     };
     let result = app.pump();
     app.mouse_hook.disable();
+    enhance::wheel_edge::sync(false, &app.cfg);
     app.hotkeys.disable();
     app.hot_corner.disable();
     app.clipboard.disable();
     app.gesture.disable();
+    enhance::window_enhance::cancel();
+    actions::volume::reset(hwnd);
     let _ = app.radial.disable();
     if app
         .modules
@@ -786,4 +913,13 @@ pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
         DestroyWindow(hwnd)?;
     }
     result
+}
+
+fn has_volume_feedback(actions: &[Action], cfg: &Config) -> bool {
+    cfg.wheel_edge.volume.show_osd
+        && actions.iter().any(|action| match action {
+            Action::SystemVolume { .. } => true,
+            Action::Sequence { steps } => has_volume_feedback(steps, cfg),
+            _ => false,
+        })
 }

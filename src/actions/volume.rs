@@ -1,330 +1,350 @@
+mod apartment;
+mod feedback;
+pub(crate) mod system_keys;
+
+use crate::{
+    config::{Config, VolumeOp},
+    gesture::overlay::{HudOverlay, HudSpec},
+    modules::context,
+    theme::BrandPalette,
+};
 use anyhow::{Context, Result, ensure};
+use apartment::Apartment;
+use feedback::Level;
+#[cfg(feature = "settings-ui")]
+use std::sync::OnceLock;
 use std::{
-    marker::PhantomData,
-    sync::{OnceLock, mpsc},
+    cell::RefCell,
+    time::{Duration, Instant},
+};
+use tiny_skia::Color;
+#[cfg(feature = "settings-ui")]
+use windows::{
+    Win32::Media::Audio::{PlaySoundA, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_SYNC},
+    core::PCSTR,
 };
 use windows::{
     Win32::{
-        Foundation::RPC_E_CHANGED_MODE,
-        Media::Audio::Endpoints::IAudioEndpointVolume,
+        Foundation::{HWND, POINT},
         Media::Audio::{
-            IMMDeviceEnumerator, MMDeviceEnumerator, PlaySoundA, SND_MEMORY, SND_NODEFAULT,
-            SND_SYNC, eMultimedia, eRender,
+            Endpoints::IAudioEndpointVolume, IAudioSessionControl2, IAudioSessionManager2,
+            IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eMultimedia,
+            eRender,
         },
-        System::Com::{
-            CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-        },
+        System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree},
+        UI::WindowsAndMessaging::{KillTimer, SetTimer},
     },
-    core::PCSTR,
+    core::Interface,
 };
 
-const VOLUME_UP: u16 = 175;
-const VOLUME_DOWN: u16 = 174;
-const VOLUME_MUTE: u16 = 173;
-const STEP: f32 = 0.02;
+pub const TIMER: usize = 18;
 
-struct Apartment(PhantomData<*mut ()>);
-
-impl Apartment {
-    fn enter() -> Result<Option<Self>> {
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        if hr == RPC_E_CHANGED_MODE {
-            return Ok(None);
-        }
-        hr.ok().context("初始化 Windows 音频组件失败")?;
-        Ok(Some(Self(PhantomData)))
-    }
+#[derive(Clone, Copy, Debug)]
+pub struct Change {
+    pub before: u8,
+    pub after: u8,
+    pub muted: bool,
 }
 
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        unsafe { CoUninitialize() };
-    }
+struct Endpoint {
+    id: String,
+    volume: IAudioEndpointVolume,
+    // Rust 按声明顺序销毁字段，终端接口必须先于 COM 作用域释放。
+    _apartment: Option<Apartment>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Level {
-    scalar: f32,
-    percent: u8,
-    muted: bool,
-}
-
-impl Level {
-    fn audible(self) -> bool {
-        !self.muted && self.scalar > 0.0
-    }
-}
-
-fn next_scalar(scalar: f32, vk: u16) -> Option<f32> {
-    match vk {
-        VOLUME_UP => Some((scalar + STEP).min(1.0)),
-        VOLUME_DOWN => Some((scalar - STEP).max(0.0)),
-        _ => None,
-    }
-}
-
-fn should_play(vk: u16, before: Level, after: Level) -> bool {
-    vk != VOLUME_MUTE && before.scalar != after.scalar && after.audible()
-}
-
-pub(crate) fn is_volume_key(vk: u16) -> bool {
-    matches!(vk, VOLUME_UP | VOLUME_DOWN | VOLUME_MUTE)
-}
-
-fn endpoint() -> Result<IAudioEndpointVolume> {
+fn default_output() -> Result<IMMDevice> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .context("无法连接 Windows 音频服务")?;
-        let device = enumerator
+        enumerator
             .GetDefaultAudioEndpoint(eRender, eMultimedia)
-            .context("默认音频输出设备不可用")?;
-        device
-            .Activate(CLSCTX_ALL, None)
-            .context("默认输出设备不支持系统音量控制")
+            .context("默认音频输出设备不可用，请检查扬声器或耳机")
     }
 }
 
-fn read_level(endpoint: &IAudioEndpointVolume) -> Result<Level> {
-    let scalar = unsafe {
-        endpoint
-            .GetMasterVolumeLevelScalar()
-            .context("读取输出音量失败")?
-    };
-    let muted = unsafe { endpoint.GetMute().context("读取静音状态失败")? }.as_bool();
-    let scalar = scalar.clamp(0.0, 1.0);
-    Ok(Level {
-        scalar,
-        percent: (scalar * 100.0).round() as u8,
-        muted,
-    })
-}
-
-fn wav(percent: u8) -> Vec<u8> {
-    const RATE: u32 = 24_000;
-    const SAMPLES: u32 = RATE / 12;
-    const BYTES: u32 = SAMPLES * 2;
-    let mut out = Vec::with_capacity(44 + BYTES as usize);
-    out.extend(b"RIFF");
-    out.extend((36 + BYTES).to_le_bytes());
-    out.extend(b"WAVEfmt ");
-    out.extend(16u32.to_le_bytes());
-    out.extend(1u16.to_le_bytes());
-    out.extend(1u16.to_le_bytes());
-    out.extend(RATE.to_le_bytes());
-    out.extend((RATE * 2).to_le_bytes());
-    out.extend(2u16.to_le_bytes());
-    out.extend(16u16.to_le_bytes());
-    out.extend(b"data");
-    out.extend(BYTES.to_le_bytes());
-    let gain = 0.25 + f32::from(percent) / 100.0 * 0.75;
-    for index in 0..SAMPLES {
-        let time = index as f32 / RATE as f32;
-        let envelope = (time / 0.006).min(1.0) * (1.0 - time / 0.12).max(0.0).powi(2);
-        let sample = (std::f32::consts::TAU * 660.0 * time).sin() * envelope * gain * 8200.0;
-        out.extend((sample as i16).to_le_bytes());
-    }
-    out
-}
-
-fn play(bytes: &[u8]) -> bool {
+pub(crate) fn adjust_process(pid: u32, steps: i16, step_percent: u8) -> Result<String> {
+    ensure!(pid != 0, "无法确定前台进程");
+    let _apartment = Apartment::enter()?;
     unsafe {
+        let manager: IAudioSessionManager2 = default_output()?
+            .Activate(CLSCTX_ALL, None)
+            .context("无法访问默认输出设备的音频会话")?;
+        let sessions = manager.GetSessionEnumerator()?;
+        let mut targets = Vec::new();
+        let mut muted = true;
+        for index in 0..sessions.GetCount()? {
+            let control = sessions.GetSession(index)?;
+            if control.cast::<IAudioSessionControl2>()?.GetProcessId()? == pid {
+                let target = control.cast::<ISimpleAudioVolume>()?;
+                let scalar = target.GetMasterVolume()?;
+                let before = (scalar * 100.0).round() as i32;
+                let after = (before + i32::from(steps) * i32::from(step_percent)).clamp(0, 100);
+                muted &= target.GetMute()?.as_bool();
+                targets.push((target, scalar, after as u8));
+            }
+        }
+        ensure!(!targets.is_empty(), "前台进程在默认输出设备上没有音频会话");
+        let mut min = 100;
+        let mut max = 0;
+        for (index, (target, original, after)) in targets.iter().enumerate() {
+            let scalar = f32::from(*after) / 100.0;
+            if *original != scalar
+                && let Err(error) = target.SetMasterVolume(scalar, std::ptr::null())
+            {
+                let mut restored = true;
+                for (previous, level, _) in targets[..index].iter().rev() {
+                    restored &= previous.SetMasterVolume(*level, std::ptr::null()).is_ok();
+                }
+                ensure!(restored, "调整前台进程音量失败，部分会话未能恢复原音量");
+                return Err(error).context("调整前台进程音量失败");
+            }
+            min = min.min(*after);
+            max = max.max(*after);
+        }
+        let percent = if min == max {
+            format!("{max}%")
+        } else {
+            format!("{min}%–{max}%")
+        };
+        let state = if muted {
+            "应用已静音"
+        } else {
+            "应用音量"
+        };
+        Ok(format!("{state} {percent}"))
+    }
+}
+
+impl Endpoint {
+    // 默认设备可能在两次滚动之间变化，禁止长期缓存终端接口。
+    fn current() -> Result<Self> {
+        let apartment = Apartment::enter()?;
+        unsafe {
+            let device = default_output()?;
+            let raw_id = device.GetId().context("无法获取默认输出设备标识")?;
+            let id = raw_id.to_string();
+            CoTaskMemFree(Some(raw_id.0.cast()));
+            let volume = device
+                .Activate(CLSCTX_ALL, None)
+                .context("默认输出设备不支持系统音量控制")?;
+            Ok(Self {
+                id: id?,
+                volume,
+                _apartment: apartment,
+            })
+        }
+    }
+
+    fn level(&self) -> Result<Level> {
+        let scalar =
+            unsafe { self.volume.GetMasterVolumeLevelScalar() }.context("读取输出音量失败")?;
+        let mute = unsafe { self.volume.GetMute() }.context("读取静音状态失败")?;
+        Ok(Level {
+            device: self.id.clone(),
+            percent: (scalar * 100.0).round() as u8,
+            muted: mute.as_bool(),
+        })
+    }
+
+    fn change(&self, op: VolumeOp, step_percent: u8) -> Result<(u8, Level)> {
+        let before = self.level()?;
+        let steps = match op {
+            VolumeOp::Up => 1,
+            VolumeOp::Down => -1,
+            VolumeOp::WheelSteps(steps) => steps,
+            VolumeOp::ToggleMute => {
+                unsafe { self.volume.SetMute(!before.muted, std::ptr::null()) }
+                    .context("切换系统静音失败")?;
+                return Ok((before.percent, self.level()?));
+            }
+        };
+        let percent = before.stepped(steps, step_percent);
+        if percent == before.percent {
+            return Ok((before.percent, before));
+        }
+        unsafe {
+            self.volume
+                .SetMasterVolumeLevelScalar(f32::from(percent) / 100.0, std::ptr::null())
+        }
+        .context("调整系统音量失败")?;
+        Ok((before.percent, self.level()?))
+    }
+}
+
+#[cfg(feature = "settings-ui")]
+fn play() -> Result<()> {
+    // 异步播放期间 WinMM 保留内存指针，同一段 PCM 只生成一次。
+    static SAMPLE: OnceLock<Vec<u8>> = OnceLock::new();
+    let bytes = SAMPLE.get_or_init(feedback::wav);
+    let playing = unsafe {
         PlaySoundA(
             PCSTR(bytes.as_ptr()),
             None,
-            SND_MEMORY | SND_SYNC | SND_NODEFAULT,
+            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
         )
-        .as_bool()
-    }
-}
-
-fn enqueue(sender: &mpsc::Sender<u8>, percent: u8) -> Result<()> {
-    sender.send(percent).context("音量反馈播放线程已退出")
-}
-
-fn playback_sender() -> Result<&'static mpsc::Sender<u8>> {
-    static PLAYBACK: OnceLock<std::result::Result<mpsc::Sender<u8>, String>> = OnceLock::new();
-    match PLAYBACK.get_or_init(|| {
-        let (sender, receiver) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("MouseInc-X volume feedback".into())
-            .spawn(move || {
-                while let Ok(percent) = receiver.recv() {
-                    let bytes = wav(percent);
-                    if !play(&bytes) {
-                        crate::diagnostics::record(crate::diagnostics::Event::DispatchFailed);
-                    }
-                }
-            })
-            .map_err(|error| error.to_string())?;
-        Ok(sender)
-    }) {
-        Ok(sender) => Ok(sender),
-        Err(error) => anyhow::bail!("无法启动音量反馈播放线程：{error}"),
-    }
-}
-
-fn queue_play(percent: u8) -> Result<()> {
-    enqueue(playback_sender()?, percent)
-}
-
-pub(crate) fn adjust_key(vk: u16) -> Result<()> {
-    ensure!(is_volume_key(vk), "无效的系统音量键");
-    let _apartment = Apartment::enter()?;
-    let endpoint = endpoint()?;
-    let before = read_level(&endpoint)?;
-    if let Some(scalar) = next_scalar(before.scalar, vk) {
-        unsafe { endpoint.SetMasterVolumeLevelScalar(scalar, std::ptr::null()) }.context(
-            if vk == VOLUME_UP {
-                "增大系统音量失败"
-            } else {
-                "减小系统音量失败"
-            },
-        )?;
-    } else {
-        unsafe { endpoint.SetMute(!before.muted, std::ptr::null()) }.context("切换系统静音失败")?;
-    }
-    let after = read_level(&endpoint)?;
-    if should_play(vk, before, after) {
-        queue_play(after.percent)?;
-    }
+    };
+    ensure!(
+        playing.as_bool(),
+        "试听播放失败，请检查默认输出设备和音频服务"
+    );
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recognizes_only_plain_system_volume_keys() {
-        assert!(is_volume_key(VOLUME_UP));
-        assert!(is_volume_key(VOLUME_DOWN));
-        assert!(is_volume_key(VOLUME_MUTE));
-        assert!(!is_volume_key(179));
+#[cfg(feature = "settings-ui")]
+fn stop_playback() {
+    // WinMM 的空声音请求仅停止本进程启动的异步播放。
+    unsafe {
+        let _ = PlaySoundA(PCSTR::null(), None, SND_SYNC);
     }
+}
 
-    #[test]
-    fn feedback_wave_scales_with_target_volume() {
-        let quiet = wav(20);
-        let loud = wav(80);
-        assert_eq!(quiet.len(), loud.len());
-        assert_ne!(quiet, loud);
-    }
+#[cfg(feature = "settings-ui")]
+pub fn preview_once() -> Result<u8> {
+    stop_playback();
+    let level = Endpoint::current()?.level()?;
+    ensure!(!level.muted, "默认输出已静音，解除静音后可再次试听");
+    ensure!(level.percent > 0, "默认输出音量为 0%，调高后可再次试听");
+    play()?;
+    Ok(level.percent)
+}
 
-    #[test]
-    fn muted_or_zero_levels_are_not_audible() {
-        assert!(
-            !Level {
-                scalar: 0.0,
-                percent: 0,
-                muted: false
-            }
-            .audible()
-        );
-        assert!(
-            !Level {
-                scalar: 0.8,
-                percent: 80,
-                muted: true
-            }
-            .audible()
-        );
-        assert!(
-            Level {
-                scalar: 0.8,
-                percent: 80,
-                muted: false
-            }
-            .audible()
-        );
-    }
+#[derive(Default)]
+struct Feedback {
+    hud: Option<HudOverlay>,
+    hide_at: Option<Instant>,
+    timer: Option<Instant>,
+}
 
-    #[test]
-    fn volume_feedback_skips_mute_zero_and_unchanged_levels() {
-        let normal = Level {
-            scalar: 0.5,
-            percent: 50,
-            muted: false,
+thread_local! {
+    static STATE: RefCell<Feedback> = RefCell::new(Feedback::default());
+}
+
+impl Feedback {
+    fn show(&mut self, title: &str, matched: bool, point: POINT, cfg: &Config) -> Result<()> {
+        let (screen, dpi) = context::screen(point)?;
+        let [r, g, b, a] = BrandPalette::radial(cfg).radial_active;
+        let spec = HudSpec {
+            title,
+            subtitle: None,
+            matched,
+            accent: Color::from_rgba8(r, g, b, a),
+            font_size: 21.0,
+            direction: None,
+            cancelled: false,
+            cursor: Some(point),
+            opacity: 1.0,
         };
-        assert!(should_play(
-            VOLUME_UP,
-            normal,
-            Level {
-                scalar: 0.52,
-                percent: 52,
-                ..normal
-            }
-        ));
-        assert!(!should_play(VOLUME_UP, normal, normal));
-        assert!(!should_play(
-            VOLUME_MUTE,
-            normal,
-            Level {
-                scalar: 0.5,
-                muted: true,
-                ..normal
-            }
-        ));
-        assert!(!should_play(
-            VOLUME_DOWN,
-            Level {
-                scalar: 0.02,
-                percent: 2,
-                ..normal
-            },
-            Level {
-                scalar: 0.0,
-                percent: 0,
-                ..normal
-            }
-        ));
-        assert!(!should_play(
-            VOLUME_UP,
-            Level {
-                scalar: 1.0,
-                percent: 100,
-                ..normal
-            },
-            Level {
-                scalar: 1.0,
-                percent: 100,
-                ..normal
-            }
-        ));
-    }
-
-    #[test]
-    fn volume_steps_clamp_at_zero_and_one() {
-        assert!((next_scalar(0.4, VOLUME_UP).unwrap() - 0.42).abs() < f32::EPSILON);
-        assert_eq!(next_scalar(1.0, VOLUME_UP), Some(1.0));
-        assert_eq!(next_scalar(0.0, VOLUME_DOWN), Some(0.0));
-        assert_eq!(next_scalar(0.5, VOLUME_MUTE), None);
-        assert_eq!(next_scalar(0.5, 179), None);
-    }
-
-    #[test]
-    fn raw_scalar_detects_changes_hidden_by_rounded_percent() {
-        let before = Level {
-            scalar: 0.995,
-            percent: 100,
-            muted: false,
-        };
-        let after = Level {
-            scalar: 1.0,
-            percent: 100,
-            muted: false,
-        };
-        assert!(should_play(VOLUME_UP, before, after));
-        assert!(!should_play(VOLUME_UP, after, after));
-    }
-
-    #[test]
-    fn playback_requests_keep_fifo_order() -> Result<()> {
-        let (sender, receiver) = mpsc::channel();
-        for percent in [22, 24, 26] {
-            enqueue(&sender, percent)?;
+        if self.hud.is_none() {
+            self.hud = Some(HudOverlay::new()?);
         }
-        assert_eq!(receiver.try_iter().collect::<Vec<_>>(), [22, 24, 26]);
+        self.hud.as_mut().unwrap().draw(screen, dpi, &spec)?;
+        self.hide_at = Some(Instant::now() + Duration::from_millis(900));
         Ok(())
     }
+
+    fn schedule(&mut self, owner: HWND) -> Result<()> {
+        let next = self.hide_at;
+        if self.timer == next {
+            return Ok(());
+        }
+        if let Some(deadline) = next {
+            let ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u32
+                + 1;
+            ensure!(
+                unsafe { SetTimer(Some(owner), TIMER, ms, None) } != 0,
+                "音量反馈定时器启动失败"
+            );
+        } else {
+            unsafe { KillTimer(Some(owner), TIMER)? };
+        }
+        self.timer = next;
+        Ok(())
+    }
+
+    fn tick(&mut self, owner: HWND) -> Result<()> {
+        // WM_TIMER 为周期定时器，早到或旧消息也要按剩余时间重新计算下一次截止点。
+        if self.timer.is_some() {
+            unsafe { KillTimer(Some(owner), TIMER)? };
+            self.timer = None;
+        }
+        let now = Instant::now();
+        if self.hide_at.is_some_and(|hide| now >= hide) {
+            self.hud = None;
+            self.hide_at = None;
+        }
+        self.schedule(owner)
+    }
+}
+
+pub fn adjust(owner: HWND, point: POINT, op: VolumeOp, cfg: &Config) -> Result<Change> {
+    let options = cfg.wheel_edge.volume;
+    let result = STATE.with(|cell| {
+        let (before, level) = Endpoint::current()?.change(op, options.step_percent)?;
+        let changed = op != VolumeOp::ToggleMute && before != level.percent;
+        if options.preview_sound && changed && level.audible() {
+            system_keys::queue_target(level.percent)?;
+        }
+        let mut state = cell.borrow_mut();
+        if options.show_osd {
+            let label = if level.muted {
+                "已静音 ·"
+            } else {
+                "音量"
+            };
+            state.show(
+                &format!("{label} {}%", level.percent),
+                !level.muted,
+                point,
+                cfg,
+            )?;
+        }
+        state.schedule(owner)?;
+        Ok(Change {
+            before,
+            after: level.percent,
+            muted: level.muted,
+        })
+    });
+    if result.is_err() {
+        reset(owner);
+    }
+    result
+}
+
+pub(crate) fn show_percent(owner: HWND, point: POINT, title: &str, cfg: &Config) -> Result<()> {
+    if !cfg.wheel_edge.volume.show_osd {
+        return Ok(());
+    }
+    let result = STATE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.show(title, true, point, cfg)?;
+        state.schedule(owner)
+    });
+    if result.is_err() {
+        reset(owner);
+    }
+    result
+}
+
+pub fn tick(owner: HWND) -> Result<()> {
+    let result = STATE.with(|cell| cell.borrow_mut().tick(owner));
+    if result.is_err() {
+        reset(owner);
+    }
+    result
+}
+
+pub fn reset(owner: HWND) {
+    STATE.with(|cell| {
+        let old = cell.take();
+        if old.timer.is_some() {
+            unsafe {
+                let _ = KillTimer(Some(owner), TIMER);
+            }
+        }
+    });
 }

@@ -1,18 +1,19 @@
 use super::*;
 use crate::{
+    config::{Action, VolumeOp},
     enhance::{
-        hot_corner::{self, Corner, HotCornerDetector},
+        hot_corner::{self, Corner},
         wheel_edge::{self, Edge},
     },
     gesture::{
-        overlay::{self, GestureOverlay},
+        overlay::{self, FontFile, GestureOverlay, draw_centered_text, rounded_rect},
         recognizer, resolver,
     },
     pointer,
     settings::gesture_canvas::accepts_sample,
+    theme::BrandPalette,
 };
-
-const EXIT: &str = "仅当前屏练习  ·  Esc 退出";
+use tiny_skia::{LineCap, PathBuilder, Stroke};
 
 pub(super) fn run(desktop: &mut Desktop, kind: Kind, cfg: &Config) -> Result<()> {
     match kind {
@@ -30,7 +31,7 @@ fn gesture(desktop: &mut Desktop, cfg: &Config, scope: usize) -> Result<()> {
     let mut dirty = false;
     let mut last_move = 0;
     let settings = &cfg.gesture;
-    let color = overlay::parse_hex_color(&settings.trace_color, accent());
+    let color = overlay::parse_hex_color(&settings.trace_color, desktop.accent());
     let rules = resolver::resolve_scope(cfg, scope);
     let scope_name = if scope == 0 {
         "全局"
@@ -41,9 +42,9 @@ fn gesture(desktop: &mut Desktop, cfg: &Config, scope: usize) -> Result<()> {
             .context("练习的应用组已删除")?
             .name
     };
-    let hint = format!("{scope_name} · 仅练习 · Esc 退出");
+    let prompt = format!("{scope_name} · 按住右键画手势");
     let scale = desktop.dpi as f32 / 96.;
-    desktop.hint("按住右键画手势，松开查看结果", &hint)?;
+    desktop.status(&prompt)?;
     while let Some(msg) = desktop.next()? {
         match msg.message {
             WM_RBUTTONDOWN => {
@@ -67,7 +68,7 @@ fn gesture(desktop: &mut Desktop, cfg: &Config, scope: usize) -> Result<()> {
                 {
                     stroke.clear();
                     trace.hide();
-                    desktop.hint("按住右键重新划一次", &hint)?;
+                    desktop.status(&prompt)?;
                 } else if dirty {
                     trace.draw_trace(
                         &stroke,
@@ -83,7 +84,7 @@ fn gesture(desktop: &mut Desktop, cfg: &Config, scope: usize) -> Result<()> {
                 trace.hide();
                 if stroke.len() < 2 {
                     stroke.clear();
-                    desktop.hint("按住右键再划远一点", &hint)?;
+                    desktop.status("按住右键再划远一点")?;
                     continue;
                 }
                 let points: Vec<_> = stroke.drain(..).map(|p| [p.x as f32, p.y as f32]).collect();
@@ -91,14 +92,12 @@ fn gesture(desktop: &mut Desktop, cfg: &Config, scope: usize) -> Result<()> {
                     recognizer::best_match(&points, &settings.templates, settings.sensitive)
                 {
                     let name = match rules.get(&hit.sign) {
-                        Some(rule) => {
-                            format!("{} · {} · {}", hit.sign, rule.rule.name, rule.source)
-                        }
-                        None => format!("{} · 暂无启用的规则", hit.sign),
+                        Some(rule) => format!("{} · {}", hit.sign, rule.rule.name),
+                        None => format!("{} · 未绑定动作", hit.sign),
                     };
-                    desktop.hint(&name, &hint)?;
+                    desktop.status(&name)?;
                 } else {
-                    desktop.hint("未匹配手势，请再试一次", &hint)?;
+                    desktop.status("未匹配手势，请再试一次")?;
                 }
             }
             _ => {}
@@ -107,87 +106,352 @@ fn gesture(desktop: &mut Desktop, cfg: &Config, scope: usize) -> Result<()> {
     Ok(())
 }
 
+fn fill_path(pix: &mut Pixmap, path: &tiny_skia::Path, transform: Transform, color: Color) {
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Default::default()
+    };
+    paint.set_color(color);
+    pix.fill_path(path, &paint, tiny_skia::FillRule::Winding, transform, None);
+}
+
+fn stroke_path(
+    pix: &mut Pixmap,
+    path: &tiny_skia::Path,
+    transform: Transform,
+    color: Color,
+    width: f32,
+    cap: LineCap,
+) {
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Default::default()
+    };
+    paint.set_color(color);
+    pix.stroke_path(
+        path,
+        &paint,
+        &Stroke {
+            width,
+            line_cap: cap,
+            ..Default::default()
+        },
+        transform,
+        None,
+    );
+}
+
+fn approximate_text_width(text: &str, px: f32) -> f32 {
+    text.chars()
+        .map(|ch| if ch.is_ascii() { px * 0.58 } else { px })
+        .sum()
+}
+
+/// 光标旁的响应胶囊：单行动作标签 + 可选的音量/步进指示条。
+fn render_capsule(
+    font: &FontFile,
+    title: &str,
+    bar: Option<f32>,
+    palette: &BrandPalette,
+    unit: f32,
+) -> Result<Pixmap> {
+    let face = font.face()?;
+    let text_px = 15.0;
+    let width = (approximate_text_width(title, text_px) + 30.0).max(96.0);
+    let height = if bar.is_some() { 54.0 } else { 38.0 };
+    let w = (width * unit).ceil() as u32;
+    let h = (height * unit).ceil() as u32;
+    let mut pix = Pixmap::new(w, h).context("无法创建响应胶囊")?;
+    let transform = Transform::from_scale(unit, unit);
+    if let Some(shadow) = rounded_rect(2.0, 4.5, width - 4.0, height - 5.0, (height - 5.0) / 2.0) {
+        fill_path(&mut pix, &shadow, transform, Color::from_rgba8(0, 0, 0, 76));
+    }
+    let Some(body) = rounded_rect(2.0, 2.0, width - 4.0, height - 6.0, (height - 6.0) / 2.0) else {
+        return Ok(pix);
+    };
+    fill_path(
+        &mut pix,
+        &body,
+        transform,
+        palette_color(palette.popover, 248),
+    );
+    stroke_path(
+        &mut pix,
+        &body,
+        transform,
+        palette_color(palette.accent, 210),
+        1.5,
+        LineCap::Butt,
+    );
+    let text_center = if bar.is_some() {
+        (width / 2.0, 19.0)
+    } else {
+        (width / 2.0, (height - 4.0) / 2.0)
+    };
+    draw_centered_text(
+        &face,
+        &mut pix,
+        title,
+        (text_center.0 * unit, text_center.1 * unit),
+        (text_px * unit, (width - 22.0) * unit),
+        palette_color(palette.fg, 255),
+    );
+    if let Some(progress) = bar {
+        let track_x = 17.0;
+        let track_y = height - 20.0;
+        let track_w = width - 34.0;
+        let track_h = 5.0;
+        if let Some(track) = rounded_rect(track_x, track_y, track_w, track_h, track_h / 2.0) {
+            fill_path(&mut pix, &track, transform, palette_color(palette.fg, 38));
+        }
+        let filled = track_w * progress.clamp(0.0, 1.0);
+        if filled > 0.5
+            && let Some(fill) = rounded_rect(track_x, track_y, filled, track_h, track_h / 2.0)
+        {
+            fill_path(
+                &mut pix,
+                &fill,
+                transform,
+                palette_color(palette.accent, 255),
+            );
+        }
+    }
+    Ok(pix)
+}
+
 fn edges(desktop: &mut Desktop, cfg: &Config) -> Result<()> {
     let edge = &cfg.wheel_edge;
     let thickness = (edge.edge_width_dp as f32 * desktop.dpi as f32 / 96.).round() as i32;
-    desktop.hint("移到屏幕边缘再滚动滚轮", EXIT)?;
+    let font = FontFile::load_system()?;
+    let palette = desktop.palette;
+    let unit = desktop.unit;
+    desktop.status("贴近屏幕边缘滚动滚轮")?;
+    let mut level = 0.5f32;
+    let mut steps = 0u32;
+    let mut last_up: Option<(bool, u64)> = None;
+    let mut hide_at: Option<u64> = None;
     while let Some(msg) = desktop.next()? {
+        let now = desktop.now();
+        if msg.message == WM_TIMER {
+            if hide_at.is_some_and(|until| now >= until) {
+                desktop.hide_flash();
+                hide_at = None;
+            }
+            continue;
+        }
         if !matches!(msg.message, WM_MOUSEWHEEL | WM_MBUTTONDOWN) {
             continue;
         }
-        let (position, binding) =
-            match wheel_edge::detect_edge(msg.pt.x, msg.pt.y, desktop.screen, thickness) {
-                Some(Edge::Top) => ("顶部", &edge.top),
-                Some(Edge::Bottom) => ("底部", &edge.bottom),
-                Some(Edge::Left) => ("左侧", &edge.left),
-                Some(Edge::Right) => ("右侧", &edge.right),
-                None => {
-                    desktop.hint("再靠近屏幕边缘一点", EXIT)?;
-                    continue;
-                }
-            };
-        let (input, actions) = if msg.message == WM_MBUTTONDOWN {
-            ("中键", &binding.press_actions)
-        } else if (msg.wParam.0 >> 16) as i16 > 0 {
-            ("上滚", &binding.up_actions)
-        } else {
-            ("下滚", &binding.down_actions)
+        let Some(hit) = wheel_edge::detect_edge(msg.pt.x, msg.pt.y, desktop.screen, thickness)
+        else {
+            let pix = render_capsule(&font, "未命中边缘", None, &palette, unit)?;
+            desktop.show_flash(&pix, msg.pt)?;
+            hide_at = Some(now + 1100);
+            continue;
         };
-        let action = if binding.valid && !actions.is_empty() {
-            &binding.name
+        let (position, binding) = match hit {
+            Edge::Top => ("顶部", &edge.top),
+            Edge::Bottom => ("底部", &edge.bottom),
+            Edge::Left => ("左侧", &edge.left),
+            Edge::Right => ("右侧", &edge.right),
+        };
+        let (input, actions, up) = if msg.message == WM_MBUTTONDOWN {
+            ("中键", &binding.press_actions, None)
+        } else if (msg.wParam.0 >> 16) as i16 > 0 {
+            ("上滚", &binding.up_actions, Some(true))
+        } else {
+            ("下滚", &binding.down_actions, Some(false))
+        };
+        let valid = binding.valid && !actions.is_empty();
+        let action = if valid {
+            binding.name.as_str()
         } else {
             "未绑定"
         };
-        desktop.hint(&format!("{position}{input} · {action}"), EXIT)?;
+        let mut bar = None;
+        if valid {
+            match actions.as_slice() {
+                [Action::SystemVolume { op }] => {
+                    let step = f32::from(edge.volume.step_percent.max(1)) / 100.0;
+                    match op {
+                        VolumeOp::Up => level = (level + step).min(1.0),
+                        VolumeOp::Down => level = (level - step).max(0.0),
+                        VolumeOp::ToggleMute => {
+                            level = if level > 0.001 { 0.0 } else { 0.5 };
+                        }
+                        VolumeOp::WheelSteps(count) => {
+                            level = (level + f32::from(*count) * step).clamp(0.0, 1.0);
+                        }
+                    }
+                    bar = Some(level);
+                    steps = 0;
+                    last_up = None;
+                }
+                _ => {
+                    if let Some(up) = up {
+                        steps = if last_up.is_some_and(|(prev, at)| prev == up && now - at <= 900) {
+                            (steps + 1).min(4)
+                        } else {
+                            1
+                        };
+                        last_up = Some((up, now));
+                        bar = Some(steps as f32 / 4.0);
+                    } else {
+                        bar = Some(1.0);
+                        steps = 0;
+                        last_up = None;
+                    }
+                }
+            }
+        }
+        let title = format!("{position} {input} · {action}");
+        let pix = render_capsule(&font, &title, bar, &palette, unit)?;
+        desktop.show_flash(&pix, msg.pt)?;
+        hide_at = Some(now + 1100);
     }
     Ok(())
 }
 
+fn render_corner_ring(progress: f32, palette: &BrandPalette, unit: f32) -> Result<Pixmap> {
+    const SIZE: f32 = 128.0;
+    let side = (SIZE * unit).ceil() as u32;
+    let mut pix = Pixmap::new(side, side).context("无法创建触发角进度环")?;
+    let transform = Transform::from_scale(unit, unit);
+    let center = SIZE / 2.0;
+    let radius = 34.0;
+    if let Some(disc) = PathBuilder::from_circle(center, center, radius + 14.0) {
+        fill_path(&mut pix, &disc, transform, palette_color(palette.bg, 150));
+    }
+    if let Some(track) = PathBuilder::from_circle(center, center, radius) {
+        stroke_path(
+            &mut pix,
+            &track,
+            transform,
+            palette_color(palette.fg, 46),
+            5.5,
+            LineCap::Butt,
+        );
+    }
+    let progress = progress.clamp(0.0, 1.0);
+    if progress > 0.0 {
+        let start = -std::f32::consts::FRAC_PI_2;
+        let steps = ((progress * 72.0).ceil() as usize).max(2);
+        let mut builder = PathBuilder::new();
+        for i in 0..=steps {
+            let angle = start + std::f32::consts::TAU * progress * (i as f32 / steps as f32);
+            let (x, y) = (center + angle.cos() * radius, center + angle.sin() * radius);
+            if i == 0 {
+                builder.move_to(x, y);
+            } else {
+                builder.line_to(x, y);
+            }
+        }
+        if let Some(arc) = builder.finish() {
+            stroke_path(
+                &mut pix,
+                &arc,
+                transform,
+                palette_color(palette.accent, 52),
+                13.0,
+                LineCap::Round,
+            );
+            stroke_path(
+                &mut pix,
+                &arc,
+                transform,
+                palette_color(palette.accent, 255),
+                6.0,
+                LineCap::Round,
+            );
+        }
+        if progress >= 1.0
+            && let Some(inner) = PathBuilder::from_circle(center, center, radius - 10.0)
+        {
+            fill_path(
+                &mut pix,
+                &inner,
+                transform,
+                palette_color(palette.accent, 64),
+            );
+        }
+    }
+    Ok(pix)
+}
+
 fn corners(desktop: &mut Desktop, cfg: &Config) -> Result<()> {
-    let mut detector = HotCornerDetector::default();
     let corner = &cfg.hot_corner;
     let thickness = (corner.corner_size_dp as f32 * desktop.dpi as f32 / 96.).round() as i32;
-    let mut entered = None;
-    desktop.hint(&format!("移到屏幕角落停留 {} 毫秒", corner.dwell_ms), EXIT)?;
+    let palette = desktop.palette;
+    let unit = desktop.unit;
+    let screen = desktop.screen;
+    let ring = Overlay::new(true)?;
+    let base_status = "移入屏幕角落停留";
+    desktop.status(base_status)?;
+    let mut entered: Option<(Corner, u64)> = None;
+    let mut triggered = false;
+    let mut completed_at = None;
+    let mut feedback = false;
     while let Some(msg) = desktop.next()? {
         if msg.message != WM_TIMER {
             continue;
         }
-        if !contains(desktop.screen, msg.pt) {
-            detector.reset();
-            entered = None;
-            continue;
-        }
-        let current = hot_corner::detect_corner(msg.pt.x, msg.pt.y, desktop.screen, thickness);
-        if current != entered {
-            entered = current;
-            if let Some(hit) = entered {
-                let item = hot_corner::binding_for(corner, hit);
-                let title = if item.valid && !item.actions.is_empty() {
-                    "保持停留"
-                } else {
-                    "这个角落未绑定动作"
-                };
-                desktop.hint(title, EXIT)?;
+        let now = desktop.now();
+        let pressed = [1, 2, 4, 5, 6].into_iter().any(pointer::down);
+        let current = if pressed || !contains(screen, msg.pt) {
+            None
+        } else {
+            hot_corner::detect_corner(msg.pt.x, msg.pt.y, screen, thickness)
+        };
+        if current != entered.map(|(corner, _)| corner) {
+            entered = current.map(|hit| (hit, now));
+            triggered = false;
+            completed_at = None;
+            ring.hide();
+            if feedback {
+                desktop.status(base_status)?;
+                feedback = false;
             }
         }
-        let pressed = [1, 2, 4, 5, 6].into_iter().any(pointer::down);
-        if let Some(hit) = detector.poll(
-            msg.pt,
-            desktop.screen,
-            desktop.dpi,
-            pressed,
-            desktop.now(),
-            corner,
-        ) {
-            let label = match hit {
-                Corner::TopLeft => "左上角",
-                Corner::TopRight => "右上角",
-                Corner::BottomLeft => "左下角",
-                Corner::BottomRight => "右下角",
-            };
+        let Some((hit, start)) = entered else {
+            continue;
+        };
+        if triggered {
+            if let Some(done) = completed_at {
+                if now.saturating_sub(done) >= 450 {
+                    ring.hide();
+                }
+                if feedback && now.saturating_sub(done) >= 1500 {
+                    desktop.status(base_status)?;
+                    feedback = false;
+                }
+            }
+            continue;
+        }
+        let progress = if corner.dwell_ms == 0 {
+            1.0
+        } else {
+            ((now.saturating_sub(start)) as f32 / corner.dwell_ms as f32).clamp(0.0, 1.0)
+        };
+        let pix = render_corner_ring(progress, &palette, unit)?;
+        let side = pix.width() as i32;
+        let (x, y) = match hit {
+            Corner::TopLeft => (screen.left, screen.top),
+            Corner::TopRight => (screen.right - side, screen.top),
+            Corner::BottomLeft => (screen.left, screen.bottom - side),
+            Corner::BottomRight => (screen.right - side, screen.bottom - side),
+        };
+        ring.show(&pix, x, y, 255)?;
+        if progress >= 1.0 {
+            triggered = true;
+            completed_at = Some(now);
             let item = hot_corner::binding_for(corner, hit);
-            desktop.hint(&format!("{label} · {}", item.name), EXIT)?;
+            let name = if item.valid && !item.actions.is_empty() {
+                item.name.as_str()
+            } else {
+                "未绑定"
+            };
+            desktop.status(&format!("触发角：{name}"))?;
+            feedback = true;
         }
     }
     Ok(())
@@ -224,13 +488,19 @@ fn drag_rect(screen: RECT, rect: RECT, start: POINT, pt: POINT, resize: bool) ->
 fn drag(desktop: &mut Desktop) -> Result<()> {
     let window = Overlay::new(true)?;
     let screen = desktop.screen;
+    let palette = desktop.palette;
+    let accent = desktop.accent();
     let label = render_hud_offscreen(
         &HudSpec {
             title: "练习窗口",
             subtitle: None,
-            accent: accent(),
+            accent,
             matched: true,
             font_size: 22.,
+            direction: None,
+            cancelled: false,
+            cursor: None,
+            opacity: 1.0,
         },
         desktop.unit,
     )?;
@@ -255,9 +525,9 @@ fn drag(desktop: &mut Desktop) -> Result<()> {
         let h = (area.bottom - area.top) as u32;
         if (sample.width(), sample.height()) != (w, h) {
             sample = Pixmap::new(w, h).context("无法创建练习窗口")?;
-            sample.fill(accent());
+            sample.fill(accent);
             let mut paint = Paint::default();
-            paint.set_color_rgba8(22, 25, 30, 255);
+            paint.set_color(palette_color(palette.bg, 255));
             if let Some(inner) = Rect::from_xywh(2., 2., w as f32 - 4., h as f32 - 4.) {
                 sample.fill_rect(inner, &paint, Transform::identity(), None);
             }
@@ -273,7 +543,7 @@ fn drag(desktop: &mut Desktop) -> Result<()> {
         window.show(&sample, area.left, area.top, 255)
     };
     show(rect)?;
-    desktop.hint("按住 Alt，左键拖动或右键缩放", EXIT)?;
+    desktop.status("按住 Alt，左键拖动或右键缩放")?;
     while let Some(msg) = desktop.next()? {
         match msg.message {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN

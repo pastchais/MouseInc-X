@@ -1,8 +1,43 @@
 use super::*;
 use crate::config::{ThemeAppearance, ThemePreset};
+use gpui_kit::component::Disableable;
 
 impl Settings {
     pub fn config_view(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        if self.reviewing {
+            let mut actions = row().gap_2();
+            actions = actions.child(button(cx, "review-cancel", "放弃更改", |s| {
+                s.replace(s.saved.clone());
+                s.go(6);
+                Ok(())
+            }));
+            actions = actions.child(
+                Button::new("review-apply")
+                    .compact()
+                    .label("确认应用")
+                    .primary()
+                    .disabled(
+                        self.busy
+                            || self.status.compatibility_error.is_some()
+                            || self.validation().is_err(),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if let Err(error) = s.save_draft() {
+                            s.error = format!("{error:#}");
+                        }
+                        cx.notify();
+                    })),
+            );
+            return col()
+                .child(
+                    row()
+                        .justify_between()
+                        .child(heading("检查变更"))
+                        .child(actions),
+                )
+                .child(self.review_panel(cx))
+                .child(self.draft_diff(cx));
+        }
         let primary = cx.theme().primary;
         let cur_theme = self.draft.theme.clone();
 
@@ -52,11 +87,13 @@ impl Settings {
                             ),
                     )
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        let clean = !s.dirty();
+                        if s.busy || s.draft.theme.preset == preset {
+                            return;
+                        }
                         s.draft.theme.preset = preset;
                         s.last_theme = s.draft.theme.clone();
                         apply_theme(&s.last_theme, cx);
-                        s.quick_commit(clean);
+                        s.changed();
                         cx.notify();
                     })),
             );
@@ -72,11 +109,13 @@ impl Settings {
                     cx,
                 )
                 .on_click(cx.listener(move |s, _, _, cx| {
-                    let clean = !s.dirty();
+                    if s.busy || s.draft.theme.appearance == mode {
+                        return;
+                    }
                     s.draft.theme.appearance = mode;
                     s.last_theme = s.draft.theme.clone();
                     apply_theme(&s.last_theme, cx);
-                    s.quick_commit(clean);
+                    s.changed();
                     cx.notify();
                 })),
             );
@@ -94,8 +133,8 @@ impl Settings {
             .child(
                 row()
                     .justify_between()
-                    .child("圆盘、光环、手势和托盘图标跟随主题")
-                    .child(quick_toggle(
+                    .child("同步浮层与托盘图标")
+                    .child(toggle(
                         cx,
                         "sync-overlays",
                         cur_theme.sync_overlays,
@@ -106,7 +145,11 @@ impl Settings {
             );
 
         // 2. Config file controls
-        let mut body = col().child(theme_card);
+        let mut body = col()
+            .child(theme_card)
+            .child(self.scenario_panel(w, cx))
+            .child(self.share_panel(cx))
+            .child(self.review_panel(cx));
         if self.maintenance.options.installed {
             body = body.child(self.update_panel(w, cx));
         }
@@ -126,6 +169,7 @@ impl Settings {
                             let mut cfg = s.draft.clone();
                             let summary = setup::import_settings(&mut cfg, suite)?;
                             s.replace(cfg);
+                            s.open_review();
                             s.toast(summary);
                             Ok(())
                         },
@@ -162,22 +206,21 @@ impl Settings {
         }
         if self.reset {
             body = body.child(
-                card(cx)
-                    .child("将当前草稿替换为默认配置？保存后写入磁盘。")
-                    .child(
-                        row()
-                            .child(
-                                button(cx, "reset-yes", "确认恢复默认", |s| {
-                                    s.replace(Config::default());
-                                    Ok(())
-                                })
-                                .primary(),
-                            )
-                            .child(button(cx, "reset-no", "取消", |s| {
-                                s.reset = false;
+                card(cx).child("将当前配置替换为默认配置？").child(
+                    row()
+                        .child(
+                            button(cx, "reset-yes", "确认恢复默认", |s| {
+                                s.replace(Config::default());
+                                s.open_review();
                                 Ok(())
-                            })),
-                    ),
+                            })
+                            .primary(),
+                        )
+                        .child(button(cx, "reset-no", "取消", |s| {
+                            s.reset = false;
+                            Ok(())
+                        })),
+                ),
             )
         }
         if self.json {
@@ -202,22 +245,7 @@ impl Settings {
                 Err(e) => body = body.child(e.to_string()),
             }
         }
-        let changes = self.changes();
-        let mut diff = card(cx).child(heading(format!("未保存的变更 · {}", changes.len())));
-        if changes.is_empty() {
-            diff = diff.child(note("草稿与已保存配置一致", cx))
-        }
-        for entry in changes {
-            diff = diff.child(
-                col()
-                    .gap_1()
-                    .child(entry.field.clone())
-                    .child(note(format!("{} → {}", entry.before, entry.after), cx)),
-            )
-        }
-        let mut history = card(cx)
-            .child(heading("自动备份"))
-            .child(note("保留最近 10 份。恢复后载入草稿，可先预览再保存。", cx));
+        let mut history = card(cx).child(heading("自动备份"));
         match config::backup::list(&self.path) {
             Ok(entries) => {
                 if entries.is_empty() {
@@ -240,6 +268,8 @@ impl Settings {
                                 "恢复此备份",
                                 move |s| {
                                     s.replace(entry.read()?);
+                                    s.open_review();
+                                    s.toast("已载入备份，请检查差异");
                                     Ok(())
                                 },
                             )),
@@ -282,6 +312,23 @@ impl Settings {
                         })),
                 ),
         );
-        body.child(diff).child(history).child(about)
+        body.child(self.draft_diff(cx)).child(history).child(about)
+    }
+
+    fn draft_diff(&self, cx: &Context<Self>) -> Div {
+        let changes = self.changes();
+        let mut diff = card(cx).child(heading(format!("配置差异 · {}", changes.len())));
+        if changes.is_empty() {
+            return diff.child(note("与已保存配置一致", cx));
+        }
+        for entry in changes {
+            diff = diff.child(
+                col()
+                    .gap_1()
+                    .child(entry.field.clone())
+                    .child(note(format!("{} → {}", entry.before, entry.after), cx)),
+            );
+        }
+        diff
     }
 }

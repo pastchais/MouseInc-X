@@ -143,6 +143,22 @@ impl Icons {
                 lines(&[(16, 20), (21, 20), (21, 15)]);
                 path.push_circle(12., 12., 4.);
             }
+            Some(SystemVolume { op }) => {
+                lines(&[(3, 9), (7, 9), (12, 5), (12, 19), (7, 15), (3, 15), (3, 9)]);
+                match op {
+                    crate::config::VolumeOp::ToggleMute => {
+                        lines(&[(16, 10), (21, 15)]);
+                        lines(&[(21, 10), (16, 15)]);
+                    }
+                    crate::config::VolumeOp::Up => {
+                        lines(&[(15, 12), (21, 12)]);
+                        lines(&[(18, 9), (18, 15)]);
+                    }
+                    crate::config::VolumeOp::Down | crate::config::VolumeOp::WheelSteps(_) => {
+                        lines(&[(15, 12), (21, 12)])
+                    }
+                }
+            }
             Some(SendKeys { keys }) if keys.starts_with("Volume") => {
                 lines(&[(3, 9), (7, 9), (12, 5), (12, 19), (7, 15), (3, 15), (3, 9)]);
                 lines(&[(16, 10), (21, 15)]);

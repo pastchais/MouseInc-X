@@ -12,20 +12,57 @@ enum Pack {
     Import,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SetupEffect {
+    field: String,
+    before: String,
+    after: String,
+}
+
 pub struct Setup {
     original: Config,
     selection: Option<Pack>,
     pub calibrated: bool,
     report: Option<String>,
+    effects: Vec<SetupEffect>,
+}
+
+pub(in crate::settings) fn immediate_trials(cfg: &Config) -> Vec<(practice::Kind, &'static str)> {
+    [
+        (
+            ModuleId::PointerLocator,
+            practice::Kind::Pointer,
+            "立即试用指针定位",
+        ),
+        (
+            ModuleId::RadialMenu,
+            practice::Kind::Radial,
+            "立即试用灵控圆盘",
+        ),
+        (
+            ModuleId::MouseGesture,
+            practice::Kind::Gesture(0),
+            "立即试画手势",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(id, kind, label)| {
+        (cfg.installed(id)
+            && cfg.modules[&id]
+            && (id != ModuleId::MouseGesture || !cfg.gesture.templates.is_empty()))
+        .then_some((kind, label))
+    })
+    .collect()
 }
 
 impl Setup {
     pub fn new(cfg: &Config) -> Self {
         Self {
             original: cfg.clone(),
-            selection: cfg.setup_pending.then_some(Pack::Everyday),
+            selection: None,
             calibrated: false,
             report: None,
+            effects: vec![],
         }
     }
 
@@ -50,7 +87,7 @@ impl Setup {
             let suite = suite.ok_or_else(|| anyhow::anyhow!("未找到旧版配置"))?;
             report = Some(import_settings(&mut next, suite)?);
         } else {
-            for id in ModuleId::AVAILABLE {
+            for id in ModuleId::builtins() {
                 if !next.installed(id) {
                     continue;
                 }
@@ -111,6 +148,14 @@ impl Setup {
             }
         }
         config::validate(&next)?;
+        self.effects = config::diff::compute_diff(&self.original, &next)
+            .into_iter()
+            .map(|effect| SetupEffect {
+                field: effect.field,
+                before: effect.before,
+                after: effect.after,
+            })
+            .collect();
         self.selection = Some(pack);
         self.report = report;
         Ok(next)
@@ -121,6 +166,7 @@ pub fn import_settings(cfg: &mut Config, suite: LegacySuite) -> Result<String> {
     let report = suite.report;
     let mut next = cfg.clone();
     next.gesture = suite.gesture;
+    next.gesture_packs.clear();
     next.hotkeys = suite.hotkeys;
     next.wheel_edge = suite.wheel_edge;
     next.hot_corner = suite.hot_corner;
@@ -151,6 +197,8 @@ pub fn import_settings(cfg: &mut Config, suite: LegacySuite) -> Result<String> {
 impl Settings {
     pub fn open_setup(&mut self) -> Result<()> {
         self.validation()?;
+        self.setup_completion_pending = false;
+        self.show_setup_completion = false;
         self.setup = Some(Setup::new(&self.draft));
         self.pos = Position::default();
         self.clear_controls();
@@ -185,6 +233,8 @@ impl Settings {
         let Some(setup) = self.setup.as_ref() else {
             return Ok(());
         };
+        self.setup_completion_pending = accept && setup.original.setup_pending;
+        self.show_setup_completion = false;
         if setup.original.setup_pending {
             let mut cfg = if accept {
                 self.draft.clone()
@@ -193,21 +243,29 @@ impl Settings {
             };
             cfg.setup_pending = false;
             config::validate(&cfg)?;
+            if accept && self.needs_review() {
+                self.setup = None;
+                self.replace(cfg);
+                self.open_review();
+                return Ok(());
+            }
             self.submit(Job::Save(Box::new(cfg)));
         } else {
+            let original = setup.original.clone();
             if !accept {
-                self.replace(setup.original.clone());
+                self.replace(original.clone());
             }
             self.setup = None;
             self.go(0);
-            if self.dirty() {
+            if accept && self.draft != original {
+                self.undo_baseline = original;
                 self.changed();
             }
         }
         Ok(())
     }
 
-    pub fn setup_page(&self, setup: &Setup, cx: &Context<Self>) -> Div {
+    pub fn setup_page(&mut self, setup: &Setup, cx: &mut Context<Self>) -> Div {
         let pal = BrandPalette::for_preset(self.draft.theme.preset, cx.theme().is_dark());
         let mut left = col()
             .flex_1()
@@ -304,22 +362,43 @@ impl Settings {
                             "从 MouseInc 2.13.4 迁移"
                         },
                         |s| s.select_pack(Pack::Import),
-                    ))
-                    .child(note("只读导入", cx)),
+                    )),
             );
         }
         if let Some(report) = &setup.report {
-            left = left
-                .child(note(report.clone(), cx))
-                .child(note("导入手势和增强设置，沿用当前模块开关。", cx));
+            left = left.child(note(report.clone(), cx));
+        }
+        if setup.selection.is_none() {
+            left = left.child(card(cx).child(heading("预设影响")));
+        } else if setup.effects.is_empty() {
+            left = left.child(
+                card(cx)
+                    .child(heading("预设影响"))
+                    .child(note("与当前配置一致", cx)),
+            );
+        } else {
+            let mut effects = col().gap_2().child(heading(format!(
+                "预设影响 · {} 项变化",
+                setup.effects.len()
+            )));
+            for effect in &setup.effects {
+                effects = effects.child(
+                    row()
+                        .justify_between()
+                        .gap_3()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(heading(effect.field.clone()).min_w_0())
+                        .child(note(format!("{} → {}", effect.before, effect.after), cx)),
+                );
+            }
+            left = left.child(card(cx).child(effects));
         }
         if self.legacy_running && self.draft.needs_listener(ModuleId::MouseGesture) {
             left = left.child(
                 note("原版正在运行，请先暂停原版手势以避免冲突。", cx).text_color(rgb(0xd99834)),
             );
-        }
-        if !self.draft.uninstalled.is_empty() {
-            left = left.child(note("起始配置仅启用已安装模块。", cx));
         }
         let calibrate = self.draft.installed(ModuleId::PointerLocator);
         if calibrate {
@@ -349,9 +428,7 @@ impl Settings {
                             })),
                     );
             } else {
-                calibration = calibration
-                    .child(heading("快甩定位"))
-                    .child(note("先正常移动，再快甩两次，自动调整触发阈值。", cx));
+                calibration = calibration.child(heading("快甩定位"));
             }
             left = left.child(calibration);
         }
@@ -364,17 +441,18 @@ impl Settings {
             .border_l_1()
             .border_color(cx.theme().border);
         if self.draft.installed(ModuleId::RadialMenu) {
-            right = right
-                .child(self.wheel(&self.draft.radial.pages[0].items, cx))
-                .child(
-                    row()
-                        .child(kbd(self.draft.radial.hotkey.clone(), cx))
-                        .child(practice_button(cx, practice::Kind::Radial)),
-                );
+            let page = self.draft.radial.pages[0].clone();
+            let count = self.draft.radial.pages.len();
+            let wheel = self.wheel(&page, false, count, 0, cx);
+            right = right.child(wheel).child(
+                row()
+                    .child(kbd(self.draft.radial.hotkey.clone(), cx))
+                    .child(practice_button(cx, practice::Kind::Radial)),
+            );
         } else {
             right = right
                 .child(logo_badge(pal, 56.))
-                .child(note("灵控圆盘已卸载，可在模块管理中重新安装。", cx));
+                .child(note("灵控圆盘未添加", cx));
         }
         let mut themes = segment_group(cx);
         for preset in ThemePreset::ALL {
@@ -419,37 +497,43 @@ impl Settings {
             }));
         }
         if calibrate && !setup.calibrated {
-            foot = foot
-                .child(link_btn(
+            if setup.selection.is_some() {
+                foot = foot.child(link_btn(
                     cx,
                     "setup-skip",
                     if first {
                         "跳过校准并完成"
                     } else {
-                        "加入草稿"
+                        "应用更改"
                     },
                     |s| s.leave_setup(true),
-                ))
-                .child(
-                    button(cx, "setup-calibrate", "自动校准快甩", |s| {
-                        s.start_practice(practice::Kind::Pointer)
-                    })
-                    .primary(),
-                );
-        } else {
+                ));
+            }
             foot = foot.child(
-                button(
-                    cx,
-                    "setup-apply",
-                    if first {
-                        "完成设置"
-                    } else {
-                        "加入草稿"
-                    },
-                    |s| s.leave_setup(true),
-                )
+                button(cx, "setup-calibrate", "自动校准快甩", |s| {
+                    s.start_practice(practice::Kind::Pointer)
+                })
                 .primary(),
             );
+        } else {
+            if setup.selection.is_some() {
+                foot = foot.child(
+                    button(
+                        cx,
+                        "setup-apply",
+                        if first {
+                            "完成设置"
+                        } else {
+                            "应用更改"
+                        },
+                        |s| s.leave_setup(true),
+                    )
+                    .primary(),
+                );
+            }
+        }
+        if setup.selection.is_none() {
+            foot = foot.child(note("请先选择一个起始配置。", cx));
         }
         col()
             .gap_0()
@@ -484,7 +568,91 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, ModuleId, Pack, Result, Setup, config};
+    use super::{Config, ModuleId, Pack, Result, Setup, config, immediate_trials};
+    use crate::settings::practice;
+
+    #[test]
+    fn preset_effects_match_the_actual_config_difference() -> Result<()> {
+        let cfg = Config::default();
+        let mut setup = Setup::new(&cfg);
+        assert!(setup.selection.is_none());
+        let everyday = setup.select(&cfg, Pack::Everyday, None)?;
+        assert!(setup.effects.is_empty());
+
+        let work = setup.select(&everyday, Pack::Work, None)?;
+        let expected = config::diff::compute_diff(&cfg, &work)
+            .into_iter()
+            .map(|effect| (effect.field, effect.before, effect.after))
+            .collect::<Vec<_>>();
+        let actual = setup
+            .effects
+            .iter()
+            .map(|effect| {
+                (
+                    effect.field.clone(),
+                    effect.before.clone(),
+                    effect.after.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        assert!(
+            actual
+                .iter()
+                .any(|(field, _, _)| field.contains("鼠标手势"))
+        );
+        assert!(
+            actual
+                .iter()
+                .any(|(field, _, _)| field.contains("灵控主盘"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preset_effects_do_not_readd_modules_or_replace_custom_radial_pages() -> Result<()> {
+        let mut cfg = Config::default();
+        cfg.set_installed(ModuleId::ClipboardTools, false)?;
+        cfg.radial.pages[0].items[1] = config::launch("自定义", "calc.exe");
+        let mut setup = Setup::new(&cfg);
+        let work = setup.select(&cfg, Pack::Work, None)?;
+        assert!(!work.installed(ModuleId::ClipboardTools));
+        assert!(work.radial == cfg.radial);
+        assert!(setup.effects.iter().all(
+            |effect| !effect.field.contains("剪贴板历史") && !effect.field.contains("灵控主盘")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn setup_trial_actions_only_include_globally_enabled_practice_modules() -> Result<()> {
+        let mut cfg = Config::default();
+        assert_eq!(
+            immediate_trials(&cfg)
+                .into_iter()
+                .map(|(kind, _)| kind)
+                .collect::<Vec<_>>(),
+            [practice::Kind::Pointer, practice::Kind::Radial]
+        );
+        cfg.set_enabled(ModuleId::RadialMenu, false)?;
+        cfg.set_enabled(ModuleId::MouseGesture, true)?;
+        assert_eq!(
+            immediate_trials(&cfg)
+                .into_iter()
+                .map(|(kind, _)| kind)
+                .collect::<Vec<_>>(),
+            [practice::Kind::Pointer, practice::Kind::Gesture(0)]
+        );
+        cfg.set_installed(ModuleId::PointerLocator, false)?;
+        assert_eq!(
+            immediate_trials(&cfg)
+                .into_iter()
+                .map(|(kind, _)| kind)
+                .collect::<Vec<_>>(),
+            [practice::Kind::Gesture(0)]
+        );
+        Ok(())
+    }
 
     #[test]
     fn undo_calibration_restores_the_previous_switch_and_keeps_the_pack() -> Result<()> {

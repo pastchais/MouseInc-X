@@ -30,7 +30,7 @@ MouseInc-X 内置单文件 MCP 服务器（`MouseInc-X.exe --mcp`），所有工
 | 场景 | MCP 工具 | 说明 |
 | --- | --- | --- |
 | 查询状态与运行模块 | `mouseinc_get_status` | 查看在线状态、运行模块、主题、热键冲突 |
-| 开关功能模块 | `mouseinc_set_module` | 切换已安装模块的全局开关，按应用启用的例外继续生效 |
+| 开关功能模块 | `mouseinc_set_module` | 切换已添加模块的全局开关，按应用启用的例外继续生效 |
 | 切换品牌主题预设 | `mouseinc_set_theme` | `graphite` / `tactile` / `fluent` + `system` / `dark` / `light` |
 | 校准指针防误触灵敏度 | `mouseinc_set_pointer_sensitivity` | 一键 `calm` / `balanced` / `sensitive` 或自定义阈值 |
 | 定制灵控 6 格圆盘 | `mouseinc_list_radial` / `mouseinc_upsert_radial_slot` | 调整任意页任意扇区标签与动作 |

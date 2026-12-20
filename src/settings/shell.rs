@@ -1,20 +1,33 @@
 use super::*;
 use crate::config::{Action, ThemeAppearance};
 use component::{
-    Disableable, IndexPath,
+    IndexPath,
     select::{Select, SelectEvent, SelectState},
 };
 
-fn sync_dwm_dark_mode(dark: bool) {
+fn sync_dwm_dark_mode(dark: bool, preset: crate::config::ThemePreset) {
+    use crate::config::ThemePreset;
     use windows::{
         Win32::{
-            Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+            Graphics::Dwm::{
+                DWMSBT_MAINWINDOW, DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+                DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+                DwmSetWindowAttribute,
+            },
             UI::WindowsAndMessaging::FindWindowW,
         },
         core::HSTRING,
     };
     if let Ok(hwnd) = unsafe { FindWindowW(None, &HSTRING::from(TITLE)) } {
         let enabled: i32 = i32::from(dark);
+        let corner = DWMWCP_ROUND;
+        // Mica / Mica Alt 只在系统支持时生效；GPUI 的内容区仍绘制精准表面色，
+        // 因此旧版 Windows 或合成器忽略属性时界面保持完整，不会透出错误底色。
+        let backdrop = if preset == ThemePreset::Fluent {
+            DWMSBT_TABBEDWINDOW
+        } else {
+            DWMSBT_MAINWINDOW
+        };
         unsafe {
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -22,8 +35,38 @@ fn sync_dwm_dark_mode(dark: bool) {
                 (&raw const enabled).cast(),
                 size_of::<i32>() as u32,
             );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corner).cast(),
+                size_of_val(&corner) as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&raw const backdrop).cast(),
+                size_of_val(&backdrop) as u32,
+            );
         }
     }
+}
+
+fn spawn_core(path: &std::path::Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+    std::process::Command::new(std::env::current_exe()?)
+        .arg("--config")
+        .arg(path)
+        .creation_flags((CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW).0)
+        .spawn()?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum CoreAction {
+    Start,
+    Resume,
+    Pause,
 }
 
 pub fn format_keystroke(k: &Keystroke) -> Option<String> {
@@ -117,26 +160,44 @@ pub fn heading(text: impl Into<SharedString>) -> Div {
         .text_size(px(15.))
         .child(text.into())
 }
-pub fn module_switch(cx: &Context<Settings>, id: ModuleId, on: bool, commit: bool) -> Switch {
+pub fn module_switch(cx: &Context<Settings>, id: ModuleId, on: bool) -> Switch {
+    let accessible_name = if id == ModuleId::BongoCat {
+        format!("启用 {} 集成", id.label())
+    } else {
+        format!("全局开关：{}", id.label())
+    };
     Switch::new(SharedString::from(format!("module-{id:?}")))
         .checked(on)
+        .accessibility_label(accessible_name)
         .on_change(cx.listener(move |s, next, _, cx| {
             if s.busy {
                 return;
             }
-            let save_now = commit && !s.dirty();
+            let guide_echo = *next
+                && id == ModuleId::LiveEcho
+                && s.draft.live_echo.keyboard
+                && s.draft.live_echo.scope == crate::presentation::echo::KeyboardScope::Custom
+                && s.draft.demo_shortcuts.is_empty();
             match s.draft.set_enabled(id, *next) {
-                Ok(()) => s.quick_commit(save_now),
+                Ok(()) if guide_echo => {
+                    if s.view != search::PRESENTATION {
+                        s.go(search::PRESENTATION);
+                    }
+                    s.changed();
+                    s.toast("请选择「快捷键演示」，或勾选要显示的快捷键");
+                }
+                Ok(()) => s.changed(),
                 Err(e) => s.error = e.to_string(),
             }
             cx.notify();
         }))
 }
 pub fn practice_button(cx: &Context<Settings>, kind: practice::Kind) -> Button {
-    let text = if kind == practice::Kind::Pointer {
-        "自动校准"
-    } else {
-        "在桌面练习"
+    let text = match kind {
+        practice::Kind::Pointer => "全屏快甩校准",
+        practice::Kind::Radial => "全屏试手感",
+        practice::Kind::WheelEdge | practice::Kind::HotCorner => "全屏边角实测",
+        practice::Kind::Gesture(_) | practice::Kind::Window => "在桌面练习",
     };
     button(cx, format!("practice-{kind:?}"), text, move |s| {
         s.start_practice(kind)
@@ -184,25 +245,6 @@ pub fn toggle(
                 s.last_theme = s.draft.theme.clone();
                 apply_theme(&s.last_theme, cx);
             }
-            cx.notify()
-        }))
-}
-pub fn quick_toggle(
-    cx: &Context<Settings>,
-    id: impl Into<SharedString>,
-    on: bool,
-    f: impl Fn(&mut Settings, bool) + 'static,
-) -> Switch {
-    Switch::new(id.into())
-        .checked(on)
-        .on_change(cx.listener(move |s, on, _, cx| {
-            let was_clean = !s.dirty();
-            f(s, *on);
-            if s.draft.theme != s.last_theme {
-                s.last_theme = s.draft.theme.clone();
-                apply_theme(&s.last_theme, cx);
-            }
-            s.quick_commit(was_clean);
             cx.notify()
         }))
 }
@@ -539,32 +581,40 @@ pub fn logo_badge(pal: BrandPalette, size_px: f32) -> Div {
 }
 
 pub fn module_icon(id: ModuleId) -> &'static [u8] {
-    match id {
-        ModuleId::PointerLocator => nav_svg(2),
-        ModuleId::RadialMenu => nav_svg(1),
-        ModuleId::MouseGesture => nav_svg(4),
-        ModuleId::Hotkeys | ModuleId::Keycast => {
+    let navigation = search::module_navigation(id);
+    match navigation.icon {
+        search::ModuleIcon::Page => match navigation.route {
+            search::ModuleRoute::Page(page) => nav_svg(page),
+            search::ModuleRoute::Enhancement(_) => unreachable!("增强模块使用独立图标"),
+        },
+        search::ModuleIcon::Hotkeys => {
             icon!("M2 5h20v14H2zM6 10h.2M10 10h.2M14 10h.2M18 10h.2M8 15h8")
         }
-        ModuleId::WheelEdge => icon!("M5 10a7 7 0 0 1 14 0v4a7 7 0 0 1-14 0zM12 7v4"),
-        ModuleId::HotCorner => icon!("M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6M9 9l8 8m-6 0h6v-6"),
-        ModuleId::WindowEnhance => icon!("M4 4h16v16H4zM4 9h16M9 9v11"),
-        ModuleId::ClipboardTools => icon!("M8 5H5v16h14V5h-3M8 3h8v4H8zM9 12h6m-6 4h4"),
+        search::ModuleIcon::WheelEdge => icon!("M5 10a7 7 0 0 1 14 0v4a7 7 0 0 1-14 0zM12 7v4"),
+        search::ModuleIcon::HotCorner => {
+            icon!("M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6M9 9l8 8m-6 0h6v-6")
+        }
+        search::ModuleIcon::WindowEnhance => icon!("M4 4h16v16H4zM4 9h16M9 9v11"),
+        search::ModuleIcon::ClipboardTools => icon!("M8 5H5v16h14V5h-3M8 3h8v4H8zM9 12h6m-6 4h4"),
     }
 }
 
 pub fn nav_svg(view: usize) -> &'static [u8] {
     match view {
-        9 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M14 6.5h7M17.5 3v7"/></svg>"#,
-        8 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4M8 21h8M9 8l6 2-3 1-1 3z"/></svg>"#,
-        0 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>"#,
-        1 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg>"#,
-        2 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4l7.07 17 2.51-7.39L21 11.07z"/></svg>"#,
-        3 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18"/></svg>"#,
-        4 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17c4-8 8 4 16-10"/></svg>"#,
-        5 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9z"/></svg>"#,
-        7 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="11" rx="2"/><path d="M12 4v4"/><circle cx="9" cy="13.5" r="1"/><circle cx="15" cy="13.5" r="1"/></svg>"#,
-        _ => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="11" cy="18" r="2"/></svg>"#,
+        search::SUPER_DRAG => icon!("M4 4l6 16 2-7 7-2zM15 4h5v5M20 4l-5 5"),
+        search::SELECTION_BAR => icon!("M4 5h16M12 5v14M8 19h8M4 5v4M20 5v4"),
+        search::BONGOCAT => icon!("M10 13l4-4M8 15l-1 1a3 3 0 0 1-4-4l4-4a3 3 0 0 1 4 0m2 0 1-1a3 3 0 0 1 4 4l-4 4a3 3 0 0 1-4 0"),
+        search::PRESENTATION => icon!("M3 4h18v13H3zM8 21h8M12 17v4M10 8l5 2.5-5 2.5z"),
+        9 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M14 6.5h7M17.5 3v7"/></svg>"#,
+        8 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4M8 21h8M9 8l6 2-3 1-1 3z"/></svg>"#,
+        0 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>"#,
+        1 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg>"#,
+        2 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4l7.07 17 2.51-7.39L21 11.07z"/></svg>"#,
+        3 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18"/></svg>"#,
+        4 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17c4-8 8 4 16-10"/></svg>"#,
+        5 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9z"/></svg>"#,
+        7 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="11" rx="2"/><path d="M12 4v4"/><circle cx="9" cy="13.5" r="1"/><circle cx="15" cy="13.5" r="1"/></svg>"#,
+        _ => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="11" cy="18" r="2"/></svg>"#,
     }
 }
 
@@ -673,8 +723,38 @@ impl Settings {
             field.read(cx).value().trim().to_owned(),
         )
     }
-    fn nav_button(&self, view: usize, pal: &BrandPalette, cx: &Context<Self>) -> Stateful<Div> {
-        let active = self.view == view;
+    fn module_running(&self, id: ModuleId) -> bool {
+        if !self.status.ready() || self.status.paused || !self.draft.installed(id) {
+            return false;
+        }
+        if id == ModuleId::BongoCat {
+            return self.draft.modules.get(&id).copied().unwrap_or(false)
+                && self.bongocat.status == BongoCatStatus::Running;
+        }
+        self.status.running.contains(&id)
+    }
+
+    fn nav_active(&self, target: &search::Target) -> bool {
+        match target {
+            search::Target::Enhancement { tab, .. } => self.view == 5 && self.enhance_tab == *tab,
+            // 剪贴板属于效率增强页的第 5 个分页，有独立侧栏入口时让位给动态入口高亮。
+            search::Target::Page(5) => self.view == 5 && self.enhance_tab != 4,
+            other => self.view == other.view(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nav_item(
+        &self,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        icon: &'static [u8],
+        target: search::Target,
+        dot: Option<bool>,
+        pal: &BrandPalette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let active = self.nav_active(&target);
         let hover_bg = rgb(pal.hover);
         let icon_color = if active {
             rgb(pal.accent)
@@ -682,9 +762,10 @@ impl Settings {
             rgb(pal.muted)
         };
         div()
-            .id(("nav", view))
+            .id(id.into())
             .relative()
             .flex()
+            .flex_shrink_0()
             .items_center()
             .gap(px(9.))
             .px(px(10.))
@@ -716,12 +797,89 @@ impl Settings {
             })
             .child(
                 Icon::empty()
-                    .data(nav_svg(view))
+                    .data(icon)
                     .size(px(17.))
                     .text_color(icon_color),
             )
-            .child(PAGES[view])
-            .on_click(cx.listener(move |s, _, w, c| s.jump(search::Target::Page(view), w, c)))
+            .child(div().flex_1().min_w_0().truncate().child(label.into()))
+            .when_some(dot, |d, lit| {
+                d.child(
+                    div()
+                        .size(px(5.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(if lit {
+                            rgb(pal.ok)
+                        } else {
+                            rgb(pal.muted).opacity(0.0)
+                        }),
+                )
+            })
+            .on_click(cx.listener(move |s, _, w, c| s.jump(target.clone(), w, c)))
+    }
+
+    fn nav_button(&self, view: usize, pal: &BrandPalette, cx: &Context<Self>) -> Stateful<Div> {
+        let dot = match view {
+            2 => Some(self.module_running(ModuleId::PointerLocator)),
+            1 => Some(self.module_running(ModuleId::RadialMenu)),
+            4 => Some(self.module_running(ModuleId::MouseGesture)),
+            5 => Some(search::enhancement_modules().any(|id| self.module_running(id))),
+            _ => None,
+        };
+        self.nav_item(
+            format!("nav-{view}"),
+            PAGES[view],
+            nav_svg(view),
+            search::Target::Page(view),
+            dot,
+            pal,
+            cx,
+        )
+    }
+
+    fn status_capsule(&self, pal: &BrandPalette, cx: &Context<Self>) -> Stateful<Div> {
+        let (dot, label, action) = if self.status.compatibility_error.is_some() {
+            (rgb(pal.muted), "核心需更新", None)
+        } else if !self.status.online {
+            (rgb(pal.muted), "未启动", Some(CoreAction::Start))
+        } else if self.status.paused {
+            (rgb(0xe8aa42), "已暂停", Some(CoreAction::Resume))
+        } else {
+            (rgb(pal.ok), "运行中", Some(CoreAction::Pause))
+        };
+        let hover_bg = rgb(pal.hover);
+        let mut capsule = div()
+            .id("core-status")
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(5.))
+            .rounded_full()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .text_size(px(12.5))
+            .text_color(cx.theme().foreground)
+            .child(div().size(px(6.5)).rounded_full().bg(dot))
+            .child(label);
+        if let Some(action) = action {
+            capsule = capsule
+                .cursor_pointer()
+                .hover(move |d| d.bg(hover_bg))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    match action {
+                        CoreAction::Start => match spawn_core(&s.path) {
+                            Ok(()) => s.toast("正在启动常驻核心"),
+                            Err(error) => s.error = format!("{error:#}"),
+                        },
+                        CoreAction::Resume => s.submit(Job::Pause(false)),
+                        CoreAction::Pause => s.submit(Job::Pause(true)),
+                    }
+                    cx.notify();
+                }));
+        }
+        capsule
     }
 
     fn apply_recorded_hotkey(&mut self, target: HotkeyTarget, chord: String) {
@@ -758,46 +916,31 @@ impl Render for Settings {
         if self.view != 4 || self.setup.is_some() {
             self.stop_gesture_preview(w, cx);
         }
+        if self.view != search::PRESENTATION
+            || self.setup.is_some()
+            || self.reviewing
+            || self.scheme.is_some()
+        {
+            self.echo_preview.stop();
+            self.echo_preview.drop_image(w);
+        }
         if self.title_dark != Some(pal.dark) {
             self.title_dark = Some(pal.dark);
-            sync_dwm_dark_mode(pal.dark);
+            sync_dwm_dark_mode(pal.dark, pal.preset);
         }
-
-        let status = if !self.status.online {
-            "离线编辑"
-        } else if self.status.paused {
-            "已暂停"
-        } else {
-            "运行中"
-        };
 
         let titlebar = TitleBar::new().child(
             row()
                 .flex_1()
-                .justify_between()
+                .items_center()
+                .gap_2()
                 .pr_2()
+                .child(logo_badge(pal, 18.))
                 .child(
-                    row().gap_2().child(logo_badge(pal, 18.)).child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("MouseInc-X"),
-                    ),
-                )
-                .child(
-                    row()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .size(px(6.5))
-                                .rounded_full()
-                                .bg(if status == "运行中" {
-                                    rgb(pal.ok)
-                                } else {
-                                    rgb(0xe8aa42)
-                                }),
-                        )
-                        .child(note(status, cx)),
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("MouseInc-X"),
                 ),
         );
 
@@ -806,13 +949,19 @@ impl Render for Settings {
             .size_full()
             .flex()
             .flex_col()
-            .font_family(cx.theme().font_family.clone())
+            .font(Font {
+                family: cx.theme().font_family.clone(),
+                fallbacks: Some(self.font_fallbacks.clone()),
+                ..Default::default()
+            })
             .text_size(px(14.))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .track_focus(&self.focus)
             .child(titlebar);
-        if let Some(setup) = &self.setup {
+        if let Some(setup) = self.setup.take() {
+            let page = self.setup_page(&setup, cx);
+            self.setup = Some(setup);
             return frame
                 .capture_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
                     if e.keystroke.key == "escape" && !s.busy && !s.saved.setup_pending {
@@ -823,60 +972,104 @@ impl Render for Settings {
                         cx.notify();
                     }
                 }))
-                .child(self.setup_page(setup, cx));
+                .child(page);
         }
-        let mut nav = col()
-            .gap_1()
-            .w(px(196.))
-            .flex_shrink_0()
-            .bg(cx.theme().sidebar)
-            .border_r_1()
+        let search_trigger = div()
+            .id("search-trigger")
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px((pal.radius - 2.0).max(4.0)))
+            .border_1()
             .border_color(cx.theme().border)
+            .bg(rgb(pal.input))
+            .cursor_pointer()
+            .hover(move |d| d.bg(rgb(pal.hover)))
+            .child(
+                row()
+                    .gap_2()
+                    .child(
+                        Icon::empty()
+                            .data(icon!("M17 17l5 5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0"))
+                            .size(px(15.))
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(note("搜索设置", cx)),
+            )
+            .child(kbd("Ctrl K", cx))
+            .on_click(cx.listener(|s, _, w, c| s.search(w, c)));
+
+        let mut nav_list = div()
+            .id("nav-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .px_3()
-            .py_3()
+            .py_1()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(self.nav_button(0, &pal, cx))
+            .child(self.nav_button(2, &pal, cx))
+            .child(self.nav_button(1, &pal, cx))
+            .child(self.nav_button(4, &pal, cx))
+            .child(self.nav_button(5, &pal, cx))
+            .child(self.nav_button(3, &pal, cx))
             .child(
                 div()
-                    .id("search-trigger")
+                    .id("toggle-extensions-nav")
+                    .mt_2()
                     .flex()
                     .items_center()
                     .justify_between()
                     .px(px(10.))
-                    .py(px(6.))
-                    .mb_2()
-                    .rounded(px((pal.radius - 2.0).max(4.0)))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(rgb(pal.input))
+                    .py(px(5.))
+                    .rounded(px(5.))
                     .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().muted_foreground)
                     .hover(move |d| d.bg(rgb(pal.hover)))
+                    .child("扩展与集成")
                     .child(
-                        row()
-                            .gap_2()
-                            .child(
-                                Icon::empty()
-                                    .data(icon!("M17 17l5 5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0"))
-                                    .size(px(15.))
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .child(note("搜索设置", cx)),
+                        Icon::empty()
+                            .data(if self.extensions_nav_open {
+                                icon!("M6 9l6 6 6-6")
+                            } else {
+                                icon!("M9 6l6 6-6 6")
+                            })
+                            .size(px(12.))
+                            .text_color(cx.theme().muted_foreground),
                     )
-                    .child(kbd("Ctrl K", cx))
-                    .on_click(cx.listener(|s, _, w, c| s.search(w, c))),
-            )
-            .child(self.nav_button(0, &pal, cx))
-            .child(self.nav_button(8, &pal, cx));
-        nav = nav.child(div().my_1().h(px(1.)).bg(cx.theme().border));
-        for view in [2, 1, 4, 5] {
-            if search::page_available(&self.draft, view, None) {
-                nav = nav.child(self.nav_button(view, &pal, cx));
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.toggle_extensions_nav();
+                        cx.notify();
+                    })),
+            );
+        if self.extensions_nav_open {
+            for item in search::extension_nav_items(&self.draft) {
+                let running = self.module_running(item.id);
+                nav_list = nav_list.child(self.nav_item(
+                    format!("nav-ext-{:?}", item.id),
+                    item.id.label(),
+                    module_icon(item.id),
+                    item.target,
+                    Some(running),
+                    &pal,
+                    cx,
+                ));
             }
+            nav_list = nav_list.child(self.nav_item(
+                "nav-custom-extensions",
+                PAGES[9],
+                nav_svg(9),
+                search::Target::Page(9),
+                None,
+                &pal,
+                cx,
+            ));
         }
-        nav = nav
-            .child(self.nav_button(3, &pal, cx))
-            .child(self.nav_button(9, &pal, cx))
-            .child(div().my_1().h(px(1.)).bg(cx.theme().border))
-            .child(self.nav_button(7, &pal, cx))
-            .child(self.nav_button(6, &pal, cx));
 
         let mut appearance = segment_group(cx);
         for mode in ThemeAppearance::ALL {
@@ -898,55 +1091,58 @@ impl Render for Settings {
                     if s.busy || s.draft.theme.appearance == mode {
                         return;
                     }
-                    let clean = !s.dirty();
                     s.draft.theme.appearance = mode;
                     s.last_theme = s.draft.theme.clone();
                     apply_theme(&s.last_theme, cx);
-                    s.quick_commit(clean);
+                    s.changed();
                     cx.notify();
                 })),
             );
         }
-        nav = nav.child(div().flex_1()).child(appearance);
-        let mut top = row()
+        let footer = col()
+            .flex_shrink_0()
+            .gap_2()
+            .px_3()
+            .py_3()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(self.nav_item(
+                "appearance-entry",
+                "外观与主题",
+                nav_svg(6),
+                search::Target::Page(6),
+                None,
+                &pal,
+                cx,
+            ))
+            .child(appearance);
+        let nav = col()
+            .gap_0()
+            .w(px(196.))
+            .flex_shrink_0()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_3()
+                    .pt_3()
+                    .pb_2()
+                    .child(search_trigger),
+            )
+            .child(nav_list)
+            .child(footer);
+
+        let top = row()
             .h(px(64.))
             .px_6()
             .border_b_1()
             .border_color(cx.theme().border)
             .flex_shrink_0()
             .child(heading(PAGES[self.view]).text_size(px(22.)))
-            .child(div().flex_1());
-        if self.status.online {
-            top = top.child(button(
-                cx,
-                "pause",
-                if self.status.paused {
-                    "恢复核心"
-                } else {
-                    "暂停核心"
-                },
-                |s| {
-                    s.submit(Job::Pause(!s.status.paused));
-                    Ok(())
-                },
-            ))
-        } else {
-            top = top.child(
-                button(cx, "start", "启动常驻核心", |s| {
-                    use std::os::windows::process::CommandExt;
-                    use windows::Win32::System::Threading::{
-                        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-                    };
-                    std::process::Command::new(std::env::current_exe()?)
-                        .arg("--config")
-                        .arg(&s.path)
-                        .creation_flags((CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW).0)
-                        .spawn()?;
-                    Ok(())
-                })
-                .primary(),
-            )
-        }
+            .child(div().flex_1())
+            .child(self.status_capsule(&pal, cx));
         let body = match self.view {
             1 => self.radial(w, cx),
             2 => self.pointer(w, cx),
@@ -957,18 +1153,37 @@ impl Render for Settings {
             7 => self.agent_view(cx),
             8 => self.practice_page(cx),
             9 => self.extensions(w, cx),
-            _ => self.overview(cx),
+            search::BONGOCAT => self.bongocat_view(cx),
+            search::PRESENTATION => self.presentation(w, cx),
+            search::SUPER_DRAG => self.drag_tools(ModuleId::SuperDrag, cx),
+            search::SELECTION_BAR => self.drag_tools(ModuleId::SelectionBar, cx),
+            _ => self.overview(w, cx),
         };
         let mut main = col().gap_0().flex_1().min_h_0().child(top);
         main = main.child(
             div()
-                .id(("body", self.view))
+                .id((
+                    "body",
+                    if self.reviewing {
+                        PAGES.len()
+                    } else if self.scheme.is_some() {
+                        PAGES.len() + 1
+                    } else {
+                        self.view
+                    },
+                ))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .px_6()
                 .py_5()
-                .child(div().w_full().max_w(px(960.)).mx_auto().child(body)),
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(if self.view == 0 { 820. } else { 960. }))
+                        .mx_auto()
+                        .child(body),
+                ),
         );
         let dirty = self.dirty();
         let invalid = if dirty { self.validation().err() } else { None };
@@ -976,6 +1191,7 @@ impl Render for Settings {
             .as_ref()
             .map(|e| format!("{e:#}"))
             .or_else(|| (!self.error.is_empty()).then(|| self.error.clone()))
+            .or(self.status.compatibility_error.clone())
             .or(self.status.hotkey_error.clone());
         if let Some(error) = error {
             main = main.child(
@@ -987,80 +1203,19 @@ impl Render for Settings {
                     .child(error),
             )
         }
-        if dirty {
-            let count = self.changes().len() + self.numbers.len();
-            let save_label = if self.status.online && !self.status.paused {
-                "保存并生效"
-            } else {
-                "保存设置"
-            };
-            main = main.child(
-                row()
-                    .mx_5()
-                    .mb_3()
-                    .px_4()
-                    .py(px(9.))
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().popover)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(13.))
-                            .child(format!("{count} 项未保存")),
-                    )
-                    .child(note(
-                        if self.busy {
-                            "处理中…"
-                        } else if self.preview && !self.status.paused {
-                            "预览中"
-                        } else {
-                            "草稿"
-                        },
-                        cx,
-                    ))
-                    .child(div().flex_1())
-                    .child(link_btn(cx, "diff", "查看差异", |s| {
-                        s.go(6);
-                        Ok(())
-                    }))
-                    .child(button(cx, "cancel", "放弃更改", |s| {
-                        s.submit(Job::Cancel);
-                        Ok(())
-                    }))
-                    .child(
-                        Button::new("save")
-                            .compact()
-                            .label(save_label)
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                if let Err(error) = s.save_draft() {
-                                    s.error = format!("{error:#}");
-                                }
-                                cx.notify();
-                            }))
-                            .primary()
-                            .disabled(invalid.is_some() || self.busy),
-                    )
-                    .with_animation(
-                        "draft-bar",
-                        Animation::new(Duration::from_millis(140)),
-                        |bar, t| bar.opacity(t),
-                    ),
-            );
-        }
-
-        let toast_el = self.toast.as_ref().map(|(msg, since)| {
-            let ms = since.elapsed().as_millis() as f32;
+        let toast_el = self.toast.as_ref().map(|toast| {
+            let ms = toast.since.elapsed().as_millis() as f32;
             let opacity = if ms > 2550.0 {
                 (1.0 - (ms - 2550.0) / 450.0).clamp(0.0, 1.0)
             } else {
                 1.0
             };
+            let message = toast.message.clone();
+            let can_undo = toast.undo;
             div()
                 .absolute()
                 .right_5()
-                .bottom(px(if dirty { 64. } else { 18. }))
+                .bottom(px(18.))
                 .max_w(px(440.))
                 .overflow_hidden()
                 .px(px(14.))
@@ -1068,7 +1223,7 @@ impl Render for Settings {
                 .rounded(cx.theme().radius)
                 .bg(cx.theme().popover)
                 .border_1()
-                .border_color(cx.theme().primary)
+                .border_color(cx.theme().border)
                 .opacity(opacity)
                 .child(
                     row()
@@ -1081,18 +1236,46 @@ impl Render for Settings {
                                 .rounded_full()
                                 .bg(rgb(pal.ok)),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.5))
-                                .child(msg.clone()),
-                        ),
+                        .child(div().flex_1().min_w_0().text_size(px(12.5)).child(message))
+                        .when(can_undo, |d| {
+                            d.child(
+                                div()
+                                    .id("toast-undo")
+                                    .flex_shrink_0()
+                                    .px(px(8.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(pal.accent))
+                                    .hover(move |style| style.bg(rgb(pal.hover)))
+                                    .child("撤销")
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        if s.undo() {
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        }),
                 )
         });
 
+        let gif_modal = self
+            .gesture_gif
+            .clone()
+            .map(|(sign, name)| self.gif_modal(sign, name, w, cx));
+
         frame
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, c| {
+                if s.echo_preview.focused(w) {
+                    return;
+                }
+                if s.gesture_gif.is_some() && e.keystroke.key == "escape" {
+                    s.close_gesture_gif(w, c);
+                    c.stop_propagation();
+                    return;
+                }
                 if let Some(target) = s.recording_hotkey {
                     if e.keystroke.key == "escape" {
                         s.recording_hotkey = None;
@@ -1116,6 +1299,24 @@ impl Render for Settings {
                     s.palette_key(&e.keystroke.key, w, c);
                     return;
                 }
+                if e.keystroke.modifiers.control {
+                    let key = e.keystroke.key.as_str();
+                    let shift = e.keystroke.modifiers.shift;
+                    if key == "z" && !shift {
+                        if s.undo() {
+                            c.stop_propagation();
+                            c.notify();
+                        }
+                        return;
+                    }
+                    if key == "y" || (key == "z" && shift) {
+                        if s.redo() {
+                            c.stop_propagation();
+                            c.notify();
+                        }
+                        return;
+                    }
+                }
                 if e.keystroke.modifiers.control && e.keystroke.key == "s" {
                     if let Err(error) = s.save_draft() {
                         s.error = format!("{error:#}");
@@ -1125,8 +1326,9 @@ impl Render for Settings {
                 }
             }))
             .child(div().flex_1().min_h_0().flex().child(nav).child(main))
-            .when_some(toast_el, |d, t| d.child(t))
             .when_some(self.query.as_ref(), |d, q| d.child(self.palette(q, cx)))
+            .when_some(gif_modal, |d, m| d.child(m))
+            .when_some(toast_el, |d, t| d.child(t))
     }
 }
 

@@ -9,6 +9,20 @@ pub struct DiffEntry {
 }
 
 #[test]
+fn scenario_diff_keeps_user_labels_and_resolves_module_names() {
+    let before = Config::default();
+    let mut after = before.clone();
+    after
+        .scenarios
+        .insert("移动办公".into(), [(ModuleId::SuperDrag, true)].into());
+    let added = compute_diff(&before, &after);
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].field, "自定义场景 · 移动办公 · 拖拽暂存");
+    assert_eq!(added[0].after, "开");
+    assert_eq!(compute_diff(&after, &before)[0].before, "开");
+}
+
+#[test]
 fn semantic_changes() {
     let saved = Config::default();
     let mut draft = saved.clone();
@@ -51,12 +65,12 @@ fn install_changes_identify_the_affected_modules() {
     assert!(
         changes
             .iter()
-            .any(|entry| entry.field.contains("鼠标手势") && entry.after == "已卸载")
+            .any(|entry| entry.field.contains("鼠标手势") && entry.after == "已移除")
     );
     assert!(
         changes
             .iter()
-            .any(|entry| entry.field.contains("全局热键") && entry.after == "已安装")
+            .any(|entry| entry.field.contains("全局热键") && entry.after == "已添加")
     );
 }
 
@@ -129,13 +143,102 @@ fn enhance_changes_appear_in_semantic_diff() {
     assert!(changes.iter().any(|c| c.field.contains("自然滚动")));
     assert!(changes.iter().any(|c| c.field.contains("剪贴板历史")));
 }
+
+#[test]
+fn volume_changes_show_the_actual_step_and_operation() {
+    let saved = Config::default();
+    let mut draft = saved.clone();
+    draft.wheel_edge.volume.step_percent = 5;
+    draft.wheel_edge.volume.preview_sound = false;
+    draft.wheel_edge.left.up_actions = vec![Action::SystemVolume { op: VolumeOp::Down }];
+    let changes = compute_diff(&saved, &draft);
+    assert!(
+        changes
+            .iter()
+            .any(|e| e.field.contains("每格音量") && e.before == "2%" && e.after == "5%")
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|e| e.field.contains("启用试听") && e.after == "关")
+    );
+    assert!(
+        changes.iter().any(|e| e.field.contains("音量操作")
+            && e.before == "增大音量"
+            && e.after == "减小音量")
+    );
+}
+
 fn label(key: &str) -> &str {
     match key {
+        "scenarios" => "自定义场景",
+        "app_volume" => "Ctrl 调节前台应用音量",
+        "monitor_brightness" => "Shift 调节显示器亮度",
+        "taskbar_switch" => "任务栏滚轮切换窗口",
+        "snap" => "拖动窗口吸附",
+        "columns" => "分屏列宽",
+        "rows" => "分屏行高",
+        "triggers" => "手势触发键",
+        "button" => "鼠标按键",
+        "modifiers" => "修饰键",
+        "group" => "指定应用组",
+        "Right" => "右键",
+        "Middle" => "中键",
+        "X1" => "侧键 1",
+        "X2" => "侧键 2",
+        "drag_tools" => "拖拽与划词",
+        "edge" => "停靠边缘",
+        "shake_summon" => "开启拖拽摇动唤出",
+        "auto_remove_on_drag_out" => "拖出后自动移出",
+        "auto_hide_when_empty" => "清空后自动隐藏",
+        "files" => "文件操作",
+        "search" => "搜索引擎",
+        "local_only" => "只显示复制",
+        "Reveal" => "定位首个文件",
+        "CopyPaths" => "复制全部路径",
+        "Bing" => "必应",
+        "Baidu" => "百度",
+        "font" => "键帽字体",
+        "accent" => "键帽强调色",
+        "Raised" => "立体",
+        "Compact" => "紧凑",
+        "Contrast" => "高对比",
+        "SegoeUi" => "Segoe UI",
+        "Free" => "自由位置",
         "extensions" => "动作扩展",
         "enabled" => "启用",
         "actions" => "动作",
         "pointer" => "指针",
         "gesture" => "鼠标手势",
+        "gesture_packs" => "手势包",
+        "app" => "目标应用",
+        "pack" => "方案",
+        "entries" => "手势包规则",
+        "installed" => "添加时规则",
+        "previous" => "原规则",
+        "Browser" => "浏览器",
+        "Explorer" => "文件资源管理器",
+        "Code" => "VS Code",
+        "Window" => "窗口布局",
+        "demo_shortcuts" => "自定义快捷键",
+        "live_echo" => "键鼠回显",
+        "keyboard" => "键盘键帽",
+        "mouse" => "鼠标提示",
+        "scope" => "显示范围",
+        "position" => "位置",
+        "Custom" => "自定义筛选",
+        "Demo" => "快捷键演示",
+        "TopCenter" => "顶部居中",
+        "BottomCenter" => "底部居中",
+        "BottomLeft" => "左下角",
+        "BottomRight" => "右下角",
+        "tray_pins" => "托盘置顶",
+        "bongocat" => "BongoCat 程序路径",
+        "reduce_motion" => "减少动效",
+        "size" => "尺寸",
+        "opacity" => "不透明度",
+        "x" => "水平位置",
+        "y" => "垂直位置",
         "hotkeys" => "全局热键",
         "wheel_edge" => "边缘滚轮",
         "hot_corner" => "触发角",
@@ -171,6 +274,10 @@ fn label(key: &str) -> &str {
         "down_actions" => "下滚动作",
         "press_actions" => "中键动作",
         "edge_width_dp" => "边缘宽度",
+        "volume" => "音量调节",
+        "step_percent" => "每格音量",
+        "preview_sound" => "启用试听",
+        "show_osd" => "百分比浮层",
         "corner_size_dp" => "角落尺寸",
         "dwell_ms" => "停留时长",
         "cooldown_ms" => "冷却时长",
@@ -223,6 +330,10 @@ fn label(key: &str) -> &str {
         "LaunchOrSwitch" => "启动或切换程序",
         "OpenUrl" => "打开网址",
         "SendKeys" => "发送组合键",
+        "SystemVolume" => "系统音量",
+        "Up" => "增大音量",
+        "Down" => "减小音量",
+        "ToggleMute" => "切换静音",
         "PasteSnippet" => "粘贴文本片段",
         "WindowOp" => "窗口操作",
         "ToggleModule" => "切换模块",
@@ -241,6 +352,10 @@ fn label(key: &str) -> &str {
         "PostMessage" => "发送窗口消息",
         "LegacyUnsupported" => "旧版待适配",
         "MoveToNextMonitor" => "移到下一显示器",
+        "LeftHalf" => "左半屏",
+        "RightHalf" => "右半屏",
+        "Center" => "窗口居中",
+        "RestoreLayout" => "恢复上次布局",
         "CycleOpacity" => "循环透明度",
         "LocateExecutable" => "定位程序",
         "OpenConfigFile" => "打开配置文件",
@@ -279,18 +394,77 @@ fn display(key: &str, v: &Value) -> String {
         Value::Null => "未设置".into(),
         Value::Bool(on) => if *on { "开" } else { "关" }.into(),
         Value::Number(n) if key == "max_scale" => format!("{n}×"),
+        Value::Number(n) if matches!(key, "step_percent" | "opacity") => format!("{n}%"),
         Value::Number(n) if key == "trace_width" => format!("{n} px"),
+        Value::Number(n) if matches!(key, "columns" | "rows") => format!("{n}%"),
+        Value::Number(n) if key == "modifiers" => {
+            let mask = n.as_u64().unwrap_or_default();
+            let keys = ["Ctrl", "Shift", "Alt", "Win"]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(bit, name)| (mask & (1 << bit) != 0).then_some(name))
+                .collect::<Vec<_>>();
+            if keys.is_empty() {
+                "无".into()
+            } else {
+                keys.join(" + ")
+            }
+        }
         Value::Number(n) if key.ends_with("ms") => format!("{n} ms"),
+        Value::String(_) if key == "demo_shortcuts" => {
+            let shortcut: crate::presentation::Shortcut =
+                serde_json::from_value(v.clone()).unwrap();
+            format!("{} · {}", shortcut.keys(), shortcut.label())
+        }
+        Value::String(s) if key == "edge" => if s == "Left" { "左侧" } else { "右侧" }.into(),
+        Value::String(s) if key == "font" && s == "System" => "系统字体".into(),
         Value::String(s)
             if matches!(
                 key,
-                "type" | "op" | "style" | "mode" | "kind" | "command" | "preset" | "appearance"
+                "type"
+                    | "op"
+                    | "style"
+                    | "mode"
+                    | "kind"
+                    | "command"
+                    | "preset"
+                    | "appearance"
+                    | "pack"
+                    | "scope"
+                    | "position"
+                    | "font"
+                    | "button"
+                    | "search"
+                    | "files"
             ) =>
         {
             label(s).to_owned()
         }
         Value::String(s) => s.clone(),
         Value::Array(a) => format!("{} 项", a.len()),
+        Value::Object(_) if key == "position" && v["Free"].is_object() => {
+            format!("自由位置 ({}, {})", v["Free"]["x"], v["Free"]["y"])
+        }
+        Value::Object(_) if key == "triggers" => {
+            let button = display("button", &v["button"]);
+            let modifiers = display("modifiers", &v["modifiers"]);
+            let button = if modifiers == "无" {
+                button
+            } else {
+                format!("{modifiers} + {button}")
+            };
+            format!("{button} · {}", v["group"].as_str().unwrap_or("自动匹配"))
+        }
+        Value::Object(_) if v["type"] == "SystemVolume" => {
+            label(v["op"].as_str().unwrap_or("SystemVolume")).into()
+        }
+        Value::Object(_) if key == "gesture_packs" => {
+            label(v["pack"].as_str().unwrap_or("gesture_packs")).into()
+        }
+        Value::Object(_) if key == "tray_pins" => {
+            let pin: TrayPin = serde_json::from_value(v.clone()).unwrap();
+            pin.label().into()
+        }
         Value::Object(_) => v["name"]
             .as_str()
             .or(v["label"].as_str())
@@ -304,8 +478,34 @@ fn visit(out: &mut Vec<DiffEntry>, path: &str, key: &str, a: &Value, b: &Value) 
     if a == b {
         return;
     }
-    // 空扩展列表在持久化时省略，首次添加和最后一次卸载仍要显示具体名称。
-    if key == "extensions" && (a.is_array() || b.is_array()) && (a.is_null() || b.is_null()) {
+    if key == "scenarios" && path == "自定义场景" {
+        let names = a
+            .as_object()
+            .into_iter()
+            .chain(b.as_object())
+            .flat_map(|map| map.keys())
+            .collect::<BTreeSet<_>>();
+        for name in names {
+            let empty = Value::Object(Default::default());
+            let before = a.get(name).unwrap_or(&empty);
+            let after = b.get(name).unwrap_or(&empty);
+            let field = format!("{path} · {name}");
+            if before == after && a.get(name) != b.get(name) {
+                out.push(DiffEntry {
+                    field,
+                    before: display(key, &a[name]),
+                    after: display(key, &b[name]),
+                });
+            } else {
+                visit(out, &field, "modules", before, after);
+            }
+        }
+        return;
+    }
+    if matches!(key, "extensions" | "gesture_packs" | "tray_pins")
+        && (a.is_array() || b.is_array())
+        && (a.is_null() || b.is_null())
+    {
         let empty = Value::Array(Vec::new());
         return visit(
             out,
@@ -321,10 +521,17 @@ fn visit(out: &mut Vec<DiffEntry>, path: &str, key: &str, a: &Value, b: &Value) 
                 if path.is_empty() && matches!(k.as_str(), "uninstalled" | "setup_pending") {
                     continue;
                 }
-                let name = if matches!(key, "profiles" | "app_profiles") {
+                let name = if path == "键鼠回显" && k == "hold_ms" {
+                    "键帽停留时间"
+                } else if matches!(key, "profiles" | "app_profiles") {
                     k.as_str()
                 } else if key == "extensions" && k == "name" {
                     "名称"
+                } else if path == "键鼠回显" && k == "actions" {
+                    "手势与动作名称"
+                } else if k == "op" && (a["type"] == "SystemVolume" || b["type"] == "SystemVolume")
+                {
+                    "音量操作"
                 } else if key == "modules" {
                     serde_json::from_value::<ModuleId>(Value::String(k.clone()))
                         .unwrap()
@@ -352,6 +559,11 @@ fn visit(out: &mut Vec<DiffEntry>, path: &str, key: &str, a: &Value, b: &Value) 
                         .as_str()
                         .or_else(|| before["name"].as_str())
                         .unwrap_or("扩展")
+                        .into(),
+                    "gesture_packs" => after["app"]
+                        .as_str()
+                        .or_else(|| before["app"].as_str())
+                        .unwrap_or("目标应用")
                         .into(),
                     "pages" | "profiles" => before["name"]
                         .as_str()
@@ -385,13 +597,13 @@ pub fn compute_diff(saved: &Config, draft: &Config) -> Vec<DiffEntry> {
         for &id in saved.uninstalled.symmetric_difference(&draft.uninstalled) {
             let status = |cfg: &Config| {
                 if cfg.installed(id) {
-                    "已安装"
+                    "已添加"
                 } else {
-                    "已卸载"
+                    "已移除"
                 }
             };
             out.push(DiffEntry {
-                field: format!("模块管理 · {}", id.label()),
+                field: format!("管理模块 · {}", id.label()),
                 before: status(saved).into(),
                 after: status(draft).into(),
             });

@@ -1,8 +1,11 @@
+mod extensions;
+
 use crate::{
-    config::{Config, MAX_EXTENSIONS, Style},
-    modules::{ModuleId, context::cursor_pos},
+    config::{Config, TrayPin},
+    modules::context::cursor_pos,
 };
 use anyhow::{Result, ensure};
+pub use extensions::{ExtensionPicker, Selection};
 use windows::{
     Win32::{
         Foundation::*,
@@ -12,50 +15,63 @@ use windows::{
 };
 
 pub const CALLBACK: u32 = WM_APP + 1;
-pub const FAST: usize = 1;
-pub const SHAKE: usize = 2;
-pub const RADIAL: usize = 3;
-pub const GESTURE: usize = 4;
-pub const PREVIEW: usize = 5;
-pub const OPEN: usize = 6;
-pub const MAGNIFY: usize = 7;
-pub const HALO: usize = 8;
-pub const BOTH: usize = 9;
-pub const CONFIG: usize = 10;
-pub const RELOAD: usize = 11;
-pub const PAUSE: usize = 12;
-pub const EXIT: usize = 13;
-pub const POINTER: usize = 14;
-pub const SETTINGS: usize = 15;
-pub const HOTKEYS: usize = 16;
-pub const WHEEL_EDGE: usize = 17;
-pub const HOT_CORNER: usize = 18;
-pub const WINDOW_ENHANCE: usize = 19;
-pub const CLIPBOARD: usize = 20;
+const CONFIG: usize = 100;
+const RELOAD: usize = 101;
 
-const EXTENSION_BASE: usize = 0x1000;
-
-pub fn extension_index(cmd: usize) -> Option<usize> {
-    cmd.checked_sub(EXTENSION_BASE)
-        .filter(|&i| i < MAX_EXTENSIONS)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Settings,
+    OpenConfig,
+    ReloadConfig,
+    Pin(TrayPin),
+    Extensions,
+    Pause,
+    Exit,
 }
 
-fn extension_items(cfg: &Config, paused: bool) -> impl Iterator<Item = (usize, String)> + '_ {
-    // 命令号使用配置中的原始位置，关闭中间项不会改变后续项的映射。
-    cfg.extensions
-        .iter()
-        .enumerate()
-        .filter(move |(_, ext)| !paused && ext.enabled)
-        .map(|(i, ext)| (EXTENSION_BASE + i, ext.name.trim().replace('&', "&&")))
+fn items(cfg: &Config, paused: bool) -> Vec<(Command, &'static str, bool)> {
+    let mut items = vec![(Command::Settings, "打开设置中心…", false)];
+    if !paused {
+        items.extend(
+            cfg.tray_pins
+                .iter()
+                .copied()
+                .filter(|p| cfg.tray_pin_available(*p))
+                .map(|pin| {
+                    let checked =
+                        matches!(pin, TrayPin::ToggleModule { module } if cfg.modules[&module]);
+                    (Command::Pin(pin), pin.label(), checked)
+                }),
+        );
+        if extensions::enabled(cfg).next().is_some() {
+            items.push((Command::Extensions, "扩展快捷面板…", false));
+        }
+    }
+    items.push((
+        Command::Pause,
+        if paused {
+            "恢复 MouseInc-X"
+        } else {
+            "暂停 MouseInc-X"
+        },
+        false,
+    ));
+    items.push((Command::Exit, "退出", false));
+    items
 }
 
 fn copy(buf: &mut [u16], text: &str) {
+    buf.fill(0);
     for (dst, c) in buf.iter_mut().zip(text.encode_utf16()) {
         *dst = c;
     }
     *buf.last_mut().unwrap() = 0;
 }
-pub struct Tray(NOTIFYICONDATAW);
+
+pub struct Tray {
+    data: NOTIFYICONDATAW,
+}
+
 impl Tray {
     pub fn new(hwnd: HWND, cfg: &Config) -> Result<Self> {
         let mut data = NOTIFYICONDATAW {
@@ -68,30 +84,42 @@ impl Tray {
             ..Default::default()
         };
         copy(&mut data.szTip, "MouseInc-X");
-        let tray = Self(data);
+        let tray = Self { data };
         tray.add()?;
         Ok(tray)
     }
     pub fn update_icon(&mut self, cfg: &Config) {
-        if let Ok(new_icon) = crate::theme::create_hicon(32, &cfg.theme) {
-            let old = std::mem::replace(&mut self.0.hIcon, new_icon);
-            let mut data = self.0;
-            data.uFlags = NIF_ICON;
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
-                let _ = DestroyIcon(old);
-            }
+        if let Err(error) = self.replace_icon(cfg) {
+            self.notify(&format!("刷新托盘图标失败，{error:#}"));
         }
     }
+
+    fn replace_icon(&mut self, cfg: &Config) -> Result<()> {
+        let mut next = self.data;
+        next.hIcon = crate::theme::create_hicon(32, &cfg.theme)?;
+        // 仅在系统接受更新后替换缓存。Explorer 重启时 add 会重用完整回调和状态。
+        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &next) }.as_bool() {
+            unsafe {
+                let _ = DestroyIcon(next.hIcon);
+            }
+            anyhow::bail!("Windows 未能更新托盘状态");
+        }
+        let old = std::mem::replace(&mut self.data, next);
+        unsafe {
+            let _ = DestroyIcon(old.hIcon);
+        }
+        Ok(())
+    }
+
     pub fn add(&self) -> Result<()> {
         ensure!(
-            unsafe { Shell_NotifyIconW(NIM_ADD, &self.0) }.as_bool(),
+            unsafe { Shell_NotifyIconW(NIM_ADD, &self.data) }.as_bool(),
             "添加托盘图标失败"
         );
         Ok(())
     }
     pub fn notify(&self, message: &str) {
-        let mut data = self.0;
+        let mut data = self.data;
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = NIIF_WARNING;
         copy(&mut data.szInfoTitle, "MouseInc-X");
@@ -100,93 +128,68 @@ impl Tray {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
         }
     }
-    pub fn menu(&self, c: &Config, paused: bool) -> Result<usize> {
+    pub fn menu(&self, cfg: &Config, paused: bool) -> Result<Option<Command>> {
         let menu = Menu(unsafe { CreatePopupMenu()? });
-        let p = &c.pointer;
-        #[cfg(feature = "settings-ui")]
-        {
-            menu.add(SETTINGS, "打开设置中心...", false)?;
-            menu.separator()?;
-        }
-        for id in ModuleId::AVAILABLE
-            .into_iter()
-            .filter(|&id| c.installed(id))
-        {
-            let command = match id {
-                ModuleId::PointerLocator => POINTER,
-                ModuleId::RadialMenu => RADIAL,
-                ModuleId::MouseGesture => GESTURE,
-                ModuleId::Hotkeys => HOTKEYS,
-                ModuleId::WheelEdge => WHEEL_EDGE,
-                ModuleId::HotCorner => HOT_CORNER,
-                ModuleId::WindowEnhance => WINDOW_ENHANCE,
-                ModuleId::ClipboardTools => CLIPBOARD,
-                ModuleId::Keycast => continue,
-            };
-            let label = if id == ModuleId::RadialMenu {
-                format!("{} ({})", id.label(), c.radial.hotkey)
+        let items = items(cfg, paused);
+        for (index, &(command, label, checked)) in items.iter().enumerate() {
+            if index == 1 || (index > 1 && command == Command::Pause) {
+                menu.separator()?;
+            }
+            if command == Command::Settings && !cfg!(feature = "settings-ui") {
+                let config = Menu(unsafe { CreatePopupMenu()? });
+                config.add(CONFIG, "打开配置文件", false)?;
+                config.add(RELOAD, "重新加载配置", false)?;
+                menu.submenu("配置", config)?;
             } else {
-                id.label().to_string()
-            };
-            menu.add(command, &label, c.modules[&id])?;
-            if id == ModuleId::PointerLocator {
-                menu.add(FAST, "指针快甩放大", p.fast_move_enabled)?;
-                menu.add(SHAKE, "指针摇动放大", p.shake_enabled)?;
+                menu.add(index + 1, label, checked)?;
             }
         }
-        if ModuleId::AVAILABLE.into_iter().any(|id| c.installed(id)) {
-            menu.separator()?;
-        }
-        if c.installed(ModuleId::RadialMenu) {
-            menu.add(OPEN, "呼出灵控圆盘", false)?;
-        }
-        if c.installed(ModuleId::PointerLocator) {
-            menu.add(PREVIEW, "试一下指针放大", false)?;
-            menu.add(MAGNIFY, "放大指针", p.style == Style::MagnifyCursor)?;
-            menu.add(HALO, "光环", p.style == Style::HaloRing)?;
-            menu.add(BOTH, "放大与光环", p.style == Style::MagnifyWithHalo)?;
-        }
-        if c.installed(ModuleId::PointerLocator) || c.installed(ModuleId::RadialMenu) {
-            menu.separator()?;
-        }
-        let mut extensions = extension_items(c, paused).peekable();
-        if extensions.peek().is_some() {
-            for (id, label) in extensions {
-                menu.add(id, &label, false)?;
-            }
-            menu.separator()?;
-        }
-        menu.add(CONFIG, "打开配置文件", false)?;
-        menu.add(RELOAD, "重新加载配置", false)?;
-        menu.add(PAUSE, "暂停全部", paused)?;
-        menu.add(EXIT, "退出", false)?;
         let pt = cursor_pos()?;
         unsafe {
-            let _ = SetForegroundWindow(self.0.hWnd);
+            let _ = SetForegroundWindow(self.data.hWnd);
             let cmd = TrackPopupMenu(
                 menu.0,
                 TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
                 pt.x,
                 pt.y,
                 None,
-                self.0.hWnd,
+                self.data.hWnd,
                 None,
             );
-            PostMessageW(Some(self.0.hWnd), WM_NULL, WPARAM(0), LPARAM(0))?;
-            Ok(cmd.0 as usize)
+            PostMessageW(Some(self.data.hWnd), WM_NULL, WPARAM(0), LPARAM(0))?;
+            Ok(match cmd.0 as usize {
+                0 => None,
+                CONFIG => Some(Command::OpenConfig),
+                RELOAD => Some(Command::ReloadConfig),
+                item => items.get(item - 1).map(|entry| entry.0),
+            })
         }
     }
 }
 impl Drop for Tray {
     fn drop(&mut self) {
         unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &self.0);
-            let _ = DestroyIcon(self.0.hIcon);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &self.data);
+            let _ = DestroyIcon(self.data.hIcon);
         }
     }
 }
 struct Menu(HMENU);
 impl Menu {
+    fn submenu(&self, label: &str, submenu: Self) -> Result<()> {
+        unsafe {
+            AppendMenuW(
+                self.0,
+                MF_POPUP,
+                submenu.0.0 as usize,
+                &HSTRING::from(label),
+            )?
+        };
+        // The parent menu owns the submenu after AppendMenuW succeeds.
+        std::mem::forget(submenu);
+        Ok(())
+    }
+
     fn add(&self, id: usize, label: &str, checked: bool) -> Result<()> {
         let flags = if checked { MF_CHECKED } else { MF_STRING };
         unsafe {
@@ -212,31 +215,40 @@ impl Drop for Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Action, Extension};
+    use crate::{
+        config::{Action, Extension, MAX_EXTENSIONS},
+        modules::ModuleId,
+    };
 
     #[test]
-    fn tray_extensions_keep_original_indices_and_escape_accelerators() {
+    fn menu_stays_compact_and_resume_restores_pins() -> Result<()> {
         let mut cfg = Config::default();
-        for (name, enabled) in [("First", true), ("Skip", false), ("R&D", true)] {
+        assert_eq!(items(&cfg, false).len(), 3);
+        cfg.tray_pins = vec![
+            TrayPin::ToggleModule {
+                module: ModuleId::LiveEcho,
+            },
+            TrayPin::OpenRadial,
+        ];
+        for index in 0..MAX_EXTENSIONS {
             cfg.extensions.push(Extension {
-                name: name.into(),
-                enabled,
+                name: format!("扩展 {index}"),
+                enabled: true,
                 actions: vec![Action::Delay { ms: 10 }],
             });
         }
-        let items: Vec<_> = extension_items(&cfg, false)
-            .map(|(cmd, name)| (extension_index(cmd), name))
-            .collect();
-        assert_eq!(
-            items,
-            [(Some(0), "First".to_owned()), (Some(2), "R&&D".to_owned())]
-        );
-        assert_eq!(extension_items(&cfg, true).count(), 0);
-        assert_eq!(extension_index(CLIPBOARD), None);
-        assert_eq!(
-            extension_index(EXTENSION_BASE + MAX_EXTENSIONS - 1),
-            Some(MAX_EXTENSIONS - 1)
-        );
-        assert_eq!(extension_index(EXTENSION_BASE + MAX_EXTENSIONS), None);
+        let normal = items(&cfg, false);
+        assert_eq!(normal.len(), 6);
+        assert_eq!(normal[1].0, Command::Pin(cfg.tray_pins[0]));
+        assert_eq!(normal[2].0, Command::Pin(cfg.tray_pins[1]));
+        assert_eq!(normal[3].0, Command::Extensions);
+        let paused = items(&cfg, true);
+        assert_eq!(paused.len(), 3);
+        assert_eq!(paused[1].1, "恢复 MouseInc-X");
+        assert_eq!(items(&cfg, false), normal);
+        cfg.set_installed(ModuleId::LiveEcho, false)?;
+        assert_eq!(cfg.tray_pins, [TrayPin::OpenRadial]);
+        assert_eq!(items(&cfg, false).len(), 5);
+        Ok(())
     }
 }

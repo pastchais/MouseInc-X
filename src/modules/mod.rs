@@ -14,11 +14,30 @@ pub enum ModuleId {
     HotCorner,
     WindowEnhance,
     ClipboardTools,
-    Keycast,
+    LiveEcho,
+    BongoCat,
+    SuperDrag,
+    SelectionBar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProductGroup {
+    MouseCore,
+    DesktopInteraction,
+    OptionalExtension,
+    FeedbackIntegration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleMetadata {
+    pub label: &'static str,
+    pub group: ProductGroup,
+    pub default_enabled: bool,
+    pub built_in: bool,
 }
 
 impl ModuleId {
-    pub const AVAILABLE: [Self; 8] = [
+    pub const AVAILABLE: [Self; 12] = [
         Self::PointerLocator,
         Self::RadialMenu,
         Self::MouseGesture,
@@ -27,27 +46,105 @@ impl ModuleId {
         Self::HotCorner,
         Self::WindowEnhance,
         Self::ClipboardTools,
+        Self::LiveEcho,
+        Self::BongoCat,
+        Self::SuperDrag,
+        Self::SelectionBar,
     ];
 
-    pub fn label(self) -> &'static str {
+    // 伴随程序由用户手动打开，只有内置模块参与监听、应用规则和动作开关。
+    pub fn builtins() -> impl Iterator<Item = Self> {
+        Self::AVAILABLE.into_iter().filter(|id| id.is_builtin())
+    }
+
+    pub const fn metadata(self) -> ModuleMetadata {
         match self {
-            Self::PointerLocator => "指针定位",
-            Self::RadialMenu => "灵控圆盘",
-            Self::MouseGesture => "鼠标手势",
-            Self::Hotkeys => "全局热键",
-            Self::WheelEdge => "边缘滚轮",
-            Self::HotCorner => "触发角",
-            Self::WindowEnhance => "窗口增强",
-            Self::ClipboardTools => "剪贴板历史",
-            Self::Keycast => "演示回显",
+            Self::PointerLocator => ModuleMetadata {
+                label: "指针定位",
+                group: ProductGroup::MouseCore,
+                default_enabled: true,
+                built_in: true,
+            },
+            Self::RadialMenu => ModuleMetadata {
+                label: "灵控圆盘",
+                group: ProductGroup::MouseCore,
+                default_enabled: true,
+                built_in: true,
+            },
+            Self::MouseGesture => ModuleMetadata {
+                label: "鼠标手势",
+                group: ProductGroup::MouseCore,
+                default_enabled: false,
+                built_in: true,
+            },
+            Self::Hotkeys => ModuleMetadata {
+                label: "全局热键",
+                group: ProductGroup::DesktopInteraction,
+                default_enabled: false,
+                built_in: true,
+            },
+            Self::WheelEdge => ModuleMetadata {
+                label: "边缘滚轮",
+                group: ProductGroup::DesktopInteraction,
+                default_enabled: false,
+                built_in: true,
+            },
+            Self::HotCorner => ModuleMetadata {
+                label: "触发角",
+                group: ProductGroup::DesktopInteraction,
+                default_enabled: false,
+                built_in: true,
+            },
+            Self::WindowEnhance => ModuleMetadata {
+                label: "窗口增强",
+                group: ProductGroup::DesktopInteraction,
+                default_enabled: false,
+                built_in: true,
+            },
+            Self::ClipboardTools => ModuleMetadata {
+                label: "剪贴板历史",
+                group: ProductGroup::DesktopInteraction,
+                default_enabled: false,
+                built_in: true,
+            },
+            Self::LiveEcho => ModuleMetadata {
+                label: "键鼠回显",
+                group: ProductGroup::FeedbackIntegration,
+                default_enabled: false,
+                built_in: true,
+            },
+            Self::BongoCat => ModuleMetadata {
+                label: "BongoCat 桌宠",
+                group: ProductGroup::FeedbackIntegration,
+                default_enabled: false,
+                built_in: false,
+            },
+            Self::SuperDrag => ModuleMetadata {
+                label: "拖拽暂存",
+                group: ProductGroup::OptionalExtension,
+                default_enabled: false,
+                built_in: true,
+            },
+            Self::SelectionBar => ModuleMetadata {
+                label: "划词工具栏",
+                group: ProductGroup::OptionalExtension,
+                default_enabled: false,
+                built_in: true,
+            },
         }
     }
+
+    pub const fn is_builtin(self) -> bool {
+        self.metadata().built_in
+    }
+
+    pub const fn label(self) -> &'static str {
+        self.metadata().label
+    }
     pub fn defaults() -> BTreeMap<Self, bool> {
-        // 旧版配置包含预留的 Keycast，继续保留该键以便旧版读取。
         Self::AVAILABLE
             .into_iter()
-            .chain([Self::Keycast])
-            .map(|id| (id, matches!(id, Self::PointerLocator | Self::RadialMenu)))
+            .map(|id| (id, id.metadata().default_enabled))
             .collect()
     }
 }

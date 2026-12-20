@@ -2,7 +2,13 @@ use super::*;
 use crate::gesture::gif_export::{self, FRAME_COUNT, SIZE};
 use anyhow::Context as _;
 use gpui_kit::component::Disableable;
-use std::{path::Path as FilePath, sync::Arc};
+use std::{
+    path::Path as FilePath,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 #[derive(Clone, PartialEq)]
 pub struct Source {
@@ -83,7 +89,10 @@ fn frame_timing(ends_ms: &[u32], elapsed_ms: f64, speed: f64) -> (usize, Duratio
     (index, Duration::from_millis(wait_ms.ceil().max(1.) as u64))
 }
 
+static NEXT_PLAYER_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct Player {
+    id: u64,
     source: Option<Source>,
     clip: Option<Clip>,
     error: Option<String>,
@@ -97,6 +106,7 @@ pub struct Player {
 impl Player {
     pub fn new() -> Self {
         Self {
+            id: NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed),
             source: None,
             clip: None,
             error: None,
@@ -192,7 +202,7 @@ impl Render for Player {
                         if self.source.is_some() {
                             "正在绘制…".into()
                         } else {
-                            "选择手势或在上方试画".into()
+                            "未选择手势".into()
                         }
                     }),
                     cx,
@@ -226,28 +236,32 @@ impl Render for Player {
         let mut speeds = segment_group(cx);
         for (speed, label) in [(0.5, "0.5×"), (1., "1×"), (1.5, "1.5×")] {
             speeds = speeds.child(
-                segment_item(label, label, self.speed == speed, cx).on_click(cx.listener(
-                    move |s, _, _, cx| {
-                        if s.speed == speed {
-                            return;
-                        }
-                        let playing = s.ticker.take().is_some();
-                        if playing {
-                            s.advance(cx);
-                        }
-                        s.speed = speed;
-                        if playing {
-                            s.play(cx);
-                        }
-                        cx.notify();
-                    },
-                )),
+                segment_item(
+                    format!("gif-speed-{}-{label}", self.id),
+                    label,
+                    self.speed == speed,
+                    cx,
+                )
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if s.speed == speed {
+                        return;
+                    }
+                    let playing = s.ticker.take().is_some();
+                    if playing {
+                        s.advance(cx);
+                    }
+                    s.speed = speed;
+                    if playing {
+                        s.play(cx);
+                    }
+                    cx.notify();
+                })),
             );
         }
         let mut controls = row()
             .gap_2()
             .child(
-                Button::new("gif-play")
+                Button::new(SharedString::from(format!("gif-play-{}", self.id)))
                     .compact()
                     .label(if self.ticker.is_some() {
                         "暂停"
@@ -263,19 +277,36 @@ impl Render for Player {
                         cx.notify();
                     })),
             )
+            .child(
+                Button::new(SharedString::from(format!("gif-replay-{}", self.id)))
+                    .compact()
+                    .label("重播")
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.ticker = None;
+                        s.elapsed_ms = 0.;
+                        s.index = 0;
+                        s.last_tick = Instant::now();
+                        s.play(cx);
+                        cx.notify();
+                    })),
+            )
             .child(speeds);
         if let Some((path, _)) = &clip.file {
             let path = path.clone();
-            controls = controls.child(Button::new("gif-dir").compact().label("打开目录").on_click(
-                cx.listener(move |s, _, _, cx| {
-                    let arg = format!("/select,\"{}\"", path.display());
-                    if let Err(e) = crate::actions::launcher::shell("explorer.exe", &arg, "", false)
-                    {
-                        s.error = Some(format!("打开目录失败 · {e:#}"));
-                        cx.notify();
-                    }
-                }),
-            ));
+            controls = controls.child(
+                Button::new(SharedString::from(format!("gif-dir-{}", self.id)))
+                    .compact()
+                    .label("打开目录")
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        let arg = format!("/select,\"{}\"", path.display());
+                        if let Err(e) =
+                            crate::actions::launcher::shell("explorer.exe", &arg, "", false)
+                        {
+                            s.error = Some(format!("打开目录失败 · {e:#}"));
+                            cx.notify();
+                        }
+                    })),
+            );
         }
         panel
             .child(controls)
@@ -288,6 +319,13 @@ impl Settings {
         win: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.gesture_gif = None;
+        if let Some(player) = self.gif_modal_player.clone() {
+            player.update(cx, |player, cx| {
+                player.source = None;
+                player.reset(win, cx);
+            });
+        }
         if self.player.read(cx).source.is_none() {
             return;
         }
@@ -298,25 +336,54 @@ impl Settings {
         });
     }
 
+    pub(in crate::settings) fn close_gesture_gif(
+        &mut self,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.gesture_gif = None;
+        if let Some(player) = self.gif_modal_player.clone() {
+            player.update(cx, |player, cx| {
+                player.source = None;
+                player.reset(win, cx);
+            });
+        }
+        cx.notify();
+    }
+
     pub fn gif_panel(
         &mut self,
         source: Option<Source>,
         win: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.gif_panel_for(self.player.clone(), "gif", source, win, cx)
+    }
+
+    pub(in crate::settings) fn gif_panel_for(
+        &mut self,
+        player: Entity<gif_player::Player>,
+        id_prefix: &'static str,
+        source: Option<Source>,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let available = source.as_ref().is_some_and(|s| s.points.len() >= 2);
-        self.player
-            .update(cx, |player, cx| player.select(source, win, cx));
-        let export = Button::new("gif-export")
-            .compact()
-            .primary()
-            .disabled(!available || self.exporting)
-            .label(if self.exporting {
-                "正在导出…"
-            } else {
-                "导出 GIF"
-            })
-            .on_click(cx.listener(|s, _, win, cx| s.export_clip(win, cx)));
+        player.update(cx, |player, cx| player.select(source, win, cx));
+        let export_player = player.clone();
+        let export =
+            Button::new(SharedString::from(format!("{id_prefix}-export")))
+                .compact()
+                .primary()
+                .disabled(!available || self.exporting)
+                .label(if self.exporting {
+                    "正在导出…"
+                } else {
+                    "导出 GIF"
+                })
+                .on_click(cx.listener(move |s, _, win, cx| {
+                    s.export_clip_from(export_player.clone(), win, cx)
+                }));
         col()
             .gap_2()
             .child(
@@ -325,10 +392,15 @@ impl Settings {
                     .child(heading("手势预览"))
                     .child(export),
             )
-            .child(self.player.clone())
+            .child(player)
     }
-    fn export_clip(&mut self, win: &mut Window, cx: &mut Context<Self>) {
-        let Some(source) = self.player.read(cx).source.clone() else {
+    fn export_clip_from(
+        &mut self,
+        player: Entity<gif_player::Player>,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = player.read(cx).source.clone() else {
             return;
         };
         if self.exporting {
@@ -357,7 +429,7 @@ impl Settings {
                     Ok(clip) => {
                         let (path, _) = clip.file.as_ref().unwrap();
                         s.toast(format!("GIF 已导出 · {}", path.display()));
-                        s.player.update(cx, |player, cx| {
+                        player.update(cx, |player, cx| {
                             if player.source.as_ref() == Some(&source) {
                                 player.reset(win, cx);
                                 player.clip = Some(clip);

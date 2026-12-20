@@ -177,31 +177,17 @@ pub fn selected_text(owner: HWND, target: HWND) -> Result<String> {
 pub fn clipboard_text(owner: HWND) -> Result<String> {
     Clipboard::open(owner)?.text()
 }
+pub fn copy_text(owner: HWND, text: &str) -> Result<()> {
+    Clipboard::open(owner)?.write_text(text).map(drop)
+}
+
 pub fn paste(owner: HWND, target: HWND, text: &str) -> Result<()> {
     if text.len() <= 128 && !text.contains(['\r', '\n', '\t']) {
         return input_sim::unicode(target, text);
     }
     let _guard = InternalGuard::enter();
     let clipboard = Clipboard::open(owner)?;
-    let backup = clipboard.snapshot()?;
-    let units: Vec<_> = text.encode_utf16().chain([0]).collect();
-    let data = unsafe { GlobalAlloc(GMEM_MOVEABLE, units.len() * 2)? };
-    let mut format = Format {
-        id: CF_UNICODETEXT.0 as u32,
-        data: HANDLE(data.0),
-    };
-    unsafe {
-        let dst = GlobalLock(data).cast::<u16>();
-        ensure!(!dst.is_null(), "剪贴板分配失败");
-        dst.copy_from_nonoverlapping(units.as_ptr(), units.len());
-        let _ = GlobalUnlock(data);
-        EmptyClipboard()?;
-        if let Err(e) = SetClipboardData(format.id, Some(format.data)) {
-            clipboard.restore(backup)?;
-            return Err(e.into());
-        }
-        format.data = HANDLE::default();
-    }
+    let backup = clipboard.write_text(text)?;
     drop(clipboard);
     let written = sequence();
     let sent = input_sim::chord(target, "Ctrl+V");
@@ -211,6 +197,31 @@ pub fn paste(owner: HWND, target: HWND, text: &str) -> Result<()> {
         clipboard.restore(backup)?;
     }
     sent
+}
+
+impl Clipboard {
+    fn write_text(&self, text: &str) -> Result<Vec<Format>> {
+        let backup = self.snapshot()?;
+        let units: Vec<_> = text.encode_utf16().chain([0]).collect();
+        let data = unsafe { GlobalAlloc(GMEM_MOVEABLE, units.len() * 2)? };
+        let mut format = Format {
+            id: CF_UNICODETEXT.0 as u32,
+            data: HANDLE(data.0),
+        };
+        unsafe {
+            let dst = GlobalLock(data).cast::<u16>();
+            ensure!(!dst.is_null(), "剪贴板分配失败");
+            dst.copy_from_nonoverlapping(units.as_ptr(), units.len());
+            let _ = GlobalUnlock(data);
+            EmptyClipboard()?;
+            if let Err(e) = SetClipboardData(format.id, Some(format.data)) {
+                self.restore(backup)?;
+                return Err(e.into());
+            }
+            format.data = HANDLE::default();
+        }
+        Ok(backup)
+    }
 }
 fn encode(s: &str) -> String {
     let mut result = String::new();

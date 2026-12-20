@@ -8,12 +8,12 @@ use windows::Win32::{
     System::Memory::*,
 };
 
-pub(super) struct FontFile {
+pub(crate) struct FontFile {
     view: MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
 }
 impl FontFile {
-    fn open(path: PathBuf) -> Result<Self> {
+    pub(crate) fn open(path: PathBuf) -> Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len() as usize;
         ensure!(len > 0 && len <= isize::MAX as usize, "无效字体大小");
@@ -32,7 +32,7 @@ impl FontFile {
             Ok(Self { view, len })
         }
     }
-    pub(super) fn load_system() -> Result<Self> {
+    pub(crate) fn load_system() -> Result<Self> {
         let dir = PathBuf::from(std::env::var_os("WINDIR").context("WINDIR")?).join("Fonts");
         for name in [
             "msyh.ttc",
@@ -50,7 +50,7 @@ impl FontFile {
         }
         bail!("未找到可用的系统中文字体")
     }
-    pub(super) fn face(&self) -> Result<FontRef<'_>> {
+    pub(crate) fn face(&self) -> Result<FontRef<'_>> {
         let data = unsafe { std::slice::from_raw_parts(self.view.Value.cast::<u8>(), self.len) };
         Ok(FontRef::try_from_slice_and_index(data, 0)?)
     }
@@ -94,68 +94,237 @@ pub fn pick_random_color(seed: u64) -> Color {
     Color::from_rgba8(c[0], c[1], c[2], 255)
 }
 
-pub fn render_trace_styled(
-    points: &[[f32; 2]],
-    width: u32,
-    height: u32,
-    color: Color,
-    stroke_width: f32,
-    arrow: bool,
-) -> Option<Pixmap> {
-    let mut pix = Pixmap::new(width, height)?;
-    if points.len() < 2 {
-        return Some(pix);
+/// Catmull-Rom 平滑：保留原始拐点同时消除折线锯齿；长轨迹先抽稀以限制每帧顶点数。
+pub(crate) fn smooth_trace(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    if points.len() < 3 {
+        return points.to_vec();
     }
-    let mut path = PathBuilder::new();
-    path.move_to(points[0][0], points[0][1]);
-    for p in &points[1..] {
-        path.line_to(p[0], p[1]);
-    }
-    let built = path.finish()?;
-    let mut halo = Paint {
-        anti_alias: true,
-        ..Default::default()
+    let sampled;
+    let src = if points.len() > 320 {
+        let stride = points.len().div_ceil(320);
+        sampled = {
+            let mut out: Vec<[f32; 2]> = points.iter().step_by(stride).copied().collect();
+            if out.last() != points.last() {
+                out.push(*points.last().unwrap());
+            }
+            out
+        };
+        &sampled[..]
+    } else {
+        points
     };
-    halo.set_color_rgba8(10, 14, 24, 115);
-    pix.stroke_path(
-        &built,
-        &halo,
-        &Stroke {
-            width: stroke_width + 2.6,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Default::default()
-        },
-        Transform::identity(),
-        None,
-    );
+    let n = src.len();
+    let mut out = Vec::with_capacity(n * 5);
+    for i in 0..n - 1 {
+        let p0 = src[i.saturating_sub(1)];
+        let p1 = src[i];
+        let p2 = src[i + 1];
+        let p3 = src[(i + 2).min(n - 1)];
+        let seg = (p2[0] - p1[0]).hypot(p2[1] - p1[1]);
+        let steps = if seg > 26.0 { 7 } else { 5 };
+        for s in 0..steps {
+            let t = s as f32 / steps as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let mut q = [0.0f32; 2];
+            for k in 0..2 {
+                q[k] = 0.5
+                    * (2.0 * p1[k]
+                        + (-p0[k] + p2[k]) * t
+                        + (2.0 * p0[k] - 5.0 * p1[k] + 4.0 * p2[k] - p3[k]) * t2
+                        + (-p0[k] + 3.0 * p1[k] - 3.0 * p2[k] + p3[k]) * t3);
+            }
+            out.push(q);
+        }
+    }
+    out.push(src[n - 1]);
+    out
+}
+
+fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
+    (b[0] - a[0]).hypot(b[1] - a[1])
+}
+
+fn brush_widths(pts: &[[f32; 2]], base: f32) -> Vec<f32> {
+    let n = pts.len();
+    if n < 2 {
+        return vec![base; n];
+    }
+    let mut spans = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = pts[i.saturating_sub(2)];
+        let b = pts[(i + 2).min(n - 1)];
+        let span = dist(a, b) / 4.0;
+        spans.push(span);
+    }
+    let mut sorted = spans.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = sorted[n / 2].max(0.05);
+    let mut widths = vec![base; n];
+    for i in 0..n {
+        let a = pts[i.saturating_sub(2)];
+        let b = pts[i];
+        let c = pts[(i + 2).min(n - 1)];
+        let (d1x, d1y) = (b[0] - a[0], b[1] - a[1]);
+        let (d2x, d2y) = (c[0] - b[0], c[1] - b[1]);
+        let l1 = d1x.hypot(d1y).max(1e-4);
+        let l2 = d2x.hypot(d2y).max(1e-4);
+        let dot = ((d1x * d2x + d1y * d2y) / (l1 * l2)).clamp(-1.0, 1.0);
+        let turn = (1.0 - dot).clamp(0.0, 1.0);
+        let fast = ((spans[i] / median - 1.0) / 1.8).clamp(0.0, 1.0);
+        let along = i as f32 / (n - 1) as f32;
+        let tail_taper = 0.30 + 0.70 * (along / 0.08).min(1.0);
+        let tip_taper = 0.40 + 0.60 * ((1.0 - along) / 0.10).min(1.0);
+        let tip_speed = if along > 0.85 { 1.0 - 0.35 * fast } else { 1.0 };
+        widths[i] = base * (1.0 - 0.30 * fast + 0.26 * turn) * tail_taper * tip_taper * tip_speed;
+    }
+    widths
+}
+
+fn ribbon_path(pts: &[[f32; 2]], widths: &[f32]) -> Option<Path> {
+    let n = pts.len();
+    if n < 2 || widths.len() != n {
+        return None;
+    }
+    let mut left = Vec::with_capacity(n);
+    let mut right = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = pts[i.saturating_sub(1)];
+        let next = pts[(i + 1).min(n - 1)];
+        let (dx, dy) = (next[0] - prev[0], next[1] - prev[1]);
+        let len = dx.hypot(dy).max(1e-4);
+        let (nx, ny) = (-dy / len, dx / len);
+        let hw = (widths[i] * 0.5).max(0.2);
+        left.push([pts[i][0] + nx * hw, pts[i][1] + ny * hw]);
+        right.push([pts[i][0] - nx * hw, pts[i][1] - ny * hw]);
+    }
+    let mut p = PathBuilder::new();
+    p.move_to(left[0][0], left[0][1]);
+    for q in &left[1..] {
+        p.line_to(q[0], q[1]);
+    }
+    for q in right.iter().rev() {
+        p.line_to(q[0], q[1]);
+    }
+    p.close();
+    p.finish()
+}
+
+fn tail_cut(pts: &[[f32; 2]], fraction: f32) -> [f32; 2] {
+    let total: f32 = pts.windows(2).map(|w| dist(w[0], w[1])).sum();
+    if total <= 1e-4 {
+        return pts[0];
+    }
+    let target = total * fraction;
+    let mut acc = 0.0;
+    for w in pts.windows(2) {
+        let d = dist(w[0], w[1]);
+        if acc + d >= target {
+            let t = ((target - acc) / d.max(1e-4)).clamp(0.0, 1.0);
+            return [
+                w[0][0] + (w[1][0] - w[0][0]) * t,
+                w[0][1] + (w[1][1] - w[0][1]) * t,
+            ];
+        }
+        acc += d;
+    }
+    *pts.last().unwrap()
+}
+
+fn brush_paint(pts: &[[f32; 2]], rgb: (u8, u8, u8), alpha: f32, fade_tail: bool) -> Paint<'_> {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut paint = Paint {
         anti_alias: true,
         ..Default::default()
     };
-    paint.set_color(color);
-    pix.stroke_path(
-        &built,
-        &paint,
-        &Stroke {
-            width: stroke_width,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Default::default()
-        },
-        Transform::identity(),
-        None,
-    );
+    if fade_tail && pts.len() >= 3 {
+        let cut = tail_cut(pts, 0.30);
+        let stops = vec![
+            GradientStop::new(0.0, Color::from_rgba8(rgb.0, rgb.1, rgb.2, 0)),
+            GradientStop::new(
+                0.38,
+                Color::from_rgba8(rgb.0, rgb.1, rgb.2, (a as f32 * 0.45) as u8),
+            ),
+            GradientStop::new(1.0, Color::from_rgba8(rgb.0, rgb.1, rgb.2, a)),
+        ];
+        if let Some(shader) = LinearGradient::new(
+            Point::from_xy(pts[0][0], pts[0][1]),
+            Point::from_xy(cut[0], cut[1]),
+            stops,
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            paint.shader = shader;
+            return paint;
+        }
+    }
+    paint.set_color_rgba8(rgb.0, rgb.1, rgb.2, a);
+    paint
+}
+
+/// 共享笔锋绘制：平滑样条 + 速度/拐弯感应宽度 + 尾部渐隐 + 深色微外描边。
+/// gif_export 与实时浮层复用同一实现，保证演示与真机手感一致。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_brush(
+    pix: &mut Pixmap,
+    points: &[[f32; 2]],
+    color: Color,
+    alpha: f32,
+    base_width: f32,
+    halo: bool,
+    fade_tail: bool,
+    arrow: bool,
+) {
+    if points.len() < 2 || alpha <= 0.0 {
+        return;
+    }
+    let pts = smooth_trace(points);
+    let widths = brush_widths(&pts, base_width);
+    let cu = color.to_color_u8();
+    let rgb = (cu.red(), cu.green(), cu.blue());
+    let body = brush_paint(&pts, rgb, alpha, fade_tail);
+    let halo_paint = brush_paint(&pts, (10, 14, 24), alpha * (115.0 / 255.0), fade_tail);
+    if halo {
+        let halo_widths: Vec<f32> = widths.iter().map(|w| w + 2.6).collect();
+        if let Some(path) = ribbon_path(&pts, &halo_widths) {
+            pix.fill_path(
+                &path,
+                &halo_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+        let tip = *pts.last().unwrap();
+        if let Some(cap) =
+            PathBuilder::from_circle(tip[0], tip[1], widths[widths.len() - 1] * 0.5 + 1.3)
+        {
+            pix.fill_path(
+                &cap,
+                &halo_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+    if let Some(path) = ribbon_path(&pts, &widths) {
+        pix.fill_path(&path, &body, FillRule::Winding, Transform::identity(), None);
+    }
+    let tip = *pts.last().unwrap();
+    if let Some(cap) = PathBuilder::from_circle(tip[0], tip[1], widths[widths.len() - 1] * 0.5) {
+        pix.fill_path(&cap, &body, FillRule::Winding, Transform::identity(), None);
+    }
     if arrow {
-        let tip = points[points.len() - 1];
-        if let Some(prev) = points
+        let prev = pts
             .iter()
             .rev()
             .skip(1)
-            .find(|p| (tip[0] - p[0]).hypot(tip[1] - p[1]) >= 4.0)
-        {
+            .find(|p| dist(**p, tip) >= 4.0)
+            .copied();
+        if let Some(prev) = prev {
             let angle = (tip[1] - prev[1]).atan2(tip[0] - prev[0]);
-            let len = (stroke_width * 3.6).clamp(11.0, 26.0);
+            let len = (base_width * 3.6).clamp(11.0, 26.0);
             let spread = 28.0f32.to_radians();
             let mut head = PathBuilder::new();
             head.move_to(
@@ -168,23 +337,35 @@ pub fn render_trace_styled(
                 tip[1] - len * (angle + spread).sin(),
             );
             if let Some(head_path) = head.finish() {
-                pix.stroke_path(
-                    &head_path,
-                    &halo,
-                    &Stroke {
-                        width: stroke_width + 2.2,
-                        line_cap: LineCap::Round,
-                        line_join: LineJoin::Round,
-                        ..Default::default()
-                    },
-                    Transform::identity(),
-                    None,
+                if halo {
+                    pix.stroke_path(
+                        &head_path,
+                        &halo_paint,
+                        &Stroke {
+                            width: base_width + 2.2,
+                            line_cap: LineCap::Round,
+                            line_join: LineJoin::Round,
+                            ..Default::default()
+                        },
+                        Transform::identity(),
+                        None,
+                    );
+                }
+                let mut solid = Paint {
+                    anti_alias: true,
+                    ..Default::default()
+                };
+                solid.set_color_rgba8(
+                    rgb.0,
+                    rgb.1,
+                    rgb.2,
+                    (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
                 );
                 pix.stroke_path(
                     &head_path,
-                    &paint,
+                    &solid,
                     &Stroke {
-                        width: stroke_width,
+                        width: base_width,
                         line_cap: LineCap::Round,
                         line_join: LineJoin::Round,
                         ..Default::default()
@@ -195,10 +376,34 @@ pub fn render_trace_styled(
             }
         }
     }
+}
+
+pub fn render_trace_styled(
+    points: &[[f32; 2]],
+    width: u32,
+    height: u32,
+    color: Color,
+    stroke_width: f32,
+    arrow: bool,
+) -> Option<Pixmap> {
+    let mut pix = Pixmap::new(width, height)?;
+    if points.len() < 2 {
+        return Some(pix);
+    }
+    paint_brush(
+        &mut pix,
+        points,
+        color,
+        color.alpha(),
+        stroke_width,
+        true,
+        true,
+        arrow,
+    );
     Some(pix)
 }
 
-fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+pub(crate) fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     let r = r.min(w / 2.0).min(h / 2.0);
     let k = r * 0.552_284_8;
     let mut p = PathBuilder::new();
@@ -215,7 +420,7 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     p.finish()
 }
 
-fn draw_centered_text(
+pub(crate) fn draw_centered_text(
     face: &FontRef<'_>,
     pix: &mut Pixmap,
     text: &str,
@@ -280,6 +485,12 @@ pub struct HudSpec<'a> {
     pub accent: Color,
     pub matched: bool,
     pub font_size: f32,
+    /// 当前划动方向（弧度）；存在时在胶囊左侧绘制方向箭头。
+    pub direction: Option<f32>,
+    pub cancelled: bool,
+    /// 光标屏幕坐标；用于把胶囊贴靠在光标旁并限制在显示器安全区内。
+    pub cursor: Option<POINT>,
+    pub opacity: f32,
 }
 
 pub fn render_hud_offscreen(spec: &HudSpec<'_>, unit: f32) -> Result<Pixmap> {
@@ -288,17 +499,77 @@ pub fn render_hud_offscreen(spec: &HudSpec<'_>, unit: f32) -> Result<Pixmap> {
     render_hud_with_face(&face, spec, unit)
 }
 
+fn approx_text_width(text: &str, px: f32) -> f32 {
+    text.chars()
+        .map(|ch| {
+            if ch.is_ascii() {
+                if ch == ' ' { 0.32 } else { 0.58 }
+            } else {
+                1.0
+            }
+        })
+        .sum::<f32>()
+        * px
+}
+
+fn draw_direction_arrow(
+    pix: &mut Pixmap,
+    center: (f32, f32),
+    angle: f32,
+    size: f32,
+    color: Color,
+    width: f32,
+) {
+    let (cx, cy) = center;
+    let (ux, uy) = (angle.cos() * size, angle.sin() * size);
+    let (px, py) = (-uy, ux);
+    let tip = (cx + ux, cy + uy);
+    let back_l = (cx - ux * 0.75 + px * 0.72, cy - uy * 0.75 + py * 0.72);
+    let back_r = (cx - ux * 0.75 - px * 0.72, cy - uy * 0.75 - py * 0.72);
+    let mut path = PathBuilder::new();
+    path.move_to(back_l.0, back_l.1);
+    path.line_to(tip.0, tip.1);
+    path.line_to(back_r.0, back_r.1);
+    if let Some(path) = path.finish() {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        paint.set_color(color);
+        pix.stroke_path(
+            &path,
+            &paint,
+            &Stroke {
+                width,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Default::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
 fn render_hud_with_face(face: &FontRef<'_>, spec: &HudSpec<'_>, unit: f32) -> Result<Pixmap> {
     let title_px = spec.font_size.clamp(14.0, 40.0) * unit;
     let sub_px = (spec.font_size * 0.58).clamp(11.0, 20.0) * unit;
     let pad = 12.0 * unit;
-    let pill_h = if spec.subtitle.is_some() {
+    let two_line = spec.subtitle.is_some();
+    let pill_h = if two_line {
         title_px + sub_px + 26.0 * unit
     } else {
-        title_px + 24.0 * unit
+        title_px + 22.0 * unit
     };
-    let approx_chars = spec.title.chars().count().clamp(6, 24) as f32;
-    let pill_w = (approx_chars * title_px * 0.85 + 56.0 * unit).clamp(180.0 * unit, 440.0 * unit);
+    let has_arrow = !two_line && spec.direction.is_some();
+    let arrow_w = if has_arrow { 30.0 * unit } else { 0.0 };
+    let pill_w = if two_line {
+        let approx_chars = spec.title.chars().count().clamp(6, 24) as f32;
+        (approx_chars * title_px * 0.85 + 56.0 * unit).clamp(180.0 * unit, 440.0 * unit)
+    } else {
+        let text_w = approx_text_width(spec.title, title_px);
+        (arrow_w + text_w + 34.0 * unit).clamp(96.0 * unit, 460.0 * unit)
+    };
     let w = (pill_w + pad * 2.0).ceil() as u32;
     let h = (pill_h + pad * 2.0).ceil() as u32;
     let mut pix = Pixmap::new(w, h).context("手势提示画布")?;
@@ -306,7 +577,7 @@ fn render_hud_with_face(face: &FontRef<'_>, spec: &HudSpec<'_>, unit: f32) -> Re
         anti_alias: true,
         ..Default::default()
     };
-    if let Some(shadow) = rounded_rect(pad, pad + 3.0 * unit, pill_w, pill_h, 14.0 * unit) {
+    if let Some(shadow) = rounded_rect(pad, pad + 3.0 * unit, pill_w, pill_h, pill_h / 2.0) {
         paint.set_color_rgba8(0, 0, 0, 95);
         pix.fill_path(
             &shadow,
@@ -316,28 +587,70 @@ fn render_hud_with_face(face: &FontRef<'_>, spec: &HudSpec<'_>, unit: f32) -> Re
             None,
         );
     }
-    if let Some(bg) = rounded_rect(pad, pad, pill_w, pill_h, 14.0 * unit) {
-        paint.set_color_rgba8(20, 24, 34, 232);
-        pix.fill_path(&bg, &paint, FillRule::Winding, Transform::identity(), None);
-        if spec.matched {
-            let c = spec.accent.to_color_u8();
-            paint.set_color_rgba8(c.red(), c.green(), c.blue(), 220);
+    if let Some(bg) = rounded_rect(pad, pad, pill_w, pill_h, pill_h / 2.0) {
+        if spec.cancelled {
+            paint.set_color_rgba8(52, 57, 68, 228);
+        } else if spec.matched {
+            paint.set_color_rgba8(20, 24, 34, 236);
         } else {
-            paint.set_color_rgba8(148, 163, 184, 120);
+            paint.set_color_rgba8(26, 31, 42, 220);
         }
-        pix.stroke_path(
-            &bg,
-            &paint,
-            &Stroke {
-                width: 1.5 * unit,
-                ..Default::default()
-            },
-            Transform::identity(),
-            None,
-        );
+        pix.fill_path(&bg, &paint, FillRule::Winding, Transform::identity(), None);
+        if spec.cancelled {
+            paint.set_color_rgba8(148, 163, 184, 170);
+            pix.stroke_path(
+                &bg,
+                &paint,
+                &Stroke {
+                    width: 1.4 * unit,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        } else if spec.matched {
+            let c = spec.accent.to_color_u8();
+            // 命中规则时主题色描边高亮锁定，外圈加一层柔和光晕。
+            paint.set_color_rgba8(c.red(), c.green(), c.blue(), 55);
+            pix.stroke_path(
+                &bg,
+                &paint,
+                &Stroke {
+                    width: 5.0 * unit,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+            paint.set_color_rgba8(c.red(), c.green(), c.blue(), 235);
+            pix.stroke_path(
+                &bg,
+                &paint,
+                &Stroke {
+                    width: 2.0 * unit,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        } else {
+            paint.set_color_rgba8(148, 163, 184, 130);
+            pix.stroke_path(
+                &bg,
+                &paint,
+                &Stroke {
+                    width: 1.4 * unit,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
     }
     let cx = w as f32 / 2.0;
-    let text_color = if spec.matched {
+    let text_color = if spec.cancelled {
+        Color::from_rgba8(203, 213, 225, 255)
+    } else if spec.matched {
         Color::from_rgba8(248, 250, 252, 255)
     } else {
         Color::from_rgba8(186, 198, 218, 255)
@@ -351,7 +664,9 @@ fn render_hud_with_face(face: &FontRef<'_>, spec: &HudSpec<'_>, unit: f32) -> Re
             (title_px, pill_w - 28.0 * unit),
             text_color,
         );
-        let sub_color = if spec.matched {
+        let sub_color = if spec.cancelled {
+            Color::from_rgba8(148, 163, 184, 255)
+        } else if spec.matched {
             spec.accent
         } else {
             Color::from_rgba8(148, 163, 184, 255)
@@ -365,12 +680,62 @@ fn render_hud_with_face(face: &FontRef<'_>, spec: &HudSpec<'_>, unit: f32) -> Re
             sub_color,
         );
     } else {
+        let cy = pad + pill_h / 2.0;
+        let mut text_start = pad + 17.0 * unit;
+        if let Some(angle) = spec.direction {
+            let ac = spec.accent.to_color_u8();
+            let arrow_color = if spec.cancelled {
+                Color::from_rgba8(148, 163, 184, 255)
+            } else if spec.matched {
+                spec.accent
+            } else {
+                Color::from_rgba8(148, 163, 184, 255)
+            };
+            draw_direction_arrow(
+                &mut pix,
+                (pad + 24.0 * unit, cy),
+                angle,
+                6.4 * unit,
+                arrow_color,
+                2.1 * unit,
+            );
+            let divider_x = pad + 39.0 * unit;
+            let mut divider = PathBuilder::new();
+            divider.move_to(divider_x, cy - 8.0 * unit);
+            divider.line_to(divider_x, cy + 8.0 * unit);
+            if let Some(d) = divider.finish() {
+                let mut dp = Paint {
+                    anti_alias: true,
+                    ..Default::default()
+                };
+                if spec.cancelled {
+                    dp.set_color_rgba8(148, 163, 184, 110);
+                } else if spec.matched {
+                    dp.set_color_rgba8(ac.red(), ac.green(), ac.blue(), 130);
+                } else {
+                    dp.set_color_rgba8(148, 163, 184, 95);
+                }
+                pix.stroke_path(
+                    &d,
+                    &dp,
+                    &Stroke {
+                        width: 1.0 * unit,
+                        ..Default::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+            text_start = divider_x + 10.0 * unit;
+        }
+        let text_end = pad + pill_w - 17.0 * unit;
+        let text_cx = (text_start + text_end) / 2.0;
         draw_centered_text(
             face,
             &mut pix,
             spec.title,
-            (cx, pad + pill_h * 0.5),
-            (title_px, pill_w - 28.0 * unit),
+            (text_cx, cy),
+            (title_px, (text_end - text_start).max(20.0 * unit)),
             text_color,
         );
     }
@@ -379,22 +744,24 @@ fn render_hud_with_face(face: &FontRef<'_>, spec: &HudSpec<'_>, unit: f32) -> Re
 
 pub struct GestureOverlay {
     trace: Overlay,
-    hud: Overlay,
-    font: Option<FontFile>,
+    hud: HudOverlay,
 }
 
 impl GestureOverlay {
     pub fn new() -> Result<Self> {
         Ok(Self {
             trace: Overlay::new(true)?,
-            hud: Overlay::new(true)?,
-            font: None,
+            hud: HudOverlay::new()?,
         })
     }
 
     pub fn hide(&self) {
         self.trace.hide();
-        self.hud.hide();
+        self.hud.window.hide();
+    }
+
+    pub fn hide_trace(&self) {
+        self.trace.hide();
     }
 
     pub fn draw_trace(
@@ -428,16 +795,177 @@ impl GestureOverlay {
     }
 
     pub fn draw_hud(&mut self, monitor: RECT, dpi: u32, spec: &HudSpec<'_>) -> Result<()> {
+        self.hud.draw(monitor, dpi, spec)
+    }
+}
+
+pub(crate) struct HudOverlay {
+    window: Overlay,
+    font: Option<FontFile>,
+}
+
+impl HudOverlay {
+    pub(crate) fn new() -> Result<Self> {
+        Ok(Self {
+            window: Overlay::new(true)?,
+            font: None,
+        })
+    }
+
+    pub(crate) fn draw(&mut self, monitor: RECT, dpi: u32, spec: &HudSpec<'_>) -> Result<()> {
         if self.font.is_none() {
             self.font = Some(FontFile::load_system()?);
         }
         let face = self.font.as_ref().unwrap().face()?;
-        let unit = (dpi as f32 / 96.0).max(1.0);
+        let unit = hud_scale(monitor, dpi)?;
         let pix = render_hud_with_face(&face, spec, unit)?;
-        let x = monitor.left + ((monitor.right - monitor.left) - pix.width() as i32) / 2;
-        let offset = (140.0 * unit).round() as i32;
-        let y = (monitor.bottom - offset - pix.height() as i32)
-            .clamp(monitor.top + 24, monitor.bottom - pix.height() as i32 - 24);
-        self.hud.show(&pix, x, y, 255)
+        let pos = match spec.cursor {
+            Some(cursor) => hud_origin_near(
+                monitor,
+                pix.width() as i32,
+                pix.height() as i32,
+                unit,
+                cursor,
+            ),
+            None => hud_origin(monitor, pix.width() as i32, pix.height() as i32, unit),
+        };
+        let alpha = (spec.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        self.window.show(&pix, pos.x, pos.y, alpha)
+    }
+}
+
+fn hud_scale(monitor: RECT, dpi: u32) -> Result<f32> {
+    let width = monitor.right.saturating_sub(monitor.left);
+    let height = monitor.bottom.saturating_sub(monitor.top);
+    ensure!(width > 0 && height > 0, "提示窗的目标显示区域无效");
+    // The widest two-line HUD is 440 × 86 logical pixels plus 12 pixels of padding per side.
+    Ok((dpi as f32 / 96.0)
+        .max(1.0)
+        .min(width as f32 / 464.0)
+        .min(height as f32 / 110.0))
+}
+
+fn hud_origin(monitor: RECT, width: i32, height: i32, unit: f32) -> POINT {
+    let free_x = monitor
+        .right
+        .saturating_sub(monitor.left)
+        .saturating_sub(width)
+        .max(0);
+    let free_y = monitor
+        .bottom
+        .saturating_sub(monitor.top)
+        .saturating_sub(height)
+        .max(0);
+    let y = free_y - (140.0 * unit).round() as i32;
+    let margin = 24.min(free_y / 2);
+    POINT {
+        x: monitor.left + free_x / 2,
+        y: monitor.top + y.clamp(margin, free_y - margin),
+    }
+}
+
+fn hud_origin_near(monitor: RECT, width: i32, height: i32, unit: f32, cursor: POINT) -> POINT {
+    let margin = (8.0 * unit).round() as i32;
+    let dx = (18.0 * unit).round() as i32;
+    let dy = (22.0 * unit).round() as i32;
+    let free_x = monitor
+        .right
+        .saturating_sub(monitor.left)
+        .saturating_sub(width)
+        .max(0);
+    let free_y = monitor
+        .bottom
+        .saturating_sub(monitor.top)
+        .saturating_sub(height)
+        .max(0);
+    let mut x = cursor.x + dx;
+    if x + width > monitor.right - margin {
+        x = cursor.x - dx - width;
+    }
+    let mut y = cursor.y + dy;
+    if y + height > monitor.bottom - margin {
+        y = cursor.y - dy - height;
+    }
+    let min_x = margin.min(free_x);
+    let min_y = margin.min(free_y);
+    POINT {
+        x: monitor.left + (x - monitor.left).clamp(min_x, (free_x - min_x).max(min_x)),
+        y: monitor.top + (y - monitor.top).clamp(min_y, (free_y - min_y).max(min_y)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_positions_on_a_negative_coordinate_high_dpi_screen() -> Result<()> {
+        let monitor = RECT {
+            left: -1920,
+            top: -1080,
+            right: 0,
+            bottom: 0,
+        };
+        let unit = hud_scale(monitor, 192)?;
+        assert_eq!(unit, 2.0);
+        let bottom = hud_origin(monitor, 520, 140, unit);
+        assert_eq!(bottom, POINT { x: -1220, y: -420 });
+        Ok(())
+    }
+
+    #[test]
+    fn hud_fits_a_small_scaled_screen_with_no_margin() -> Result<()> {
+        let monitor = RECT {
+            left: 900,
+            top: -110,
+            right: 1364,
+            bottom: 0,
+        };
+        let unit = hud_scale(monitor, 384)?;
+        assert_eq!(unit, 1.0);
+        let pos = hud_origin(monitor, 464, 110, unit);
+        assert_eq!(pos, POINT { x: 900, y: -110 });
+        assert!(hud_scale(RECT::default(), 96).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_hud_clamps_inside_negative_and_tiny_monitors() {
+        let monitor = RECT {
+            left: -1920,
+            top: -1080,
+            right: 0,
+            bottom: 0,
+        };
+        let near = hud_origin_near(monitor, 240, 70, 1.5, POINT { x: -4, y: -4 });
+        assert!(near.x >= monitor.left + 12 && near.x + 240 <= monitor.right - 12);
+        assert!(near.y >= monitor.top + 12 && near.y + 70 <= monitor.bottom - 12);
+        let tiny = RECT {
+            left: 900,
+            top: -110,
+            right: 1364,
+            bottom: 0,
+        };
+        let pos = hud_origin_near(tiny, 464, 110, 1.0, POINT { x: 1000, y: -40 });
+        assert_eq!(pos, POINT { x: 900, y: -110 });
+    }
+
+    #[test]
+    fn semantic_hud_renders_single_line_capsule() -> Result<()> {
+        let spec = HudSpec {
+            title: "关闭标签",
+            subtitle: None,
+            accent: Color::from_rgba8(59, 130, 246, 255),
+            matched: true,
+            font_size: 22.,
+            direction: Some(-1.2),
+            cancelled: false,
+            cursor: None,
+            opacity: 1.0,
+        };
+        let pix = render_hud_offscreen(&spec, 1.5)?;
+        assert!(pix.width() < 800 && pix.height() < 160);
+        assert!(pix.pixels().iter().any(|pixel| pixel.alpha() > 200));
+        Ok(())
     }
 }

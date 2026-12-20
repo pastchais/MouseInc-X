@@ -100,6 +100,10 @@ pub fn run() -> Result<()> {
             accent: tiny_skia::Color::from_rgba8(59, 130, 246, 255),
             matched: true,
             font_size: 22.,
+            direction: None,
+            cancelled: false,
+            cursor: None,
+            opacity: 1.0,
         },
         1.5,
     )?;
@@ -123,8 +127,8 @@ pub fn run() -> Result<()> {
     unsafe {
         let _ = DestroyIcon(tray_icon);
     }
-    let nav = Navigation::new(copy.radial.pages);
-    for scale in [1., 1.5, 2.] {
+    let nav = Navigation::new(copy.radial.pages.clone());
+    for scale in [1., 1.25, 1.5, 2.] {
         let scene = renderer.build(&PageKey::new(&nav, scale, pal))?;
         let mut pix = scene.rest_frame.clone();
         let rest_start = std::time::Instant::now();
@@ -152,7 +156,7 @@ pub fn run() -> Result<()> {
         );
         ensure!(pix.width() == (340. * scale) as u32, "画布尺寸");
         for i in 0..6 {
-            let (y, x) = radial::layout::angle(i).sin_cos();
+            let (y, x) = radial::layout::angle(i, 6).sin_cos();
             ensure!(
                 pix.pixel(
                     ((170. + x * 80.) * scale) as u32,
@@ -163,7 +167,37 @@ pub fn run() -> Result<()> {
             );
         }
     }
-    println!("[OK] radial 6 sectors 100%/150%/200% offscreen");
+    println!("[OK] radial 6 sectors 100%/125%/150%/200% offscreen");
+    for sectors in [4u8, 8] {
+        let mut pages = copy.radial.pages.clone();
+        let page = &mut pages[0];
+        page.sectors = sectors;
+        page.items.truncate(usize::from(sectors));
+        while page.items.len() < usize::from(sectors) {
+            let index = page.items.len();
+            page.items.push(config::item(
+                &format!("动作 {index}"),
+                config::Action::SendKeys {
+                    keys: "Ctrl+C".into(),
+                },
+            ));
+        }
+        let nav = Navigation::new(pages);
+        let scene = renderer.build(&PageKey::new(&nav, 1.25, pal))?;
+        let pix = &scene.rest_frame;
+        for i in 0..usize::from(sectors) {
+            let (y, x) = radial::layout::angle(i, usize::from(sectors)).sin_cos();
+            ensure!(
+                pix.pixel(
+                    ((170. + x * 80.) * 1.25) as u32,
+                    ((170. + y * 80.) * 1.25) as u32
+                )
+                .is_some_and(|p| p.alpha() > 200),
+                "{sectors} 扇区 {i} 为空"
+            );
+        }
+    }
+    println!("[OK] radial 4/6/8 sectors at 100%/125%/150%/200% DPI offscreen");
     let icon = radial::icons::extract("explorer.exe")?;
     ensure!(
         icon.pixels().iter().any(|p| p.alpha() > 0),
@@ -193,7 +227,12 @@ pub fn run() -> Result<()> {
         radial.disable()?;
     }
     let mut hotkeys = Hotkeys::new(hwnd);
-    hotkeys.sync(false, &Config::default());
+    let test_config = Config::default();
+    hotkeys.sync(false, &test_config);
+    ensure!(hotkeys.conflicts().is_empty(), "全局热键自检失败");
+    hotkeys.disable();
+    radial.register("Ctrl+Alt+Shift+F24")?;
+    radial.disable()?;
     let mut clip = ClipboardHistory::new(hwnd);
     clip.enable(true)?;
     ensure!(clip.listening(), "剪贴板监听未启动");

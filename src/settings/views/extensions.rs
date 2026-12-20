@@ -9,39 +9,34 @@ impl Settings {
 
     pub fn extensions(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
         let (name_field, name) = self.new_name("扩展名称", win, cx);
-        let mut body = col()
-            .child(note(
-                "将一组动作添加到托盘右键菜单。点击扩展名称时按顺序执行。",
-                cx,
-            ))
-            .child(
-                row().child(div().w(px(240.)).child(name_field)).child(
-                    button(cx, "add-extension", "添加扩展", move |s| {
-                        ensure!(!name.is_empty(), "先填写扩展名称");
-                        ensure!(
-                            s.draft.extensions.len() < config::MAX_EXTENSIONS,
-                            "扩展数量已达上限"
-                        );
-                        let normalized = name.to_lowercase();
-                        ensure!(
-                            !s.draft
-                                .extensions
-                                .iter()
-                                .any(|ext| ext.name.trim().to_lowercase() == normalized),
-                            "扩展名称重复"
-                        );
-                        let index = s.draft.extensions.len();
-                        s.draft.extensions.push(config::Extension {
-                            name: name.clone(),
-                            enabled: false,
-                            actions: Vec::new(),
-                        });
-                        s.select_extension(index);
-                        Ok(())
-                    })
-                    .primary(),
-                ),
-            );
+        let mut body = col().child(
+            row().child(div().w(px(240.)).child(name_field)).child(
+                button(cx, "add-extension", "添加扩展", move |s| {
+                    ensure!(!name.is_empty(), "先填写扩展名称");
+                    ensure!(
+                        s.draft.extensions.len() < config::MAX_EXTENSIONS,
+                        "扩展数量已达上限"
+                    );
+                    let normalized = name.to_lowercase();
+                    ensure!(
+                        !s.draft
+                            .extensions
+                            .iter()
+                            .any(|ext| ext.name.trim().to_lowercase() == normalized),
+                        "扩展名称重复"
+                    );
+                    let index = s.draft.extensions.len();
+                    s.draft.extensions.push(config::Extension {
+                        name: name.clone(),
+                        enabled: false,
+                        actions: Vec::new(),
+                    });
+                    s.select_extension(index);
+                    Ok(())
+                })
+                .primary(),
+            ),
+        );
         let Some(current) = self.draft.extensions.get(self.extension).cloned() else {
             return body;
         };
@@ -94,7 +89,7 @@ impl Settings {
                     .child(danger_btn(
                         cx,
                         "remove-extension",
-                        "卸载扩展",
+                        "删除扩展",
                         move |s| {
                             s.draft.extensions.remove(i);
                             s.select_extension(i.min(s.draft.extensions.len().saturating_sub(1)));

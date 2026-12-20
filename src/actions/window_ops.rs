@@ -8,6 +8,8 @@ use windows::{
     core::BOOL,
 };
 
+pub(crate) mod layout;
+
 unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
     unsafe {
         (*(data.0 as *mut Vec<HMONITOR>)).push(m);
@@ -119,6 +121,12 @@ pub fn run(hwnd: HWND, op: WindowOp) -> Result<()> {
                 false,
             )?,
             WindowOp::MoveToNextMonitor => move_next(hwnd)?,
+            WindowOp::LeftHalf
+            | WindowOp::RightHalf
+            | WindowOp::Center
+            | WindowOp::RestoreLayout => {
+                layout::apply(hwnd, op)?;
+            }
             WindowOp::CycleOpacity => opacity(hwnd, style)?,
         }
     }

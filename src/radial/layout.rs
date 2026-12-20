@@ -1,7 +1,8 @@
-use crate::config::{Mode, Page};
+use crate::config::{Action, DynamicMenuKind, Mode, Page, RadialItem};
 pub const INNER: f32 = 36.;
 pub const OUTER: f32 = 140.;
-pub const EXPAND: f32 = 7.;
+/// 连续底盘外缘；花瓣固定嵌在 OUTER 内，不随选中状态改变半径。
+pub const CHASSIS: f32 = 145.;
 pub const HALF: f32 = 170.;
 pub const GAP: f32 = 2.6;
 
@@ -25,19 +26,29 @@ impl Wheel {
     }
 }
 
-pub fn angle(i: usize) -> f32 {
-    (i as f32 * 60. - 90.).to_radians()
+pub fn page_sectors(page: &Page) -> usize {
+    match page.sectors {
+        4 => 4,
+        8 => 8,
+        _ => 6,
+    }
 }
-pub fn hit(dx: f32, dy: f32, flick: bool) -> Option<usize> {
+
+pub fn angle(i: usize, sectors: usize) -> f32 {
+    (i as f32 * 360. / sectors as f32 - 90.).to_radians()
+}
+
+pub fn hit(dx: f32, dy: f32, flick: bool, sectors: usize) -> Option<usize> {
     let radius = dx.hypot(dy);
-    if radius <= INNER || (!flick && radius > OUTER + EXPAND) {
+    if radius <= INNER || (!flick && radius > OUTER) {
         return None;
     }
-    let degrees = (dy.atan2(dx).to_degrees() + 120.).rem_euclid(360.);
-    if !flick && (degrees % 60. - 30.).abs() > 30. - GAP / 2. {
+    let step = 360. / sectors as f32;
+    let degrees = (dy.atan2(dx).to_degrees() + 90. + step / 2.).rem_euclid(360.);
+    if !flick && (degrees % step - step / 2.).abs() > step / 2. - GAP / 2. {
         return None;
     }
-    Some((degrees / 60.) as usize % 6)
+    Some((degrees / step) as usize % sectors)
 }
 pub fn clamp(pos: i32, low: i32, high: i32, scale: f32) -> i32 {
     let margin = ((HALF + 12.) * scale).ceil() as i32;
@@ -46,6 +57,39 @@ pub fn clamp(pos: i32, low: i32, high: i32, scale: f32) -> i32 {
     }
     pos.clamp(low + margin, high - margin)
 }
+
+pub fn item_summary(item: &RadialItem) -> String {
+    match item {
+        RadialItem::Window { .. } => "切换窗口".into(),
+        RadialItem::SubMenu { .. } => "子圆盘".into(),
+        RadialItem::DynamicSubMenu { kind, .. } => match kind {
+            DynamicMenuKind::ActiveWindows => "活跃窗口".into(),
+            DynamicMenuKind::ModuleToggles => "模块开关".into(),
+            DynamicMenuKind::ClipboardHistory => "剪贴板历史".into(),
+        },
+        RadialItem::Action { action, .. } => match action {
+            Action::SendKeys { keys } => keys.clone(),
+            Action::SystemVolume { op } => op.label().into(),
+            Action::LaunchOrSwitch { path, .. } => std::path::Path::new(path)
+                .file_stem()
+                .map(|n| format!("启动 {}", n.to_string_lossy()))
+                .unwrap_or_else(|| "启动程序".into()),
+            Action::OpenUrl { url } if url.contains("%selection%") => "划词搜索".into(),
+            Action::OpenUrl { .. } => "打开链接".into(),
+            Action::PasteSnippet { .. } => "粘贴片段".into(),
+            Action::WindowOp { op } => op.label().into(),
+            Action::ToggleModule { module } => format!("切换 {}", module.label()),
+            Action::RunCommand { .. } => "运行命令".into(),
+            Action::Internal { command } => command.label().into(),
+            Action::PostMessage { .. } => "发送消息".into(),
+            Action::LegacyUnsupported { .. } => "旧版动作".into(),
+            Action::Sequence { steps } => format!("{} 步动作", steps.len()),
+            Action::Delay { ms } => format!("等待 {ms}ms"),
+            Action::Switch { .. } => "切换窗口".into(),
+        },
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Release {
     Tap,
@@ -107,19 +151,23 @@ mod tests {
         assert_eq!(wheel.push(-240, 3, true), -2);
     }
     #[test]
-    fn six_angles_and_infinite_radius() {
-        for i in 0..6 {
-            let (y, x) = angle(i).sin_cos();
-            assert_eq!(hit(x * 100000., y * 100000., true), Some(i));
+    fn sector_angles_and_infinite_radius_cover_4_6_8() {
+        for sectors in [4, 6, 8] {
+            for i in 0..sectors {
+                let (y, x) = angle(i, sectors).sin_cos();
+                assert_eq!(hit(x * 100000., y * 100000., true, sectors), Some(i));
+                assert_eq!(hit(x * 80., y * 80., false, sectors), Some(i));
+            }
         }
-        assert_eq!(hit(0., -37., true), Some(0));
-        assert_eq!(hit(100., 0., true), Some(2));
+        assert_eq!(hit(0., -37., true, 6), Some(0));
+        assert_eq!(hit(100., 0., true, 6), Some(2));
+        assert_eq!(hit(100., 0., false, 4), Some(1));
     }
     #[test]
     fn center_and_blank_cancel() {
-        assert_eq!(hit(36., 0., true), None);
-        assert_eq!(hit(0., 200., false), None);
-        assert_eq!(hit(90., 0., false), None);
+        assert_eq!(hit(36., 0., true, 6), None);
+        assert_eq!(hit(0., 200., false, 6), None);
+        assert_eq!(hit(90., 0., false, 6), None);
     }
     #[test]
     fn negative_monitor_and_dpi() {

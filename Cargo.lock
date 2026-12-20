@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "MouseInc-X"
-version = "0.8.0"
+version = "0.14.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -19,6 +19,7 @@ dependencies = [
  "tiny-skia",
  "url",
  "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

@@ -1,11 +1,12 @@
 use super::*;
 use crate::config::{Action, GestureAppGroup, GestureRule};
+use crate::gesture::trigger::{self, Button as GestureButton, Trigger};
 use crate::gesture::{edit, resolver};
 use crate::settings::gesture_canvas::Trial;
 use crate::settings::gif_player::Source;
 use std::collections::BTreeMap;
 
-fn thumbnail(points: &[[f32; 2]], cx: &App) -> Div {
+pub(super) fn thumbnail(points: &[[f32; 2]], cx: &App) -> Div {
     let mut tile = div()
         .size(px(32.))
         .flex_shrink_0()
@@ -59,9 +60,162 @@ fn thumbnail(points: &[[f32; 2]], cx: &App) -> Div {
 }
 
 impl Settings {
+    fn trigger_editor(&self, scope: usize, cx: &Context<Self>) -> Div {
+        let gesture = &self.draft.gesture;
+        let target = scope
+            .checked_sub(1)
+            .map(|i| gesture.app_groups[i].name.clone());
+        let mut editor = col().gap_2().child(
+            row()
+                .flex_wrap()
+                .child(heading("手势触发键"))
+                .child(div().flex_1())
+                .child(button(
+                    cx,
+                    "gesture-add-trigger",
+                    "添加组合",
+                    move |s| {
+                        let gestures = &mut s.draft.gesture;
+                        for mask in 0..=15 {
+                            for button in [
+                                GestureButton::Right,
+                                GestureButton::X1,
+                                GestureButton::X2,
+                                GestureButton::Middle,
+                            ] {
+                                if !gestures
+                                    .triggers
+                                    .iter()
+                                    .any(|t| t.button == button && t.modifiers == mask)
+                                {
+                                    gestures.triggers.push(Trigger {
+                                        enabled: false,
+                                        button,
+                                        modifiers: mask,
+                                        group: target.clone(),
+                                    });
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        bail!("所有按键组合均已配置")
+                    },
+                )),
+        );
+        for (index, binding) in gesture.triggers.iter().enumerate() {
+            let mut buttons = segment_group(cx);
+            for (mouse, text) in [
+                (GestureButton::Right, "右键"),
+                (GestureButton::Middle, "中键"),
+                (GestureButton::X1, "X1"),
+                (GestureButton::X2, "X2"),
+            ] {
+                buttons = buttons.child(segment(
+                    cx,
+                    format!("trigger-{index}-{mouse:?}"),
+                    text,
+                    binding.button == mouse,
+                    move |s| {
+                        let gesture = &mut s.draft.gesture;
+                        let previous = gesture.triggers[index].button;
+                        gesture.triggers[index].button = mouse;
+                        if let Err(error) = gesture.validate_triggers() {
+                            gesture.triggers[index].button = previous;
+                            return Err(error);
+                        }
+                        Ok(())
+                    },
+                ));
+            }
+            let mut entry = row()
+                .flex_wrap()
+                .child(toggle(
+                    cx,
+                    format!("trigger-enabled-{index}"),
+                    binding.enabled,
+                    move |s, value| {
+                        s.draft.gesture.triggers[index].enabled = value;
+                    },
+                ))
+                .child(buttons);
+            for (flag, label) in [
+                (trigger::CTRL, "Ctrl"),
+                (trigger::SHIFT, "Shift"),
+                (trigger::ALT, "Alt"),
+                (trigger::WIN, "Win"),
+            ] {
+                entry = entry.child(pill_chip(
+                    cx,
+                    format!("trigger-{index}-mod-{flag}"),
+                    label,
+                    binding.modifiers & flag != 0,
+                    move |s| {
+                        let gesture = &mut s.draft.gesture;
+                        gesture.triggers[index].modifiers ^= flag;
+                        if let Err(error) = gesture.validate_triggers() {
+                            gesture.triggers[index].modifiers ^= flag;
+                            return Err(error);
+                        }
+                        Ok(())
+                    },
+                ));
+            }
+            let mut assignment = row().flex_wrap().child(note("使用", cx)).child(pill_chip(
+                cx,
+                format!("trigger-auto-{index}"),
+                "按应用切换",
+                binding.group.is_none(),
+                move |s| {
+                    s.draft.gesture.triggers[index].group = None;
+                    Ok(())
+                },
+            ));
+            for (group_index, group) in gesture.app_groups.iter().enumerate() {
+                let name = group.name.clone();
+                assignment = assignment.child(pill_chip(
+                    cx,
+                    format!("trigger-{index}-group-{group_index}"),
+                    name.clone(),
+                    binding.group.as_ref() == Some(&name),
+                    move |s| {
+                        s.draft.gesture.triggers[index].group = Some(name.clone());
+                        Ok(())
+                    },
+                ));
+            }
+            editor = editor.child(
+                col()
+                    .gap_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(entry.child(div().flex_1()).child(link_btn(
+                        cx,
+                        format!("trigger-remove-{index}"),
+                        "删除组合",
+                        move |s| {
+                            s.draft.gesture.triggers.remove(index);
+                            Ok(())
+                        },
+                    )))
+                    .child(assignment),
+            );
+            if binding.enabled
+                && binding.button == GestureButton::Right
+                && binding.modifiers & trigger::ALT != 0
+                && self.draft.window_enhance.alt_resize
+                && self.draft.needs_listener(ModuleId::WindowEnhance)
+            {
+                editor = editor.child(note("与窗口增强的 Alt + 右键缩放冲突", cx));
+            }
+        }
+        editor
+    }
+
     fn import_gestures(&mut self, path: &std::path::Path) -> Result<()> {
         let (gesture, report) = config::legacy_import::import(path)?;
         self.draft.gesture = gesture;
+        self.draft.gesture_packs.clear();
         self.open_gesture_rule(0, None);
         self.toast(format!(
             "已导入 {} 个模板和 {} 条规则，{} 条动作待适配",
@@ -145,6 +299,88 @@ impl Settings {
     fn preview_rule(&mut self, sign: &str, name: &str) {
         self.gesture_preview = Some((sign.to_owned(), name.to_owned()));
         self.recording_preview = false;
+    }
+    fn open_gif_preview(&mut self, sign: &str, name: &str, cx: &mut Context<Self>) {
+        self.gesture_gif = Some((sign.to_owned(), name.to_owned()));
+        self.preview_rule(sign, name);
+        cx.notify();
+    }
+    fn gif_thumb(
+        &self,
+        key: String,
+        sign: &str,
+        name: &str,
+        points: &[[f32; 2]],
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let sign = sign.to_owned();
+        let name = name.to_owned();
+        div()
+            .id(SharedString::from(format!("gif-thumb-{key}")))
+            .cursor_pointer()
+            .rounded_md()
+            .child(thumbnail(points, cx))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                cx.stop_propagation();
+                s.open_gif_preview(&sign, &name, cx);
+            }))
+    }
+    pub(in crate::settings) fn gif_modal(
+        &mut self,
+        sign: String,
+        name: String,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if self.gif_modal_player.is_none() {
+            self.gif_modal_player = Some(cx.new(|_| gif_player::Player::new()));
+        }
+        let player = self.gif_modal_player.clone().unwrap();
+        let source = Some(Source {
+            sign: sign.clone(),
+            label: name.clone(),
+            points: self.template_points(&sign).to_vec(),
+            theme: self.draft.theme.clone(),
+        });
+        let panel = self.gif_panel_for(player, "gif-modal", source, win, cx);
+        let title = if name.is_empty() {
+            sign.clone()
+        } else {
+            format!("{sign} · {name}")
+        };
+        let close = Button::new("gif-modal-close")
+            .compact()
+            .label("关闭")
+            .on_click(cx.listener(|s, _, win, cx| s.close_gesture_gif(win, cx)));
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x090e164d))
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(72.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _: &MouseDownEvent, win, cx| s.close_gesture_gif(win, cx)),
+            )
+            .child(
+                card(cx)
+                    .w(px(326.))
+                    .gap_2()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+                    )
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(heading(title).min_w_0().truncate())
+                            .child(close),
+                    )
+                    .child(panel),
+            )
     }
     fn template_points(&self, sign: &str) -> &[[f32; 2]] {
         self.draft
@@ -231,7 +467,13 @@ impl Settings {
             .flex_shrink_0()
             .cursor_pointer()
             .hover(move |d| d.bg(hover_bg))
-            .child(thumbnail(self.template_points(sign), cx))
+            .child(self.gif_thumb(
+                format!("preview-{sign}"),
+                sign,
+                name,
+                self.template_points(sign),
+                cx,
+            ))
             .child(kbd(sign.to_string(), cx))
             .child(name.to_owned())
             .on_hover(cx.listener(move |s, on, _, cx| {
@@ -255,14 +497,39 @@ impl Settings {
         let mut header = card(cx).gap_2();
         let mut top_bar = row()
             .flex_wrap()
-            .child(module_switch(
-                cx,
-                ModuleId::MouseGesture,
-                gesture_enabled,
-                false,
-            ))
+            .child(module_switch(cx, ModuleId::MouseGesture, gesture_enabled))
             .child(heading("全局启用"))
             .child(div().flex_1())
+            .child(button(
+                cx,
+                "gesture-trigger-options",
+                if self.gesture_advanced {
+                    "收起手势设置"
+                } else {
+                    "触发键与设置"
+                },
+                |s| {
+                    s.gesture_advanced = !s.gesture_advanced;
+                    Ok(())
+                },
+            ))
+            .child(button(cx, "gesture-packs", "从手势包添加", |s| {
+                let app = s
+                    .trial_app
+                    .clone()
+                    .or_else(|| {
+                        let index = s.gesture_scope?.checked_sub(1)?;
+                        s.draft
+                            .gesture
+                            .app_groups
+                            .get(index)?
+                            .match_apps
+                            .first()
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| s.app.clone());
+                s.open_scheme(&app)
+            }))
             .child(practice_button(cx, practice::Kind::Gesture(selected_scope)).primary());
         if let Some(builtin) = self.legacy.as_ref().cloned() {
             top_bar = top_bar.child(button(
@@ -290,6 +557,9 @@ impl Settings {
                 }));
         }
         header = header.child(target);
+        if self.gesture_advanced {
+            header = header.child(self.trigger_editor(selected_scope, cx));
+        }
         if self.legacy_running && self.draft.needs_listener(ModuleId::MouseGesture) {
             header = header.child(
                 div()
@@ -378,6 +648,12 @@ impl Settings {
                         .child(rename)
                         .child(button(cx, "rename-group", "重命名", move |s| {
                             edit::check_group_name(&s.draft.gesture, Some(gidx), &next_name)?;
+                            let previous = &s.draft.gesture.app_groups[gidx].name;
+                            for trigger in &mut s.draft.gesture.triggers {
+                                if trigger.group.as_ref() == Some(previous) {
+                                    trigger.group = Some(next_name.clone());
+                                }
+                            }
                             s.draft.gesture.app_groups[gidx].name = next_name.clone();
                             s.controls.inputs.remove("新的应用组名称");
                             Ok(())
@@ -401,9 +677,7 @@ impl Settings {
                     },
                 )));
             let mut apps = row().flex_wrap();
-            if group.match_apps.is_empty() {
-                apps = apps.child(note("添加进程后，组内规则才会生效", cx));
-            }
+
             for (ai, app_name) in group.match_apps.iter().enumerate() {
                 let label = match resolver::blocked_reason(&self.draft, app_name) {
                     Some(reason) => format!("{app_name} · {reason} ×"),
@@ -424,6 +698,15 @@ impl Settings {
                 "delete-gesture-group",
                 format!("删除组及 {} 条规则", group.rules.len()),
                 move |s| {
+                    let name = &s.draft.gesture.app_groups[gidx].name;
+                    ensure!(
+                        !s.draft
+                            .gesture
+                            .triggers
+                            .iter()
+                            .any(|trigger| trigger.group.as_ref() == Some(name)),
+                        "请先在触发键设置中解除「{name}」的绑定"
+                    );
                     s.draft.gesture.app_groups.remove(gidx);
                     s.choose_scope(0);
                     Ok(())
@@ -559,7 +842,13 @@ impl Settings {
                                     .flex_1()
                                     .min_w_0()
                                     .cursor_pointer()
-                                    .child(thumbnail(self.template_points(&rule.sign), cx))
+                                    .child(self.gif_thumb(
+                                        format!("rule-{selected_scope}-{index}"),
+                                        &rule.sign,
+                                        &rule.name,
+                                        self.template_points(&rule.sign),
+                                        cx,
+                                    ))
                                     .child(
                                         div()
                                             .flex_1()
@@ -584,14 +873,14 @@ impl Settings {
                                                             .child(rule.name.clone()),
                                                     ),
                                             )
-                                            .child(meta),
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |state, _, _, cx| {
-                                            state.choose_rule(Some(index));
-                                            cx.notify();
-                                        }),
+                                            .child(meta)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |state, _, _, cx| {
+                                                    state.choose_rule(Some(index));
+                                                    cx.notify();
+                                                }),
+                                            ),
                                     ),
                             )
                             .child(self.gesture_switch(selected_scope, index, cx))
@@ -623,7 +912,7 @@ impl Settings {
             let inherited: Vec<_> = effective
                 .iter()
                 .filter(|(sign, r)| {
-                    r.source == "全局"
+                    r.scope == 0
                         && (filter.is_empty()
                             || sign.to_lowercase().contains(&filter)
                             || r.rule.name.to_lowercase().contains(&filter))
@@ -663,7 +952,7 @@ impl Settings {
         }
 
         if scope_rules.is_empty() && effective.is_empty() {
-            rows = rows.child(note("从下方模板绑定动作，或新增规则", cx));
+            rows = rows.child(note("暂无规则", cx));
         }
         rows = rows.child(
             row()
@@ -702,7 +991,13 @@ impl Settings {
                             .when(self.gesture_template == Some(index), |d| {
                                 d.bg(cx.theme().sidebar_accent)
                             })
-                            .child(thumbnail(&template.points, cx))
+                            .child(self.gif_thumb(
+                                format!("tpl-{index}"),
+                                &template.sign,
+                                "",
+                                &template.points,
+                                cx,
+                            ))
                             .child(template.sign.clone())
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.choose_template(Some(index));
@@ -910,10 +1205,10 @@ impl Settings {
                     );
                 }
             } else {
-                right = right.child(note("选择要编辑的规则", cx));
+                right = right.child(note("选择规则", cx));
             }
         } else {
-            right = right.child(note("选择规则或为模板绑定动作", cx));
+            right = right.child(note("选择规则", cx));
         }
         right = right.child(
             self.gif_panel(source, win, cx)
@@ -998,7 +1293,7 @@ impl Settings {
                     row()
                         .flex_wrap()
                         .gap_3()
-                        .child(note("灵敏度（0–100）", cx))
+                        .child(note("灵敏度", cx))
                         .child(div().w(px(76.)).child(self.input(
                             "手势灵敏度",
                             g.sensitive.to_string(),

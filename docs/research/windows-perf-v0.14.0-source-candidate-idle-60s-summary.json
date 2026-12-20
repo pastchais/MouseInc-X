@@ -1,0 +1,20 @@
+{
+  "logicalProcessors": 16.0,
+  "samples": 60,
+  "coreCpu": {
+    "n": 59,
+    "avg": 0.0,
+    "p95": 0.0,
+    "max": 0.0
+  },
+  "uiCpu": {
+    "n": 59,
+    "avg": 0.203,
+    "p95": 0.665,
+    "max": 1.777
+  },
+  "corePrivateMB": "2.99–3.13",
+  "uiPrivateMB": "111.79–118.77",
+  "coreWorkingMB": "16.78–17.06",
+  "uiWorkingMB": "96.62–113.55"
+}

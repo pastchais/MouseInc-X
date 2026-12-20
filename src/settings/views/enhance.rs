@@ -1,17 +1,43 @@
 use super::*;
 use crate::{
     actions::hotkey_parse,
-    config::{Action, EdgeBinding, HotkeyRule},
+    config::{Action, EdgeBinding, HotkeyRule, VolumeOp},
 };
+
+fn legacy_volume_triplet(edge: &EdgeBinding) -> bool {
+    [
+        (&edge.up_actions, VolumeOp::Up),
+        (&edge.down_actions, VolumeOp::Down),
+        (&edge.press_actions, VolumeOp::ToggleMute),
+    ]
+    .into_iter()
+    .all(|(actions, op)| {
+        matches!(actions.as_slice(), [Action::SendKeys { keys }] if VolumeOp::from_legacy_key(keys) == Some(op))
+    })
+}
+
+#[::core::prelude::v1::test]
+fn volume_migration_keeps_custom_bindings() {
+    let send = |keys: &str| vec![Action::SendKeys { keys: keys.into() }];
+    let mut edge = EdgeBinding {
+        up_actions: send("VolumeUp"),
+        down_actions: send("volumeDOWN"),
+        press_actions: send("VolumeMute"),
+        ..EdgeBinding::default()
+    };
+    assert!(legacy_volume_triplet(&edge));
+    edge.press_actions.push(Action::Delay { ms: 50 });
+    assert!(!legacy_volume_triplet(&edge));
+    edge.press_actions = send("Ctrl+VolumeMute");
+    assert!(!legacy_volume_triplet(&edge));
+}
 
 impl Settings {
     pub fn enhance(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
         if !search::page_available(&self.draft, 5, Some(self.enhance_tab)) {
-            let Some(first) = search::ENHANCEMENTS
-                .iter()
-                .position(|&id| self.draft.installed(id))
+            let Some(first) = search::enhancement_modules().position(|id| self.draft.installed(id))
             else {
-                return self.overview(cx);
+                return self.overview(win, cx);
             };
             self.select_enhancement(first);
         }
@@ -21,7 +47,7 @@ impl Settings {
             .border_b_1()
             .border_color(cx.theme().border)
             .pb_1();
-        for (i, id) in search::ENHANCEMENTS.into_iter().enumerate() {
+        for (i, id) in search::enhancement_modules().enumerate() {
             if !self.draft.installed(id) {
                 continue;
             }
@@ -102,7 +128,7 @@ impl Settings {
                 .justify_between()
                 .child(
                     row()
-                        .child(module_switch(cx, ModuleId::Hotkeys, on, false))
+                        .child(module_switch(cx, ModuleId::Hotkeys, on))
                         .child(heading("全局热键")),
                 )
                 .child(
@@ -268,6 +294,51 @@ impl Settings {
             .child(row().items_start().gap_3().child(left).child(right))
     }
 
+    pub(super) fn volume_controls(&self, cx: &Context<Self>) -> Div {
+        let volume = self.draft.wheel_edge.volume;
+        let mut steps = segment_group(cx);
+        for step in [1, 2, 5] {
+            steps = steps.child(segment(
+                cx,
+                format!("volume-step-{step}"),
+                format!("{step}%"),
+                volume.step_percent == step,
+                move |s| {
+                    s.draft.wheel_edge.volume.step_percent = step;
+                    Ok(())
+                },
+            ));
+        }
+        col()
+            .gap_2()
+            .child(row().flex_wrap().child(heading("音量调节")))
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(row().child(note("每格", cx)).child(steps))
+                    .child(
+                        row()
+                            .child(toggle(cx, "vol-sound", volume.preview_sound, |s, v| {
+                                s.draft.wheel_edge.volume.preview_sound = v;
+                            }))
+                            .child("启用试听"),
+                    )
+                    .child(
+                        row()
+                            .child(toggle(cx, "vol-osd", volume.show_osd, |s, v| {
+                                s.draft.wheel_edge.volume.show_osd = v;
+                            }))
+                            .child("百分比浮层"),
+                    )
+                    .child(button(cx, "volume-preview", "试听一次", |s| {
+                        let percent = crate::actions::volume::preview_once()?;
+                        s.toast(format!("默认输出音量 {percent}%"));
+                        Ok(())
+                    })),
+            )
+    }
+
     fn tab_wheel_edge(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
         let on = self.draft.modules[&ModuleId::WheelEdge];
         let we = self.draft.wheel_edge.clone();
@@ -277,7 +348,7 @@ impl Settings {
                 .justify_between()
                 .child(
                     row()
-                        .child(module_switch(cx, ModuleId::WheelEdge, on, false))
+                        .child(module_switch(cx, ModuleId::WheelEdge, on))
                         .child(heading("屏幕边缘滚轮"))
                         .child(practice_button(cx, practice::Kind::WheelEdge)),
                 )
@@ -305,6 +376,37 @@ impl Settings {
                 ),
         );
 
+        let head = head.child(self.volume_controls(cx)).child(
+            row()
+                .flex_wrap()
+                .gap_3()
+                .child(
+                    row()
+                        .child(toggle(cx, "we-app-volume", we.app_volume, |s, v| {
+                            s.draft.wheel_edge.app_volume = v;
+                        }))
+                        .child("Ctrl + 边缘滚轮调前台应用音量"),
+                )
+                .child(
+                    row()
+                        .child(toggle(
+                            cx,
+                            "we-brightness",
+                            we.monitor_brightness,
+                            |s, v| {
+                                s.draft.wheel_edge.monitor_brightness = v;
+                            },
+                        ))
+                        .child("Shift + 边缘滚轮调亮度"),
+                )
+                .child(
+                    row()
+                        .child(toggle(cx, "we-taskbar", we.taskbar_switch, |s, v| {
+                            s.draft.wheel_edge.taskbar_switch = v;
+                        }))
+                        .child("任务栏滚轮切换窗口"),
+                ),
+        );
         let edges: [(&str, EdgeBinding); 4] = [
             ("左边缘", we.left),
             ("右边缘", we.right),
@@ -314,61 +416,109 @@ impl Settings {
         let idx = self.enhance_item.min(3);
         self.enhance_item = idx;
         let active = cx.theme().primary;
+        let border = cx.theme().border;
+        let hover = cx.theme().accent;
 
-        let mut left = card(cx).w(px(260.)).gap_2().child(heading("四条屏幕边缘"));
-        for (i, (side, binding)) in edges.iter().enumerate() {
-            let sel = idx == i;
-            left = left.child(
+        // 虚拟显示器映射图：左右上下四块感应区直接点击切换绑定，不再堆叠边缘列表。
+        let (map_w, map_h) = (300., 184.);
+        let (strip, side_w) = (36., 44.);
+        let slots = [
+            (0., 0., side_w, map_h, "左"),
+            (map_w - side_w, 0., side_w, map_h, "右"),
+            (side_w, 0., map_w - side_w * 2., strip, "上"),
+            (side_w, map_h - strip, map_w - side_w * 2., strip, "下"),
+        ];
+        let mut left = card(cx).w(px(352.)).gap_2().child(heading("屏幕边缘映射"));
+        let mut monitor = div()
+            .relative()
+            .w(px(map_w))
+            .h(px(map_h))
+            .rounded(px(14.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().muted)
+            .child(
                 div()
-                    .id(("edge-card", i))
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(if sel { active } else { cx.theme().border })
+                    .absolute()
+                    .left(px(side_w))
+                    .top(px(strip))
+                    .w(px(map_w - side_w * 2.))
+                    .h(px(map_h - strip * 2.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
                     .child(
-                        row()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .cursor_pointer()
-                                    .child(format!("{side} · {}", binding.name))
-                                    .child(note(
-                                        format!(
-                                            "上 {} / 下 {} / 按 {}",
-                                            binding.up_actions.len(),
-                                            binding.down_actions.len(),
-                                            binding.press_actions.len()
-                                        ),
-                                        cx,
-                                    ))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |s, _, _, cx| {
-                                            s.enhance_item = i;
-                                            s.enhance_slot = 0;
-                                            s.enhance_action = 0;
-                                            s.clear_controls();
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                            .child(toggle(
-                                cx,
-                                format!("edge-on-{i}"),
-                                binding.valid,
-                                move |s, v| match i {
-                                    0 => s.draft.wheel_edge.left.valid = v,
-                                    1 => s.draft.wheel_edge.right.valid = v,
-                                    2 => s.draft.wheel_edge.top.valid = v,
-                                    _ => s.draft.wheel_edge.bottom.valid = v,
-                                },
-                            )),
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{} · {}", edges[idx].0, edges[idx].1.name)),
+                    )
+                    .child(note(
+                        format!(
+                            "上 {} / 下 {} / 按 {}",
+                            edges[idx].1.up_actions.len(),
+                            edges[idx].1.down_actions.len(),
+                            edges[idx].1.press_actions.len()
+                        ),
+                        cx,
+                    )),
+            );
+        for (i, &(x, y, w, h, label)) in slots.iter().enumerate() {
+            let selected = idx == i;
+            let bound = edges[i].1.valid;
+            monitor = monitor.child(
+                div()
+                    .id(("edge-map", i))
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(w))
+                    .h(px(h))
+                    .cursor_pointer()
+                    .bg(if selected {
+                        active.opacity(0.22)
+                    } else {
+                        Hsla::transparent_black()
+                    })
+                    .hover(move |style| {
+                        style.bg(if selected { active.opacity(0.3) } else { hover })
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if selected {
+                        active
+                    } else {
+                        cx.theme().foreground
+                    })
+                    .child(label)
+                    .child(div().size(px(6.)).rounded_full().bg(if bound {
+                        active
+                    } else {
+                        border
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, _, _, cx| {
+                            s.enhance_item = i;
+                            s.enhance_slot = 0;
+                            s.enhance_action = 0;
+                            s.clear_controls();
+                            cx.notify();
+                        }),
                     ),
             );
         }
+        left = left.child(monitor);
 
         let current = edges[idx].1.clone();
+        let migrate = legacy_volume_triplet(&current);
         let slot = self.enhance_slot.min(2);
         self.enhance_slot = slot;
         let mut slot_tabs = segment_group(cx);
@@ -392,7 +542,22 @@ impl Settings {
             .flex_1()
             .min_w_0()
             .gap_2()
-            .child(heading(format!("编辑 {}", edges[idx].0)))
+            .child(
+                row()
+                    .justify_between()
+                    .child(heading(format!("编辑 {}", edges[idx].0)))
+                    .child(row().child(note("启用", cx)).child(toggle(
+                        cx,
+                        format!("edge-on-{idx}"),
+                        current.valid,
+                        move |s, v| match idx {
+                            0 => s.draft.wheel_edge.left.valid = v,
+                            1 => s.draft.wheel_edge.right.valid = v,
+                            2 => s.draft.wheel_edge.top.valid = v,
+                            _ => s.draft.wheel_edge.bottom.valid = v,
+                        },
+                    ))),
+            )
             .child(
                 self.input("边缘名称", current.name, win, cx, move |s, v| match idx {
                     0 => s.draft.wheel_edge.left.name = v,
@@ -400,8 +565,34 @@ impl Settings {
                     2 => s.draft.wheel_edge.top.name = v,
                     _ => s.draft.wheel_edge.bottom.name = v,
                 }),
-            )
-            .child(slot_tabs);
+            );
+        if migrate {
+            right = right.child(button(
+                cx,
+                "volume-switch-edge",
+                "切换此边缘的三个动作",
+                move |s| {
+                    let edge = match idx {
+                        0 => &mut s.draft.wheel_edge.left,
+                        1 => &mut s.draft.wheel_edge.right,
+                        2 => &mut s.draft.wheel_edge.top,
+                        _ => &mut s.draft.wheel_edge.bottom,
+                    };
+                    ensure!(
+                        legacy_volume_triplet(edge),
+                        "此边缘的动作已变化，请重新检查"
+                    );
+                    edge.up_actions = vec![Action::SystemVolume { op: VolumeOp::Up }];
+                    edge.down_actions = vec![Action::SystemVolume { op: VolumeOp::Down }];
+                    edge.press_actions = vec![Action::SystemVolume {
+                        op: VolumeOp::ToggleMute,
+                    }];
+                    s.clear_controls();
+                    Ok(())
+                },
+            ));
+        }
+        right = right.child(slot_tabs);
         right = self.append_action_list_editor(right, actions, win, cx, move |s| {
             let e = match idx {
                 0 => &mut s.draft.wheel_edge.left,
@@ -431,7 +622,7 @@ impl Settings {
                 .justify_between()
                 .child(
                     row()
-                        .child(module_switch(cx, ModuleId::HotCorner, on, false))
+                        .child(module_switch(cx, ModuleId::HotCorner, on))
                         .child(heading("屏幕触发角"))
                         .child(practice_button(cx, practice::Kind::HotCorner)),
                 )
@@ -484,66 +675,144 @@ impl Settings {
         let idx = self.enhance_item.min(3);
         self.enhance_item = idx;
         let active = cx.theme().primary;
+        let border = cx.theme().border;
+        let hover = cx.theme().accent;
 
-        let make_corner = |i: usize| {
+        // 虚拟显示器映射图：四角热点直接点击切换触发角绑定。
+        let (map_w, map_h) = (300., 184.);
+        let (hot_w, hot_h) = (122., 54.);
+        let slots = [
+            (8., 8.),
+            (map_w - hot_w - 8., 8.),
+            (8., map_h - hot_h - 8.),
+            (map_w - hot_w - 8., map_h - hot_h - 8.),
+        ];
+        let summary = corners[idx]
+            .1
+            .actions
+            .first()
+            .map(Self::action_summary)
+            .unwrap_or_else(|| "无动作".into());
+        let mut map = div()
+            .relative()
+            .w(px(map_w))
+            .h(px(map_h))
+            .rounded(px(14.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().muted)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .right(px(0.))
+                    .top(px(68.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(corners[idx].0),
+                    )
+                    .child(note(summary, cx)),
+            );
+        for (i, &(x, y)) in slots.iter().enumerate() {
             let (title, binding) = &corners[i];
-            let sel = idx == i;
-            let summary = binding
-                .actions
-                .first()
-                .map(Self::action_summary)
-                .unwrap_or_else(|| "无动作".into());
-            card(cx)
-                .flex_1()
-                .gap_1()
-                .p_3()
-                .border_color(if sel { active } else { cx.theme().border })
-                .child(
-                    row()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex_1()
-                                .cursor_pointer()
-                                .child(format!("{title} · {}", binding.name))
-                                .child(note(summary, cx))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |s, _, _, cx| {
-                                        s.enhance_item = i;
-                                        s.enhance_action = 0;
-                                        s.clear_controls();
-                                        cx.notify();
-                                    }),
-                                ),
-                        )
-                        .child(toggle(
-                            cx,
-                            format!("hc-on-{i}"),
-                            binding.valid,
-                            move |s, v| match i {
-                                0 => s.draft.hot_corner.top_left.valid = v,
-                                1 => s.draft.hot_corner.top_right.valid = v,
-                                2 => s.draft.hot_corner.bottom_left.valid = v,
-                                _ => s.draft.hot_corner.bottom_right.valid = v,
-                            },
-                        )),
-                )
-        };
-
-        let grid = col()
-            .flex_1()
-            .min_w_0()
-            .gap_3()
-            .child(note("防误触：需停留在角落达到指定毫秒后触发，且拖拽按键时自动抑制；离开角落 24dp 后重新就绪。", cx))
-            .child(row().gap_3().child(make_corner(0)).child(make_corner(1)))
-            .child(row().gap_3().child(make_corner(2)).child(make_corner(3)));
+            let selected = idx == i;
+            map = map.child(
+                div()
+                    .id(("corner-map", i))
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(hot_w))
+                    .h(px(hot_h))
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if selected { active } else { border })
+                    .bg(if selected {
+                        active.opacity(0.18)
+                    } else {
+                        Hsla::transparent_black()
+                    })
+                    .hover(move |style| {
+                        style.bg(if selected {
+                            active.opacity(0.26)
+                        } else {
+                            hover
+                        })
+                    })
+                    .cursor_pointer()
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if selected {
+                                        active
+                                    } else {
+                                        cx.theme().foreground
+                                    })
+                                    .child(*title),
+                            )
+                            .child(div().size(px(6.)).rounded_full().bg(if binding.valid {
+                                active
+                            } else {
+                                border
+                            })),
+                    )
+                    .child(
+                        div()
+                            .mt_1()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(binding.name.clone()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, _, _, cx| {
+                            s.enhance_item = i;
+                            s.enhance_action = 0;
+                            s.clear_controls();
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+        let grid = card(cx)
+            .w(px(352.))
+            .gap_2()
+            .child(heading("触发角映射"))
+            .child(map);
 
         let current = corners[idx].1.clone();
         let mut right = card(cx)
-            .w(px(360.))
+            .flex_1()
+            .min_w_0()
             .gap_2()
-            .child(heading(format!("编辑 {}", corners[idx].0)))
+            .child(
+                row()
+                    .justify_between()
+                    .child(heading(format!("编辑 {}", corners[idx].0)))
+                    .child(row().child(note("启用", cx)).child(toggle(
+                        cx,
+                        format!("hc-on-{idx}"),
+                        current.valid,
+                        move |s, v| match idx {
+                            0 => s.draft.hot_corner.top_left.valid = v,
+                            1 => s.draft.hot_corner.top_right.valid = v,
+                            2 => s.draft.hot_corner.bottom_left.valid = v,
+                            _ => s.draft.hot_corner.bottom_right.valid = v,
+                        },
+                    ))),
+            )
             .child(
                 self.input("触发角名称", current.name, win, cx, move |s, v| match idx {
                     0 => s.draft.hot_corner.top_left.name = v,
@@ -617,9 +886,9 @@ impl Settings {
                         .justify_between()
                         .child(
                             row()
-                                .child(module_switch(cx, ModuleId::WindowEnhance, on, false))
+                                .child(module_switch(cx, ModuleId::WindowEnhance, on))
                                 .child(heading("窗口与滚轮增强"))
-                                .child(practice_button(cx,practice::Kind::Window)),
+                                .child(practice_button(cx, practice::Kind::Window)),
                         )
                         .child(
                             row()
@@ -636,12 +905,7 @@ impl Settings {
                     .child(
                         row()
                             .justify_between()
-                            .child(
-                                col()
-                                    .gap_0()
-                                    .child("Alt + 左键任意处拖动窗口")
-                                    .child(note("按住 Alt 在窗口任意位置按下左键即可平滑移动窗口", cx)),
-                            )
+                            .child(col().gap_0().child("Alt + 左键任意处拖动窗口"))
                             .child(toggle(cx, "winenh-drag", we.alt_drag, |s, v| {
                                 s.draft.window_enhance.alt_drag = v;
                             })),
@@ -649,12 +913,7 @@ impl Settings {
                     .child(
                         row()
                             .justify_between()
-                            .child(
-                                col()
-                                    .gap_0()
-                                    .child("Alt + 右键任意处调整窗口大小")
-                                    .child(note("按住 Alt 在窗口四角象限按住右键即可自由缩放（优先于右键手势）", cx)),
-                            )
+                            .child(col().gap_0().child("Alt + 右键任意处调整窗口大小"))
                             .child(toggle(cx, "winenh-resize", we.alt_resize, |s, v| {
                                 s.draft.window_enhance.alt_resize = v;
                             })),
@@ -662,12 +921,7 @@ impl Settings {
                     .child(
                         row()
                             .justify_between()
-                            .child(
-                                col()
-                                    .gap_0()
-                                    .child("非激活窗口滚轮穿透")
-                                    .child(note("鼠标悬停在后台窗口上滚动时直接滚动该窗口，不抢夺当前焦点", cx)),
-                            )
+                            .child(col().gap_0().child("非激活窗口滚轮穿透"))
                             .child(toggle(cx, "winenh-through", we.wheel_through, |s, v| {
                                 s.draft.window_enhance.wheel_through = v;
                             })),
@@ -675,17 +929,13 @@ impl Settings {
                     .child(
                         row()
                             .justify_between()
-                            .child(
-                                col()
-                                    .gap_0()
-                                    .child("自然滚动方向（反转滚轮）")
-                                    .child(note("类似 macOS 触控板的滚动方向反转", cx)),
-                            )
+                            .child(col().gap_0().child("自然滚动方向（反转滚轮）"))
                             .child(toggle(cx, "winenh-nat", we.wheel_natural, |s, v| {
                                 s.draft.window_enhance.wheel_natural = v;
                             })),
                     ),
             )
+            .child(self.snap_settings(win, cx))
             .child(excl_card)
     }
 
@@ -695,22 +945,20 @@ impl Settings {
         let cb = self.draft.clipboard.clone();
         let (excl_in, excl_val) = self.new_name("隐私排除进程，如 KeePass.exe", win, cx);
 
-        let mut head = card(cx).gap_2().child(
+        let head = card(cx).gap_2().child(
             row()
                 .flex_wrap()
                 .justify_between()
                 .child(
                     row()
-                        .child(module_switch(cx, ModuleId::ClipboardTools, on, false))
+                        .child(module_switch(cx, ModuleId::ClipboardTools, on))
                         .child(heading("剪贴板历史"))
-                        .child(note(
-                            if running {
-                                format!("监听中 · 已缓存 {} 条", self.clipboard_items.len())
-                            } else {
-                                "关闭后清空历史".into()
-                            },
-                            cx,
-                        )),
+                        .when(running, |d| {
+                            d.child(note(
+                                format!("监听中 · {} 条", self.clipboard_items.len()),
+                                cx,
+                            ))
+                        }),
                 )
                 .child(
                     row()
@@ -726,13 +974,11 @@ impl Settings {
                         })),
                 ),
         );
-        head = head.child(note("历史仅保存在内存中，可从圆盘选择并粘贴。", cx));
-
         let mut settings_card = card(cx).gap_2().child(
             row()
                 .flex_wrap()
                 .gap_3()
-                .child(note("最大保留条数 (6~100)", cx))
+                .child(note("最大保留条数", cx))
                 .child(div().w(px(76.)).child(self.input(
                     "剪贴板条数",
                     cb.max_items.to_string(),
@@ -804,14 +1050,7 @@ impl Settings {
             self.clipboard_items.len()
         )));
         if self.clipboard_items.is_empty() {
-            history_card = history_card.child(note(
-                if running {
-                    "暂无记录，在任意应用复制文字后即可在此或灵控圆盘中看到"
-                } else {
-                    "请先开启上方「剪贴板历史」开关并保持常驻核心运行"
-                },
-                cx,
-            ));
+            history_card = history_card.child(note("暂无记录", cx));
         } else {
             for (i, text) in self.clipboard_items.iter().take(12).enumerate() {
                 let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -892,9 +1131,7 @@ impl Settings {
                     .child(bar)
                     .child(self.action_editor(actions[cur].clone(), win, cx));
         } else {
-            container = container
-                .child(bar)
-                .child(note("当前未配置动作，点击「+ 动作」添加", cx));
+            container = container.child(bar).child(note("未配置动作", cx));
         }
         container
     }

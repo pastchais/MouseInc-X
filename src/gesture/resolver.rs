@@ -8,56 +8,56 @@ use std::collections::BTreeMap;
 pub struct ResolvedRule {
     pub rule: GestureRule,
     pub source: String,
+    pub scope: usize,
+    pub index: usize,
     pub overridden: Vec<String>,
     pub same_scope_conflicts: Vec<String>,
 }
 
-fn push_scope_rules(out: &mut BTreeMap<String, ResolvedRule>, scope: &str, rules: &[GestureRule]) {
-    for rule in rules.iter().filter(|r| r.valid) {
+fn push_scope_rules(
+    out: &mut BTreeMap<String, ResolvedRule>,
+    scope: usize,
+    source: &str,
+    rules: &[GestureRule],
+) {
+    for (index, rule) in rules.iter().enumerate().filter(|(_, rule)| rule.valid) {
         match out.get_mut(&rule.sign) {
             None => {
                 out.insert(
                     rule.sign.clone(),
                     ResolvedRule {
                         rule: rule.clone(),
-                        source: scope.into(),
+                        source: source.into(),
+                        scope,
+                        index,
                         overridden: vec![],
                         same_scope_conflicts: vec![],
                     },
                 );
             }
-            Some(entry) if entry.source == scope => {
+            Some(entry) if entry.scope == scope => {
                 entry.same_scope_conflicts.push(rule.name.clone());
             }
             Some(entry) => {
-                entry.overridden.push(format!("{scope} · {}", rule.name));
+                entry.overridden.push(format!("{source} · {}", rule.name));
             }
         }
     }
 }
 
 pub fn blocked_reason(config: &Config, process: &str) -> Option<&'static str> {
-    let id = ModuleId::MouseGesture;
-    if config
-        .gesture
-        .excluded_apps
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case(process))
-    {
-        return Some("已排除");
-    }
-    if config.enabled_for(id, process) {
+    let policy = config.module_policy(ModuleId::MouseGesture, process);
+    if policy.effective {
         return None;
     }
-    if !config.installed(id) {
-        return Some("模块未安装");
+    match policy.source {
+        crate::config::ModulePolicySource::NotAdded => Some("模块未添加"),
+        crate::config::ModulePolicySource::UnknownProcess => Some("无法识别前台应用"),
+        crate::config::ModulePolicySource::ExclusionList => Some("已排除"),
+        crate::config::ModulePolicySource::ApplicationRule => Some("应用规则已禁用"),
+        crate::config::ModulePolicySource::GlobalDefault => Some("全局开关已关闭"),
+        crate::config::ModulePolicySource::ExternalIntegration => Some("非内置模块"),
     }
-    if crate::modules::context::policy(config, process)
-        .is_some_and(|p| p.modules.get(&id) == Some(&false))
-    {
-        return Some("应用规则已禁用");
-    }
-    Some("全局开关已关闭")
 }
 
 /// Resolve effective gesture rules for a runtime foreground process name.
@@ -65,42 +65,49 @@ pub fn blocked_reason(config: &Config, process: &str) -> Option<&'static str> {
 pub fn resolve(config: &Config, process: Option<&str>) -> BTreeMap<String, ResolvedRule> {
     let mut out = BTreeMap::new();
     let Some(name) = process.filter(|s| !s.is_empty()) else {
-        push_scope_rules(&mut out, "全局", &config.gesture.global_rules);
+        push_scope_rules(&mut out, 0, "全局", &config.gesture.global_rules);
         return out;
     };
     if blocked_reason(config, name).is_some() {
         return out;
     }
-    let groups: Vec<_> = config
-        .gesture
-        .app_groups
-        .iter()
-        .filter(|g| g.match_apps.iter().any(|a| a.eq_ignore_ascii_case(name)))
-        .collect();
-    for group in &groups {
-        push_scope_rules(&mut out, &group.name, &group.rules);
+    configured(config, name)
+}
+
+/// 编辑离线或停用的应用时，也按运行时的优先级展示绑定。
+pub fn configured(config: &Config, name: &str) -> BTreeMap<String, ResolvedRule> {
+    let mut out = BTreeMap::new();
+    let mut include_global = true;
+    for (index, group) in config.gesture.app_groups.iter().enumerate() {
+        if group
+            .match_apps
+            .iter()
+            .any(|app| app.eq_ignore_ascii_case(name))
+        {
+            include_global &= !group.ignore_global;
+            push_scope_rules(&mut out, index + 1, &group.name, &group.rules);
+        }
     }
-    if !groups.iter().any(|g| g.ignore_global) {
-        push_scope_rules(&mut out, "全局", &config.gesture.global_rules);
+    if include_global {
+        push_scope_rules(&mut out, 0, "全局", &config.gesture.global_rules);
     }
     out
 }
 
 /// Resolve effective gesture rules for a UI scope (`0` = global, `1..` = 1-based app_group index).
 /// Works even while `modules.MouseGesture` is disabled or the app group has no processes yet.
-#[cfg(any(feature = "settings-ui", test))]
 pub fn resolve_scope(config: &Config, scope: usize) -> BTreeMap<String, ResolvedRule> {
     let mut out = BTreeMap::new();
     if scope == 0 {
-        push_scope_rules(&mut out, "全局", &config.gesture.global_rules);
+        push_scope_rules(&mut out, 0, "全局", &config.gesture.global_rules);
         return out;
     }
     let Some(group) = config.gesture.app_groups.get(scope - 1) else {
         return out;
     };
-    push_scope_rules(&mut out, &group.name, &group.rules);
+    push_scope_rules(&mut out, scope, &group.name, &group.rules);
     if !group.ignore_global {
-        push_scope_rules(&mut out, "全局", &config.gesture.global_rules);
+        push_scope_rules(&mut out, 0, "全局", &config.gesture.global_rules);
     }
     out
 }

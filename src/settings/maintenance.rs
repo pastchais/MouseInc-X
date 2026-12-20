@@ -165,31 +165,31 @@ impl Settings {
                         })),
                 );
         } else {
-            panel = panel.child(
-                row()
-                    .flex_wrap()
-                    .child(button(cx, "bundle-review", "导出诊断包…", |s| {
-                        let m = &mut s.maintenance;
-                        let status = if !m.options.installed {
-                            "uninstalled"
-                        } else if m.options.offline {
-                            "offline"
-                        } else if m.working {
-                            "checking_or_downloading"
-                        } else if m.package.is_some() {
-                            "verified"
-                        } else if m.check.error.is_some() {
-                            "failed"
-                        } else if let Some(r) = &m.check.release {
-                            if r.newer()? { "available" } else { "current" }
-                        } else {
-                            "unchecked"
-                        };
-                        m.bundle = Some(Bundle::review(&s.saved, status)?);
-                        Ok(())
-                    }))
-                    .child(note("仅在本机保存，导出前可核对清单和日志样本", cx)),
-            );
+            panel = panel.child(row().flex_wrap().child(button(
+                cx,
+                "bundle-review",
+                "导出诊断包…",
+                |s| {
+                    let m = &mut s.maintenance;
+                    let status = if !m.options.installed {
+                        "uninstalled"
+                    } else if m.options.offline {
+                        "offline"
+                    } else if m.working {
+                        "checking_or_downloading"
+                    } else if m.package.is_some() {
+                        "verified"
+                    } else if m.check.error.is_some() {
+                        "failed"
+                    } else if let Some(r) = &m.check.release {
+                        if r.newer()? { "available" } else { "current" }
+                    } else {
+                        "unchecked"
+                    };
+                    m.bundle = Some(Bundle::review(&s.saved, status)?);
+                    Ok(())
+                },
+            )));
         }
         panel
     }
@@ -203,7 +203,7 @@ impl Settings {
             panel = panel.child(row().justify_between().child(label).child(button(
                 cx,
                 format!("maintenance-{update}"),
-                if on { "卸载" } else { "安装" },
+                if on { "移除" } else { "添加" },
                 move |s| {
                     if update {
                         s.maintenance.configure(|opt| {
@@ -284,7 +284,7 @@ impl Settings {
     }
 
     fn confirm_update(&mut self, restore: bool) -> Result<()> {
-        ensure!(!self.dirty() && !self.preview, "请先保存或撤销草稿");
+        ensure!(!self.dirty() && !self.preview, "请等待当前更改保存完成");
         let state = &mut self.maintenance;
         ensure!(!state.working, "请等待后台任务完成");
         let package = if restore {

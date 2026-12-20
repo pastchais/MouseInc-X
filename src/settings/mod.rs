@@ -1,7 +1,7 @@
 macro_rules! icon {
     ($path:literal) => {
         concat!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d=""#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d=""#,
             $path,
             r#""/></svg>"#
         ).as_bytes()
@@ -15,6 +15,7 @@ mod maintenance;
 mod palette;
 mod practice;
 mod radial_canvas;
+mod schemes;
 mod setup;
 mod shell;
 mod state;
@@ -53,6 +54,32 @@ fn color(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
+const UI_FONT: &str = "Segoe UI Variable";
+const UI_FONT_STACK: [&str; 4] = [UI_FONT, "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI"];
+const MONO_FONT: &str = "Cascadia Mono";
+const MONO_FONT_STACK: [&str; 3] = [MONO_FONT, "Consolas", "Cascadia Code"];
+
+// 字体栈只返回本机已安装的字体；首选 Segoe UI Variable，中文回退到微软雅黑 UI。
+pub(crate) fn resolve_fonts(fonts: &[String]) -> (String, Vec<String>, String) {
+    let installed = |name: &str| fonts.iter().any(|font| font == name);
+    let family = UI_FONT_STACK
+        .into_iter()
+        .find(|name| installed(name))
+        .unwrap_or("Microsoft YaHei")
+        .to_owned();
+    let fallbacks = UI_FONT_STACK
+        .into_iter()
+        .filter(|name| *name != family && installed(name))
+        .map(str::to_owned)
+        .collect();
+    let mono = MONO_FONT_STACK
+        .into_iter()
+        .find(|name| installed(name))
+        .unwrap_or("Consolas")
+        .to_owned();
+    (family, fallbacks, mono)
+}
+
 pub fn apply_theme(cfg: &ThemeConfig, cx: &mut App) {
     let pal = BrandPalette::resolve(cfg);
     Theme::change(
@@ -65,16 +92,7 @@ pub fn apply_theme(cfg: &ThemeConfig, cx: &mut App) {
         cx,
     );
     let fonts = cx.text_system().all_font_names();
-    let family = if fonts.iter().any(|name| name == "Microsoft YaHei UI") {
-        "Microsoft YaHei UI"
-    } else {
-        "Microsoft YaHei"
-    };
-    let mono = if fonts.iter().any(|name| name == "Cascadia Mono") {
-        "Cascadia Mono"
-    } else {
-        "Consolas"
-    };
+    let (family, _, mono) = resolve_fonts(&fonts);
     Theme::update(cx, |t| {
         t.font_family = family.into();
         t.mono_font_family = mono.into();
@@ -144,7 +162,42 @@ pub fn apply_theme(cfg: &ThemeConfig, cx: &mut App) {
     });
 }
 
-pub fn run(path: PathBuf) -> Result<()> {
+const OPEN_MODULE: windows::core::PCWSTR = windows::core::w!("MouseIncX.Settings.OpenModule.v1");
+
+fn request_module(hwnd: windows::Win32::Foundation::HWND, id: ModuleId) -> Result<()> {
+    use windows::Win32::{Foundation::HANDLE, UI::WindowsAndMessaging::SetPropW};
+    // 只传递非零模块序号，跨进程不传指针。
+    let index = ModuleId::AVAILABLE
+        .iter()
+        .position(|&module| module == id)
+        .expect("内置模块索引");
+    unsafe { SetPropW(hwnd, OPEN_MODULE, Some(HANDLE((index + 1) as _)))? };
+    Ok(())
+}
+
+fn take_module(hwnd: windows::Win32::Foundation::HWND) -> Option<ModuleId> {
+    use windows::Win32::UI::WindowsAndMessaging::RemovePropW;
+    let index = unsafe { RemovePropW(hwnd, OPEN_MODULE) }.ok()?.0 as usize;
+    ModuleId::AVAILABLE.get(index.checked_sub(1)?).copied()
+}
+
+#[cfg(test)]
+pub(crate) fn check_module_navigation(hwnd: windows::Win32::Foundation::HWND) -> Result<()> {
+    for id in ModuleId::AVAILABLE {
+        request_module(hwnd, id)?;
+        assert_eq!(take_module(hwnd), Some(id));
+        assert_eq!(take_module(hwnd), None);
+        let target = search::module_target(id);
+        if let search::Target::Enhancement { tab, .. } = target {
+            assert_eq!(search::enhancement_module(tab), Some(id));
+        } else {
+            assert_eq!(PAGES[target.view()], id.label());
+        }
+    }
+    Ok(())
+}
+
+pub fn run(path: PathBuf, module: Option<ModuleId>) -> Result<()> {
     use windows::{
         Win32::{
             Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
@@ -159,6 +212,9 @@ pub fn run(path: PathBuf) -> Result<()> {
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         for _ in 0..60 {
             if let Ok(hwnd) = unsafe { FindWindowW(None, &HSTRING::from(TITLE)) } {
+                if let Some(id) = module {
+                    request_module(hwnd, id)?;
+                }
                 unsafe {
                     if IsIconic(hwnd).as_bool() {
                         let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -195,7 +251,13 @@ pub fn run(path: PathBuf) -> Result<()> {
                 ..TitleBar::window_options()
             };
             if let Err(e) = gpui_kit::open_window(opts, cx, move |win, cx| {
-                cx.new(|cx| Settings::new(path, name, cfg, win, cx))
+                cx.new(|cx| {
+                    let mut settings = Settings::new(path, name, cfg, win, cx);
+                    if let Some(id) = module {
+                        settings.open_module(id);
+                    }
+                    settings
+                })
             }) {
                 *failure.borrow_mut() = Some(e);
                 cx.quit();

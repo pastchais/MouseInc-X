@@ -1,11 +1,9 @@
 use super::*;
 use crate::{
-    config::{Action, DynamicMenuKind, RadialItem, WindowOp},
+    config::{Action, DynamicMenuKind, Page, RadialItem, ThemePreset, WindowOp},
     radial::layout,
 };
 use std::{cell::Cell, rc::Rc};
-
-const HALF: f32 = 152.;
 
 fn item_icon(item: &RadialItem) -> &'static [u8] {
     let window = module_icon(ModuleId::WindowEnhance);
@@ -42,6 +40,9 @@ fn item_icon(item: &RadialItem) -> &'static [u8] {
             op: WindowOp::ToggleTopMost,
         } => icon!("M14 3l7 7-3 1-4 4v4l-9-9h4l4-4zM9.5 14.5 3 21"),
         Action::WindowOp { .. } | Action::Switch { .. } => window,
+        Action::SystemVolume { .. } => {
+            icon!("M3 9h4l5-4v14l-5-4H3zM16 9a5 5 0 0 1 0 6M19 6a9 9 0 0 1 0 12")
+        }
         Action::OpenUrl { url } if url.contains("%selection%") => {
             icon!("M3 10a7 7 0 1 0 14 0 7 7 0 1 0-14 0M15 15l6 6")
         }
@@ -68,26 +69,37 @@ fn item_icon(item: &RadialItem) -> &'static [u8] {
     }
 }
 
-fn hit(center: Point<Pixels>, p: Point<Pixels>) -> Option<usize> {
-    layout::hit((p.x - center.x).into(), (p.y - center.y).into(), false)
+fn hit(center: Point<Pixels>, p: Point<Pixels>, sectors: usize) -> Option<usize> {
+    layout::hit(
+        (p.x - center.x).into(),
+        (p.y - center.y).into(),
+        false,
+        sectors,
+    )
 }
 
 fn polar(center: Point<Pixels>, a: f32, r: f32) -> Point<Pixels> {
     center + point(px(a.cos() * r), px(a.sin() * r))
 }
 
-/// Rounded-corner annular petal matching the live desktop Radial Menu geometry.
-fn build_petal_path(center: Point<Pixels>, index: usize, radius: f32, stroke: Option<f32>) -> Path {
-    let half = (30. - layout::GAP / 2.).to_radians();
-    let mid = layout::angle(index);
+/// 与桌面浮层一致的固定半径圆角花瓣；选中只换材质，不改变外径。
+fn build_petal_path(
+    center: Point<Pixels>,
+    index: usize,
+    sectors: usize,
+    stroke: Option<f32>,
+) -> Path {
+    let half = (180. / sectors as f32 - layout::GAP / 2.).to_radians();
+    let mid = layout::angle(index, sectors);
     let (start, end) = (mid - half, mid + half);
-    let inner = layout::INNER + 3.;
+    let inner = layout::INNER + 5.;
+    let outer = layout::OUTER;
     let mut path = match stroke {
         Some(width) => PathBuilder::stroke(px(width)),
         None => PathBuilder::fill(),
     };
     path.move_to(polar(center, start, inner + 7.));
-    for (r, a0, a1, corner, sign) in [(radius, start, end, 11., 1.), (inner, end, start, 7., -1.)] {
+    for (r, a0, a1, corner, sign) in [(outer, start, end, 11., 1.), (inner, end, start, 7., -1.)] {
         let da = sign * corner / r;
         path.line_to(polar(center, a0, r - sign * corner));
         path.curve_to(polar(center, a0 + da, r), polar(center, a0, r));
@@ -104,7 +116,7 @@ fn build_petal_path(center: Point<Pixels>, index: usize, radius: f32, stroke: Op
 
 fn circle_stroke_path(center: Point<Pixels>, r: f32, width: f32) -> Option<Path> {
     let mut p = PathBuilder::stroke(px(width));
-    let steps = 40;
+    let steps = 48;
     for i in 0..=steps {
         let a = i as f32 / steps as f32 * std::f32::consts::TAU;
         let pt = polar(center, a, r);
@@ -118,14 +130,13 @@ fn circle_stroke_path(center: Point<Pixels>, r: f32, width: f32) -> Option<Path>
     p.build().ok()
 }
 
-fn outer_rim_arc(center: Point<Pixels>, index: usize, radius: f32) -> Option<Path> {
-    let mid = layout::angle(index);
-    let span = 0.34;
-    let mut arc = PathBuilder::stroke(px(2.6));
+fn needle_arc(center: Point<Pixels>, angle: f32, radius: f32, width: f32) -> Option<Path> {
+    let span = 0.36;
+    let mut arc = PathBuilder::stroke(px(width));
     let steps = 20;
     for i in 0..=steps {
-        let a = (mid - span) + (span * 2.) * (i as f32 / steps as f32);
-        let p = polar(center, a, radius - 1.5);
+        let a = (angle - span) + (span * 2.) * (i as f32 / steps as f32);
+        let p = polar(center, a, radius);
         if i == 0 {
             arc.move_to(p);
         } else {
@@ -135,9 +146,21 @@ fn outer_rim_arc(center: Point<Pixels>, index: usize, radius: f32) -> Option<Pat
     arc.build().ok()
 }
 
+fn tactile_ticks(center: Point<Pixels>) -> Option<Path> {
+    let mut ticks = PathBuilder::stroke(px(1.));
+    let radius = layout::CHASSIS + 5.;
+    for i in 0..48 {
+        let a = i as f32 / 48. * std::f32::consts::TAU;
+        let inner = radius - if i % 4 == 0 { 2.6 } else { 1.4 };
+        ticks.move_to(polar(center, a, inner));
+        ticks.line_to(polar(center, a, radius));
+    }
+    ticks.build().ok()
+}
+
 fn circle_path(center: Point<Pixels>, r: f32) -> Option<Path> {
     let mut p = PathBuilder::fill();
-    let steps = 40;
+    let steps = 48;
     for i in 0..=steps {
         let a = i as f32 / steps as f32 * std::f32::consts::TAU;
         let pt = polar(center, a, r);
@@ -160,10 +183,28 @@ fn mix_rgb(base: u32, accent: u32, t: f32) -> Hsla {
     rgb((r << 16) | (g << 8) | b).into()
 }
 
+fn rgba_rgb([r, g, b, _]: [u8; 4]) -> u32 {
+    (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+}
+
+fn delta_angle(from: f32, to: f32) -> f32 {
+    (to - from + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+
 impl Settings {
-    pub fn wheel(&self, items: &[RadialItem], cx: &Context<Self>) -> Stateful<Div> {
-        let selected = self.pos.slot;
-        let hover = self.hover;
+    pub fn wheel(
+        &mut self,
+        page: &Page,
+        nested: bool,
+        page_count: usize,
+        page_index: usize,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let items = page.items.clone();
+        let count = items.len();
+        let sectors = layout::page_sectors(page);
+        let selected = self.pos.slot.min(sectors.saturating_sub(1));
+        let hover = self.hover.filter(|&i| i < count);
         let pal = if self.draft.theme.sync_overlays {
             BrandPalette::for_preset(self.draft.theme.preset, cx.theme().is_dark())
         } else {
@@ -171,56 +212,69 @@ impl Settings {
         };
         let origin = Rc::new(Cell::new(Point::default()));
         let click = origin.clone();
+        let drag_down = origin.clone();
         let drag = origin.clone();
         let movement = origin.clone();
-        let paint = canvas(
+        let drag_from = Rc::new(Cell::new(None::<usize>));
+        let drag_from_down = drag_from.clone();
+        let drag_up = drag.clone();
+
+        let target_angle = layout::angle(hover.unwrap_or(selected), sectors);
+        let from_angle = self.radial_needle;
+        let delta = delta_angle(from_angle, target_angle);
+        let animate = delta.abs() > 0.002 && crate::theme::system_animations_enabled();
+        self.radial_needle = target_angle;
+        let needle = Rc::new(Cell::new(if animate { from_angle } else { target_angle }));
+        let paint_needle = needle.clone();
+
+        let chassis = rgba_rgb(pal.radial_base);
+        let hub = rgba_rgb(pal.radial_center);
+        let tile = rgba_rgb(pal.radial_tile_active);
+        let rest_fill = mix_rgb(chassis, pal.fg, if pal.dark { 0.045 } else { 0.03 });
+        let rest_border: Hsla = rgb(pal.border).into();
+        let ac: Hsla = rgb(pal.accent).into();
+        let tactile = pal.preset == ThemePreset::Tactile;
+
+        let canvas_el = canvas(
             move |b, _, _| origin.set(b.center()),
             move |bounds, _, w, _| {
                 let c = bounds.center();
-                let ac: Hsla = rgb(pal.accent).into();
-                let rest_fill = mix_rgb(pal.card, pal.fg, if pal.dark { 0.055 } else { 0.035 });
-                let rest_border: Hsla = rgb(pal.border).into();
-                for i in 0..6 {
-                    let is_sel = selected == i;
+                if let Some(disk) = circle_path(c, layout::CHASSIS) {
+                    w.paint_path(disk, rgb(chassis));
+                }
+                if let Some(ring) = circle_stroke_path(c, layout::CHASSIS, 1.2) {
+                    w.paint_path(ring, rest_border);
+                }
+                if tactile && let Some(ticks) = tactile_ticks(c) {
+                    w.paint_path(ticks, rest_border.opacity(0.75));
+                }
+                for i in 0..sectors {
+                    let is_sel = selected == i && i < count;
                     let is_hov = hover == Some(i);
-                    let radius = if is_sel {
-                        layout::OUTER + layout::EXPAND
-                    } else if is_hov {
-                        layout::OUTER + layout::EXPAND * 0.55
-                    } else {
-                        layout::OUTER
-                    };
                     let fill: Hsla = if is_sel {
-                        mix_rgb(pal.card, pal.accent, if pal.dark { 0.20 } else { 0.13 })
+                        rgb(tile).into()
                     } else if is_hov {
-                        mix_rgb(pal.card, pal.accent, if pal.dark { 0.12 } else { 0.07 })
+                        mix_rgb(chassis, tile, 0.62)
                     } else {
                         rest_fill
                     };
-                    w.paint_path(build_petal_path(c, i, radius, None), fill);
+                    w.paint_path(build_petal_path(c, i, sectors, None), fill);
                     let border_col = if is_sel {
-                        ac.opacity(0.75)
+                        ac
                     } else if is_hov {
-                        ac.opacity(0.45)
+                        ac.opacity(0.72)
                     } else {
                         rest_border
                     };
-                    w.paint_path(build_petal_path(c, i, radius, Some(1.1)), border_col);
-                    if (is_sel || is_hov)
-                        && let Some(rim) = outer_rim_arc(c, i, radius)
-                    {
-                        w.paint_path(rim, ac.opacity(if is_sel { 0.95 } else { 0.55 }));
-                    }
+                    w.paint_path(build_petal_path(c, i, sectors, Some(1.0)), border_col);
                 }
-                if let Some(hub) = circle_path(c, layout::INNER - 1.) {
-                    w.paint_path(hub, rgb(pal.bg));
+                if let Some(hub_disk) = circle_path(c, layout::INNER - 2.) {
+                    w.paint_path(hub_disk, rgb(hub));
                 }
-                if let Some(hub_rim) = circle_stroke_path(c, layout::INNER - 1., 1.1) {
+                if let Some(hub_rim) = circle_stroke_path(c, layout::INNER - 2., 1.1) {
                     w.paint_path(hub_rim, rest_border);
                 }
-                // Live compass indicator arc pointing toward selected/hovered slice
-                let focus_idx = hover.unwrap_or(selected);
-                if let Some(needle) = outer_rim_arc(c, focus_idx, layout::INNER + 0.5) {
+                if let Some(needle) = needle_arc(c, paint_needle.get(), layout::INNER + 2.5, 3.0) {
                     w.paint_path(needle, ac);
                 }
             },
@@ -228,15 +282,97 @@ impl Settings {
         .absolute()
         .inset_0()
         .size_full();
+        let paint: AnyElement = if animate {
+            canvas_el
+                .with_animation(
+                    "radial-needle",
+                    Animation::new(std::time::Duration::from_millis(160))
+                        .with_easing(|t| 1. - (1. - t).powi(3)),
+                    move |el, progress| {
+                        needle.set(from_angle + delta * progress);
+                        el
+                    },
+                )
+                .into_any_element()
+        } else {
+            canvas_el.into_any_element()
+        };
+
+        let half = layout::HALF;
         let mut wheel = div()
             .id("wheel")
             .relative()
-            .size(px(HALF * 2.))
+            .size(px(half * 2.))
             .flex_shrink_0()
             .cursor_pointer()
             .child(paint)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                    if s.setup.is_some() {
+                        return;
+                    }
+                    if let Some(i) = hit(drag_down.get(), e.position, sectors) {
+                        drag_from_down.set(Some(i));
+                        s.pos.slot = i;
+                        s.clear_controls();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |s, e: &MouseUpEvent, _, cx| {
+                    let Some(from) = drag_from.take() else {
+                        return;
+                    };
+                    let Some(to) = hit(drag_up.get(), e.position, sectors) else {
+                        return;
+                    };
+                    if to == from || s.setup.is_some() {
+                        return;
+                    }
+                    let page = s.pos.page;
+                    let len = s.pages_mut()[page].items.len();
+                    if from >= len || to >= len {
+                        return;
+                    }
+                    s.pages_mut()[page].items.swap(from, to);
+                    s.pos.slot = to;
+                    s.clear_controls();
+                    s.changed();
+                    s.toast(format!("已交换扇区 {} 与 {}", from + 1, to + 1));
+                    cx.notify();
+                }),
+            )
+            .on_scroll(cx.listener(move |s, e: &ScrollEvent, _, cx| {
+                if s.setup.is_some() {
+                    return;
+                }
+                let dy = match e.delta {
+                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                    ScrollDelta::Lines(p) => p.y * 24.,
+                };
+                if dy.abs() < 0.5 {
+                    return;
+                }
+                s.radial_scroll += dy;
+                if s.radial_scroll.abs() < 24. {
+                    return;
+                }
+                let step = if s.radial_scroll > 0. { 1 } else { -1 };
+                s.radial_scroll = 0.;
+                let count = s.pages_mut().len();
+                if count > 1 {
+                    s.pos.page = (s.pos.page as i32 + step).rem_euclid(count as i32) as usize;
+                    s.pos.slot = 0;
+                    s.clear_controls();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
-                if let Some(i) = hit(click.get(), e.position()) {
+                if let Some(i) = hit(click.get(), e.position(), sectors) {
                     s.pos.slot = i;
                     if s.setup.is_none() {
                         s.clear_controls();
@@ -248,7 +384,7 @@ impl Settings {
                 }
             }))
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
-                let hover = hit(movement.get(), e.position);
+                let hover = hit(movement.get(), e.position, sectors).filter(|&i| i < count);
                 if s.hover != hover {
                     s.hover = hover;
                     cx.notify()
@@ -277,7 +413,7 @@ impl Settings {
                     cx.notify();
                     return;
                 }
-                if let Some(slot) = hit(drag.get(), w.mouse_position()) {
+                if let Some(slot) = hit(drag.get(), w.mouse_position(), sectors) {
                     s.pos.slot = slot;
                 }
                 let label = path
@@ -303,7 +439,7 @@ impl Settings {
                 cx.notify();
             }));
         for (i, item) in items.iter().enumerate() {
-            let angle = layout::angle(i);
+            let angle = layout::angle(i, sectors);
             let icon_color = if selected == i || hover == Some(i) {
                 mix_rgb(pal.accent, pal.fg, if pal.dark { 0.34 } else { 0.44 })
             } else {
@@ -315,8 +451,8 @@ impl Settings {
                     .gap_1()
                     .w(px(80.))
                     .items_center()
-                    .left(px(HALF + angle.cos() * 93. - 40.))
-                    .top(px(HALF + angle.sin() * 93. - 21.))
+                    .left(px(half + angle.cos() * 94. - 40.))
+                    .top(px(half + angle.sin() * 94. - 28.))
                     .text_color(rgb(pal.fg))
                     .child(
                         Icon::empty()
@@ -334,12 +470,69 @@ impl Settings {
                     ),
             );
         }
+        let center = if let Some(item) = hover.and_then(|i| items.get(i)) {
+            col()
+                .gap_0()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .max_w(px(60.))
+                        .truncate()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(item.label().to_owned()),
+                )
+                .child(
+                    div()
+                        .max_w(px(60.))
+                        .truncate()
+                        .text_size(px(9.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(layout::item_summary(item)),
+                )
+        } else if nested {
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .child("← 返回")
+        } else {
+            let count = page_count.clamp(1, 9);
+            let mut dots = row().gap(px(3.5));
+            for i in 0..count {
+                dots = dots.child(div().size(px(3.6)).rounded_full().bg(
+                    if i == page_index.min(count - 1) {
+                        rgb(pal.accent)
+                    } else {
+                        rgb(pal.muted).opacity(0.35)
+                    },
+                ));
+            }
+            col()
+                .gap_1()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .max_w(px(60.))
+                        .truncate()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(page.name.clone()),
+                )
+                .child(dots)
+        };
         wheel.child(
             div()
                 .absolute()
-                .left(px(HALF - 19.))
-                .top(px(HALF - 19.))
-                .child(logo_badge(pal, 38.)),
+                .left(px(half - 38.))
+                .top(px(half - 22.))
+                .w(px(76.))
+                .h(px(44.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(center),
         )
     }
 }

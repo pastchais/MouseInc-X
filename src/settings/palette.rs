@@ -1,6 +1,57 @@
 use super::*;
 use search::Target;
 
+fn highlight_ranges(
+    text: &str,
+    query: &str,
+    color: Hsla,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    let lower = text.to_lowercase();
+    if lower.len() != text.len() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    for word in query.to_lowercase().split_whitespace() {
+        if word.is_empty() {
+            continue;
+        }
+        let mut start = 0;
+        while let Some(offset) = lower[start..].find(word) {
+            let from = start + offset;
+            let to = from + word.len();
+            ranges.push((from, to));
+            start = to;
+        }
+    }
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (from, to) in ranges {
+        if let Some(last) = merged.last_mut()
+            && from <= last.1
+        {
+            last.1 = last.1.max(to);
+        } else {
+            merged.push((from, to));
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(from, to)| {
+            (
+                from..to,
+                HighlightStyle {
+                    color: Some(color),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
+}
+
 pub struct SearchPalette {
     field: Entity<InputState>,
     previous_focus: Option<FocusHandle>,
@@ -98,13 +149,45 @@ impl Settings {
     pub(super) fn palette_key(&mut self, key: &str, win: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &mut self.query else { return };
         match key {
-            "escape" => self.close_search(win, cx),
+            "escape" => {
+                self.close_search(win, cx);
+                return;
+            }
             "up" => p.select(p.selected.saturating_sub(1)),
             "down" => p.select(p.selected + 1),
+            "tab" => {
+                let Some(&i) = p.matches.get(p.selected) else {
+                    return;
+                };
+                let Some(id) = p.index.entries[i].toggle_module() else {
+                    return;
+                };
+                self.toggle_module_from_search(id, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             _ => return,
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn toggle_module_from_search(&mut self, id: ModuleId, cx: &mut Context<Self>) {
+        if self.busy || !self.draft.installed(id) {
+            return;
+        }
+        let next = !self.draft.modules.get(&id).copied().unwrap_or(false);
+        match self.draft.set_enabled(id, next) {
+            Ok(()) => {
+                if id == ModuleId::BongoCat {
+                    self.refresh_bongocat_status();
+                }
+                self.changed();
+                cx.notify();
+            }
+            Err(error) => self.error = error.to_string(),
+        }
     }
 
     pub(super) fn palette(&self, p: &SearchPalette, cx: &Context<Self>) -> Div {
@@ -115,6 +198,8 @@ impl Settings {
             count,
             cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
                 let Some(p) = &s.query else { return vec![] };
+                let query = p.field.read(cx).value().to_string();
+                let primary = cx.theme().primary;
                 range
                     .map(|i| {
                         let hit = &p.index.entries[p.matches[i]];
@@ -122,6 +207,8 @@ impl Settings {
                         let view = target.view();
                         let hover = cx.theme().accent;
                         let selected = i == p.selected;
+                        let toggle = hit.toggle_module();
+                        let highlights = highlight_ranges(&hit.title, &query, primary);
                         row()
                             .id(("result", i))
                             .h(px(ROW_HEIGHT))
@@ -129,16 +216,30 @@ impl Settings {
                             .gap_3()
                             .rounded(px(6.))
                             .cursor_pointer()
+                            .text_size(px(13.5))
+                            .text_color(cx.theme().foreground)
                             .when(selected, |d| d.bg(cx.theme().sidebar_accent))
                             .when(!selected, |d| d.hover(move |d| d.bg(hover)))
                             .child(Icon::empty().data(nav_svg(view)).size(px(17.)).text_color(
                                 if selected {
-                                    cx.theme().primary
+                                    primary
                                 } else {
                                     cx.theme().muted_foreground
                                 },
                             ))
-                            .child(div().flex_1().min_w_0().truncate().child(hit.title.clone()))
+                            .child(div().flex_1().min_w_0().truncate().child(
+                                StyledText::new(hit.title.clone()).with_highlights(highlights),
+                            ))
+                            .when_some(toggle, |d, id| {
+                                let on = s.draft.modules.get(&id).copied().unwrap_or(false);
+                                d.child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(
+                                    if on {
+                                        primary
+                                    } else {
+                                        cx.theme().muted_foreground.opacity(0.35)
+                                    },
+                                ))
+                            })
                             .when(hit.title != PAGES[view], |d| d.child(note(PAGES[view], cx)))
                             .on_click(cx.listener(move |s, _, w, c| s.jump(target.clone(), w, c)))
                     })
@@ -153,6 +254,7 @@ impl Settings {
             .p_3()
             .gap_2()
             .bg(cx.theme().popover)
+            .border_color(cx.theme().border)
             .on_mouse_down_out(cx.listener(|s, _, w, c| s.close_search(w, c)))
             .child(
                 row()
@@ -165,9 +267,7 @@ impl Settings {
                     ),
             )
             .when(count > 0, |d| d.child(results))
-            .when(count == 0, |d| {
-                d.child(note("没有匹配的设置。试试手势名称、快捷键或进程名。", cx).p_3())
-            })
+            .when(count == 0, |d| d.child(note("没有匹配的设置", cx).p_3()))
             .child(
                 row()
                     .pt_2()
@@ -185,6 +285,8 @@ impl Settings {
                     .child(div().flex_1())
                     .child(kbd("↑ ↓", cx))
                     .child(note("选择", cx))
+                    .child(kbd("Tab", cx))
+                    .child(note("开关", cx))
                     .child(kbd("Enter", cx))
                     .child(note("打开", cx)),
             );
@@ -198,5 +300,21 @@ impl Settings {
             .items_start()
             .pt(px(72.))
             .child(dialog)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn highlight_ranges_merges_overlaps_and_ignores_unknown_words() {
+        let color = rgb(0x123456).into();
+        assert!(highlight_ranges("鼠标手势", "键盘", color).is_empty());
+        let ranges = highlight_ranges("鼠标手势与手势包", "手势 包", color);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&"鼠标手势与手势包"[ranges[0].0.clone()], "手势");
+        assert_eq!(&"鼠标手势与手势包"[ranges[1].0.clone()], "手势包");
+        assert_eq!(ranges[0].1.font_weight, Some(FontWeight::SEMIBOLD));
     }
 }

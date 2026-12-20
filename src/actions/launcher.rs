@@ -57,7 +57,7 @@ unsafe extern "system" fn collect(hwnd: HWND, param: LPARAM) -> BOOL {
         true.into()
     }
 }
-fn windows() -> Result<Vec<HWND>> {
+pub(crate) fn windows() -> Result<Vec<HWND>> {
     let mut list = Vec::new();
     unsafe {
         EnumWindows(Some(collect), LPARAM((&raw mut list) as isize))?;

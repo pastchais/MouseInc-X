@@ -2,37 +2,195 @@ use crate::{
     config::{Config, Page, RadialItem, ThemePreset},
     modules::ModuleId,
 };
-pub const PAGES: [&str; 10] = [
+pub const PAGES: [&str; 15] = [
     "功能模块",
-    "灵控圆盘",
-    "指针定位",
+    ModuleId::RadialMenu.label(),
+    ModuleId::PointerLocator.label(),
     "应用规则",
-    "鼠标手势",
+    ModuleId::MouseGesture.label(),
     "效率增强",
     "外观与配置",
     "Agent 接入",
     "桌面练习",
     "自定义扩展",
+    "",
+    ModuleId::LiveEcho.label(),
+    ModuleId::BongoCat.label(),
+    ModuleId::SuperDrag.label(),
+    ModuleId::SelectionBar.label(),
 ];
-pub const ENHANCEMENTS: [ModuleId; 5] = [
-    ModuleId::Hotkeys,
-    ModuleId::WheelEdge,
-    ModuleId::HotCorner,
-    ModuleId::WindowEnhance,
-    ModuleId::ClipboardTools,
+pub const PRESENTATION: usize = 11;
+pub const BONGOCAT: usize = 12;
+pub const SUPER_DRAG: usize = 13;
+pub const SELECTION_BAR: usize = 14;
+pub const NAV_GROUPS: [(&str, &[usize]); 5] = [
+    ("鼠标核心", &[2, 1, 4, 3]),
+    ("桌面交互", &[5]),
+    ("可选扩展", &[SUPER_DRAG, SELECTION_BAR]),
+    ("反馈集成", &[PRESENTATION, BONGOCAT]),
+    ("应用与配置", &[9, 7, 6]),
+];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModuleIcon {
+    Page,
+    Hotkeys,
+    WheelEdge,
+    HotCorner,
+    WindowEnhance,
+    ClipboardTools,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModuleRoute {
+    Page(usize),
+    Enhancement(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ModuleNavigation {
+    pub(super) id: ModuleId,
+    pub(super) route: ModuleRoute,
+    pub(super) icon: ModuleIcon,
+}
+
+pub(super) const MODULE_NAVIGATION: [ModuleNavigation; ModuleId::AVAILABLE.len()] = [
+    ModuleNavigation {
+        id: ModuleId::PointerLocator,
+        route: ModuleRoute::Page(2),
+        icon: ModuleIcon::Page,
+    },
+    ModuleNavigation {
+        id: ModuleId::RadialMenu,
+        route: ModuleRoute::Page(1),
+        icon: ModuleIcon::Page,
+    },
+    ModuleNavigation {
+        id: ModuleId::MouseGesture,
+        route: ModuleRoute::Page(4),
+        icon: ModuleIcon::Page,
+    },
+    ModuleNavigation {
+        id: ModuleId::Hotkeys,
+        route: ModuleRoute::Enhancement(0),
+        icon: ModuleIcon::Hotkeys,
+    },
+    ModuleNavigation {
+        id: ModuleId::WheelEdge,
+        route: ModuleRoute::Enhancement(1),
+        icon: ModuleIcon::WheelEdge,
+    },
+    ModuleNavigation {
+        id: ModuleId::HotCorner,
+        route: ModuleRoute::Enhancement(2),
+        icon: ModuleIcon::HotCorner,
+    },
+    ModuleNavigation {
+        id: ModuleId::WindowEnhance,
+        route: ModuleRoute::Enhancement(3),
+        icon: ModuleIcon::WindowEnhance,
+    },
+    ModuleNavigation {
+        id: ModuleId::ClipboardTools,
+        route: ModuleRoute::Enhancement(4),
+        icon: ModuleIcon::ClipboardTools,
+    },
+    ModuleNavigation {
+        id: ModuleId::LiveEcho,
+        route: ModuleRoute::Page(PRESENTATION),
+        icon: ModuleIcon::Page,
+    },
+    ModuleNavigation {
+        id: ModuleId::BongoCat,
+        route: ModuleRoute::Page(BONGOCAT),
+        icon: ModuleIcon::Page,
+    },
+    ModuleNavigation {
+        id: ModuleId::SuperDrag,
+        route: ModuleRoute::Page(SUPER_DRAG),
+        icon: ModuleIcon::Page,
+    },
+    ModuleNavigation {
+        id: ModuleId::SelectionBar,
+        route: ModuleRoute::Page(SELECTION_BAR),
+        icon: ModuleIcon::Page,
+    },
 ];
 
-pub fn page_available(cfg: &Config, view: usize, subtab: Option<usize>) -> bool {
-    match view {
-        1 => cfg.installed(ModuleId::RadialMenu),
-        2 => cfg.installed(ModuleId::PointerLocator),
-        4 => cfg.installed(ModuleId::MouseGesture),
-        5 => match subtab {
-            Some(tab) => ENHANCEMENTS.get(tab).is_some_and(|&id| cfg.installed(id)),
-            None => ENHANCEMENTS.iter().any(|&id| cfg.installed(id)),
-        },
-        _ => true,
+pub(super) fn module_navigation(id: ModuleId) -> &'static ModuleNavigation {
+    MODULE_NAVIGATION
+        .iter()
+        .find(|navigation| navigation.id == id)
+        .expect("模块导航元数据缺失")
+}
+
+pub(super) fn module_target(id: ModuleId) -> Target {
+    let navigation = module_navigation(id);
+    match navigation.route {
+        ModuleRoute::Enhancement(tab) => Target::Enhancement { tab, item: 0 },
+        ModuleRoute::Page(page) => Target::Page(page),
     }
+}
+
+// 侧栏「扩展与集成」分组只列出已安装的可选扩展与集成；增删模块后随 draft.installed 即时变化。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ExtensionNavItem {
+    pub id: ModuleId,
+    pub target: Target,
+}
+
+pub(super) const EXTENSION_NAV: [ModuleId; 5] = [
+    ModuleId::SuperDrag,
+    ModuleId::SelectionBar,
+    ModuleId::LiveEcho,
+    ModuleId::ClipboardTools,
+    ModuleId::BongoCat,
+];
+
+pub(super) fn extension_nav_items(cfg: &Config) -> Vec<ExtensionNavItem> {
+    EXTENSION_NAV
+        .into_iter()
+        .filter(|id| cfg.installed(*id))
+        .map(|id| ExtensionNavItem {
+            id,
+            target: module_target(id),
+        })
+        .collect()
+}
+
+pub(super) fn enhancement_modules() -> impl Iterator<Item = ModuleId> + 'static {
+    MODULE_NAVIGATION
+        .into_iter()
+        .filter_map(|navigation| match navigation.route {
+            ModuleRoute::Enhancement(_) => Some(navigation.id),
+            ModuleRoute::Page(_) => None,
+        })
+}
+
+pub(super) fn enhancement_module(tab: usize) -> Option<ModuleId> {
+    MODULE_NAVIGATION
+        .into_iter()
+        .find(|navigation| navigation.route == ModuleRoute::Enhancement(tab))
+        .map(|navigation| navigation.id)
+}
+
+fn module_on_page(page: usize) -> Option<ModuleId> {
+    MODULE_NAVIGATION
+        .iter()
+        .find(|navigation| navigation.route == ModuleRoute::Page(page))
+        .map(|navigation| navigation.id)
+}
+
+pub fn page_available(cfg: &Config, view: usize, subtab: Option<usize>) -> bool {
+    if view == 5 {
+        return match subtab {
+            Some(tab) => enhancement_module(tab).is_some_and(|id| cfg.installed(id)),
+            None => enhancement_modules().any(|id| cfg.installed(id)),
+        };
+    }
+    if let Some(id) = module_on_page(view) {
+        return cfg.installed(id);
+    }
+    matches!(view, 0 | 3 | 6..=9)
 }
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct Position {
@@ -79,6 +237,18 @@ pub struct Hit {
     pub title: String,
     pub target: Target,
     keywords: String,
+}
+
+impl Hit {
+    // 搜索面板里按 Tab 可以就地切换对应模块；页面和增强模块都通过导航元数据反查。
+    #[cfg(feature = "settings-ui")]
+    pub(super) fn toggle_module(&self) -> Option<ModuleId> {
+        match &self.target {
+            Target::Page(view) => module_on_page(*view),
+            Target::Enhancement { tab, .. } => enhancement_module(*tab),
+            _ => None,
+        }
+    }
 }
 
 // 索引只在打开搜索时构建。输入和方向键共用同一组结果与目标索引。
@@ -130,12 +300,24 @@ impl Index {
     pub fn new(cfg: &Config) -> Self {
         use Target::*;
         let mut index = Self::default();
-        for view in [0, 8, 2, 1, 4, 5, 3, 9, 6, 7] {
+        let grouped = NAV_GROUPS
+            .into_iter()
+            .flat_map(|(_, views)| views.iter().copied());
+        for view in [0, 8].into_iter().chain(grouped) {
             if page_available(cfg, view, None) {
                 let aliases = match view {
                     1 => "RadialMenu",
                     2 => "PointerLocator 鼠标放大",
-                    4 => "MouseGesture",
+                    4 => "MouseGesture 手势包 预设 侧键 中键 修饰键",
+                    3 => "应用方案 复制 共享",
+                    6 => "保存前检查 冲突 场景 工作 游戏 录屏 模块导入导出 分享",
+                    BONGOCAT => "外部桌宠 官方桌面版 Live2D 下载 绑定 检测",
+                    9 => "动作扩展 添加扩展 删除扩展",
+                    SUPER_DRAG => "拖拽暂存 超级拖拽 拖动 文字 链接 文件 搜索",
+                    SELECTION_BAR => "选中 复制 搜索",
+                    PRESENTATION => {
+                        "LiveEcho 演示快捷键 组合键 手势 鼠标 屏幕显示 键帽 试按 字体 颜色 停留时间"
+                    }
                     7 => "MCP 服务器 Skill 后台无打扰 后台窗口控制 复制 MCP JSON",
                     8 => "试用 体验",
                     _ => "",
@@ -144,7 +326,7 @@ impl Index {
             }
         }
         index.shortcuts = index.entries.len();
-        index.add("管理模块", Manage, "安装 卸载 重装");
+        index.add("管理模块", Manage, "添加 移除 启用 停用");
         index.add(
             "按应用设置开关",
             Page(3),
@@ -158,9 +340,9 @@ impl Index {
         );
         index.add("JSON 预览", Json, "预览 JSON");
         for (preset, alias) in [
-            (ThemePreset::Graphite, "石墨精密 graphite"),
-            (ThemePreset::Tactile, "工业机械 tactile"),
-            (ThemePreset::Fluent, "win11 清透 fluent"),
+            (ThemePreset::Graphite, "曜石青 石墨精密 graphite"),
+            (ThemePreset::Tactile, "素陶暖 工业机械 tactile"),
+            (ThemePreset::Fluent, "霜雾银 win11 清透 fluent"),
         ] {
             index.add(format!("主题预设 › {}", preset.label()), Page(6), alias);
         }
@@ -235,15 +417,23 @@ impl Index {
                 }
             }
         }
-        for (tab, id) in ENHANCEMENTS.into_iter().enumerate() {
+        for navigation in MODULE_NAVIGATION {
+            let ModuleRoute::Enhancement(tab) = navigation.route else {
+                continue;
+            };
+            let id = navigation.id;
             if !cfg.installed(id) {
                 continue;
             }
             let keywords = match id {
                 ModuleId::Hotkeys => "自定义快捷键 组合键",
-                ModuleId::WheelEdge => "滚动 滚轮中键",
+                ModuleId::WheelEdge => {
+                    "滚动 滚轮中键 音量 试听 静音 百分比浮层 前台应用音量 显示器亮度 DDC/CI 任务栏切换窗口"
+                }
                 ModuleId::HotCorner => "停留时间 dwell",
-                ModuleId::WindowEnhance => "Alt拖动窗口 Alt调整大小 滚轮穿透 自然滚动",
+                ModuleId::WindowEnhance => {
+                    "Alt拖动窗口 Alt调整大小 滚轮穿透 自然滚动 窗口吸附 分屏 分区"
+                }
                 ModuleId::ClipboardTools => "动态子盘 隐私排除 清空历史",
                 _ => unreachable!(),
             };
@@ -355,21 +545,205 @@ fn search(cfg: &Config, query: &str) -> Vec<Hit> {
         .collect()
 }
 #[test]
+fn grouped_pages_keep_their_ids_and_search_targets() {
+    let mut cfg = Config::default();
+    assert!(!page_available(&cfg, BONGOCAT, None));
+    assert!(!page_available(&cfg, 10, None));
+    cfg.set_installed(ModuleId::BongoCat, true).unwrap();
+    let mut pages = vec![0, 8];
+    for (_, views) in NAV_GROUPS {
+        pages.extend_from_slice(views);
+    }
+    pages.sort_unstable();
+    assert_eq!(
+        pages,
+        (0..PAGES.len()).filter(|&id| id != 10).collect::<Vec<_>>()
+    );
+    assert_eq!(NAV_GROUPS[0].0, "鼠标核心");
+    assert_eq!(NAV_GROUPS[0].1, &[2, 1, 4, 3]);
+    assert_eq!(NAV_GROUPS[1].0, "桌面交互");
+    assert_eq!(NAV_GROUPS[2].0, "可选扩展");
+    assert_eq!(NAV_GROUPS[3].0, "反馈集成");
+    for page in pages {
+        assert!(page_available(&cfg, page, None));
+        assert!(
+            search(&cfg, PAGES[page])
+                .iter()
+                .any(|hit| hit.target == Target::Page(page))
+        );
+    }
+    for obsolete in ["Keycast", "像素猫", "翻译"] {
+        assert!(search(&cfg, obsolete).is_empty());
+    }
+}
+
+#[test]
 fn uninstalled_features_leave_no_search_targets() {
     let mut cfg = Config::default();
     for id in ModuleId::AVAILABLE {
         cfg.set_installed(id, false).unwrap();
     }
-    assert!(
-        Index::new(&cfg)
-            .entries
-            .iter()
-            .all(|h| !matches!(h.target.view(), 1 | 2 | 4 | 5))
-    );
+    assert!(Index::new(&cfg).entries.iter().all(|h| !matches!(
+        h.target.view(),
+        1 | 2 | 4 | 5 | 10 | PRESENTATION | BONGOCAT | SUPER_DRAG | SELECTION_BAR
+    )));
     cfg.set_installed(ModuleId::HotCorner, true).unwrap();
     assert!(!search(&cfg, "触发角").is_empty());
     assert!(search(&cfg, "边缘滚轮").is_empty());
+    assert!(search(&cfg, "键鼠回显").is_empty());
+    cfg.set_installed(ModuleId::LiveEcho, true).unwrap();
+    assert_eq!(search(&cfg, "回显")[0].target, Target::Page(PRESENTATION));
+    assert!(search(&cfg, "操作历史").is_empty());
+    assert!(search(&cfg, "BongoCat").is_empty());
+    cfg.set_installed(ModuleId::BongoCat, true).unwrap();
+    assert_eq!(search(&cfg, "BongoCat")[0].target, Target::Page(BONGOCAT));
 }
+#[test]
+fn extension_nav_tracks_installed_modules() {
+    let mut cfg = Config::default();
+    for id in ModuleId::AVAILABLE {
+        cfg.set_installed(id, false).unwrap();
+    }
+    assert!(extension_nav_items(&cfg).is_empty());
+    cfg.set_installed(ModuleId::BongoCat, true).unwrap();
+    assert_eq!(
+        extension_nav_items(&cfg),
+        vec![ExtensionNavItem {
+            id: ModuleId::BongoCat,
+            target: Target::Page(BONGOCAT),
+        }]
+    );
+    cfg.set_installed(ModuleId::ClipboardTools, true).unwrap();
+    cfg.set_installed(ModuleId::SuperDrag, true).unwrap();
+    let items = extension_nav_items(&cfg);
+    assert_eq!(
+        items.iter().map(|item| item.id).collect::<Vec<_>>(),
+        vec![
+            ModuleId::SuperDrag,
+            ModuleId::ClipboardTools,
+            ModuleId::BongoCat
+        ]
+    );
+    assert_eq!(items[1].target, Target::Enhancement { tab: 4, item: 0 });
+    cfg.set_installed(ModuleId::BongoCat, false).unwrap();
+    assert!(
+        extension_nav_items(&cfg)
+            .iter()
+            .all(|item| item.id != ModuleId::BongoCat)
+    );
+    cfg.set_installed(ModuleId::SelectionBar, true).unwrap();
+    cfg.set_installed(ModuleId::LiveEcho, true).unwrap();
+    assert_eq!(
+        extension_nav_items(&cfg)
+            .iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        vec![
+            ModuleId::SuperDrag,
+            ModuleId::SelectionBar,
+            ModuleId::LiveEcho,
+            ModuleId::ClipboardTools
+        ]
+    );
+}
+
+#[test]
+fn module_navigation_metadata_matches_the_module_catalog() {
+    assert_eq!(MODULE_NAVIGATION.len(), ModuleId::AVAILABLE.len());
+
+    for (id, navigation) in ModuleId::AVAILABLE.into_iter().zip(MODULE_NAVIGATION) {
+        assert_eq!(navigation.id, id);
+        assert_eq!(module_navigation(id), &navigation);
+        assert_eq!(
+            matches!(navigation.route, ModuleRoute::Page(_)),
+            navigation.icon == ModuleIcon::Page
+        );
+
+        match navigation.route {
+            ModuleRoute::Enhancement(tab) => {
+                assert_eq!(enhancement_module(tab), Some(id));
+                assert_eq!(module_target(id), Target::Enhancement { tab, item: 0 });
+            }
+            ModuleRoute::Page(page) => {
+                assert!(page < PAGES.len());
+                assert_eq!(PAGES[page], id.label());
+                assert_eq!(module_target(id), Target::Page(page));
+                assert_eq!(module_on_page(page), Some(id));
+            }
+        }
+    }
+
+    let enhancements = enhancement_modules().collect::<Vec<_>>();
+    for (tab, id) in enhancements.iter().enumerate() {
+        assert_eq!(enhancement_module(tab), Some(*id));
+    }
+    assert_eq!(enhancement_module(enhancements.len()), None);
+}
+
+#[test]
+fn module_catalog_covers_product_groups_defaults_and_listener_boundary() -> anyhow::Result<()> {
+    use crate::modules::ProductGroup;
+
+    let expected_groups = [
+        (
+            ProductGroup::MouseCore,
+            &[
+                ModuleId::PointerLocator,
+                ModuleId::RadialMenu,
+                ModuleId::MouseGesture,
+            ][..],
+        ),
+        (
+            ProductGroup::DesktopInteraction,
+            &[
+                ModuleId::Hotkeys,
+                ModuleId::WheelEdge,
+                ModuleId::HotCorner,
+                ModuleId::WindowEnhance,
+                ModuleId::ClipboardTools,
+            ][..],
+        ),
+        (
+            ProductGroup::OptionalExtension,
+            &[ModuleId::SuperDrag, ModuleId::SelectionBar][..],
+        ),
+        (
+            ProductGroup::FeedbackIntegration,
+            &[ModuleId::LiveEcho, ModuleId::BongoCat][..],
+        ),
+    ];
+
+    let grouped_count = expected_groups
+        .iter()
+        .map(|(_, ids)| ids.len())
+        .sum::<usize>();
+    assert_eq!(grouped_count, ModuleId::AVAILABLE.len());
+    for (group, expected) in expected_groups {
+        let actual = ModuleId::AVAILABLE
+            .into_iter()
+            .filter(|id| id.metadata().group == group)
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+
+    let enabled_by_default = ModuleId::defaults()
+        .into_iter()
+        .filter_map(|(id, enabled)| enabled.then_some(id))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        enabled_by_default,
+        [ModuleId::PointerLocator, ModuleId::RadialMenu]
+    );
+
+    let mut cfg = Config::default();
+    cfg.set_installed(ModuleId::BongoCat, true)?;
+    cfg.set_enabled(ModuleId::BongoCat, true)?;
+    assert!(!ModuleId::BongoCat.metadata().built_in);
+    assert!(ModuleId::builtins().all(|id| id != ModuleId::BongoCat));
+    assert!(!cfg.needs_listener(ModuleId::BongoCat));
+    Ok(())
+}
+
 #[test]
 fn chinese_and_nested_search() {
     let mut c = Config::default();
@@ -462,9 +836,10 @@ fn chinese_and_nested_search() {
             .any(|h| h.target.view() == 5 && matches!(h.target, Target::Enhancement {tab: 4, ..}))
     );
     assert!(search(&c, "MCP").iter().any(|h| h.target.view() == 7));
+    assert!(search(&c, "曜石青").iter().any(|h| h.target.view() == 6));
     assert!(search(&c, "石墨精密").iter().any(|h| h.target.view() == 6));
-    assert_eq!(search(&c, "工业机械")[0].title, "主题预设 › 暖橙");
-    assert_eq!(search(&c, "清透蓝")[0].title, "主题预设 › 清透蓝");
+    assert_eq!(search(&c, "工业机械")[0].title, "主题预设 › 素陶暖");
+    assert_eq!(search(&c, "霜雾银")[0].title, "主题预设 › 霜雾银");
     assert!(search(&c, "GIF").iter().any(|h| h.target.view() == 4));
     assert!(search(&c, "不存在的扇区").is_empty());
 }

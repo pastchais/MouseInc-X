@@ -105,44 +105,39 @@ impl Calibration {
 }
 
 fn instructions(desktop: &Desktop, session: &Calibration, initial: f64) -> Result<()> {
-    let controls = "R 从头测量  ·  Esc 取消";
-    match session.phase {
-        Phase::Normal => desktop.hint(
-            "1/3  像平时一样移动鼠标",
-            &format!("虚线为当前阈值 {:.0}%  ·  Esc 取消", initial * 100.),
+    let text = match session.phase {
+        Phase::Normal => "1/3  像平时一样移动鼠标".to_owned(),
+        Phase::First => "2/3  快甩一次，然后稍停".to_owned(),
+        Phase::Second(_) => "3/3  再快甩一次，然后稍停".to_owned(),
+        Phase::Retry => "幅度不足，请再大幅快甩两次".to_owned(),
+        Phase::Ready(value) => format!(
+            "阈值 {:.0}% → {:.0}% · 左键确认",
+            initial * 100.,
+            value * 100.
         ),
-        Phase::First => desktop.hint("2/3  快甩一次，然后稍停", controls),
-        Phase::Second(_) => desktop.hint(
-            "3/3  再快甩一次，然后稍停",
-            &format!(
-                "预估阈值 {:.0}%  ·  R 重测  ·  Esc 取消",
-                session.threshold(initial) * 100.
-            ),
-        ),
-        Phase::Retry => desktop.hint("幅度接近日常移动，请再大幅快甩两次", controls),
-        Phase::Ready(value) => desktop.hint(
-            &format!(
-                "阈值 {:.0}% → {:.0}% · 再甩一下试试",
-                initial * 100.,
-                value * 100.
-            ),
-            "左键或 Enter 启用快甩  ·  R 重测  ·  Esc 取消",
-        ),
-    }
+    };
+    desktop.status(&text)
 }
 
-fn draw_wave(pix: &mut Pixmap, values: &[f64], unit: f32, threshold: f64, progress: f32) {
-    pix.fill(Color::from_rgba8(20, 23, 26, 245));
+fn draw_wave(
+    pix: &mut Pixmap,
+    values: &[f64],
+    unit: f32,
+    threshold: f64,
+    progress: f32,
+    palette: &BrandPalette,
+) {
+    pix.fill(palette_color(palette.bg, 245));
     let mut paint = Paint::default();
     let transform = Transform::from_scale(unit, unit);
     let bar = Rect::from_xywh(0., 101., 392., 3.).unwrap();
-    paint.set_color_rgba8(189, 199, 205, 55);
+    paint.set_color(palette_color(palette.fg, 40));
     pix.fill_rect(bar, &paint, transform, None);
     if let Some(filled) = Rect::from_xywh(0., 101., 392. * progress, 3.) {
-        paint.set_color(accent());
+        paint.set_color(palette_color(palette.accent, 255));
         pix.fill_rect(filled, &paint, transform, None);
     }
-    paint.set_color_rgba8(189, 199, 205, 180);
+    paint.set_color(palette_color(palette.muted, 190));
     let y = |ratio: f64| 92. - 80. * ratio.clamp(0., 1.) as f32;
     for i in 0..40 {
         let line = Rect::from_xywh(16. + i as f32 * 9., y(threshold), 5., 1.).unwrap();
@@ -153,7 +148,7 @@ fn draw_wave(pix: &mut Pixmap, values: &[f64], unit: f32, threshold: f64, progre
     for (i, &v) in values.iter().enumerate().skip(1) {
         path.line_to(16. + 360. * i as f32 / (values.len() - 1) as f32, y(v));
     }
-    paint.set_color(accent());
+    paint.set_color(palette_color(palette.accent, 255));
     let stroke = Stroke {
         width: 2.,
         ..Default::default()
@@ -174,7 +169,8 @@ pub(super) fn run(desktop: &mut Desktop, cfg: &Config) -> Result<Option<f64>> {
     let chart = Overlay::new(true)?;
     let preview = Overlay::new(true)?;
     let mut cache = cursor_capture::Cache::default();
-    let halo = crate::theme::BrandPalette::resolve(&cfg.theme).halo;
+    let palette = desktop.palette;
+    let halo = palette.halo;
     let initial = cfg.pointer.fast_move_ratio;
     let unit = desktop.unit;
     let monitor = desktop.screen;
@@ -209,7 +205,7 @@ pub(super) fn run(desktop: &mut Desktop, cfg: &Config) -> Result<Option<f64>> {
                 visible = false;
                 session.interrupt();
                 peak = 0.;
-                desktop.hint("请移回练习屏幕", "Esc 取消")?;
+                desktop.status("请移回练习屏幕")?;
             }
             continue;
         }
@@ -268,6 +264,13 @@ pub(super) fn run(desktop: &mut Desktop, cfg: &Config) -> Result<Option<f64>> {
             if let Some(reading) = detector.measure(sample, &pointer) {
                 peak = peak.max(reading.ratio);
                 session.observe(reading.ratio, now);
+                // 测量阶段关闭了自动触发，越过当前阈值时手动触发一次当前样式的预览。
+                if !pointer.fast_move_enabled
+                    && !matches!(session.phase, Phase::Ready(_))
+                    && reading.ratio >= session.threshold(initial)
+                {
+                    detector.trigger(now, &pointer);
+                }
             }
         } else if msg.message == WM_TIMER {
             session.observe(0., now);
@@ -283,17 +286,21 @@ pub(super) fn run(desktop: &mut Desktop, cfg: &Config) -> Result<Option<f64>> {
         if msg.message != WM_TIMER {
             continue;
         }
-        if let Some(scale) = detector.scale(now, &pointer) {
+        if let Some(effect) =
+            detector.effect(now, &pointer, crate::theme::system_animations_enabled())
+        {
             let cursor = cursor_capture::current()?;
             let image = cache.get(cursor.hCursor, desktop.dpi)?;
             overlay::draw(
                 &preview,
                 image,
                 msg.pt,
-                scale,
+                effect.scale,
                 desktop.dpi,
                 cfg.pointer.style,
                 halo,
+                effect,
+                monitor,
             )?;
             visible = true;
         } else if visible {
@@ -312,6 +319,7 @@ pub(super) fn run(desktop: &mut Desktop, cfg: &Config) -> Result<Option<f64>> {
                 unit,
                 session.threshold(initial),
                 session.progress(),
+                &palette,
             );
             chart.show(&plot, left, top, 255)?;
             plotted_phase = Some(session.phase);

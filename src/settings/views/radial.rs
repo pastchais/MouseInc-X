@@ -4,6 +4,7 @@ use config::{Action, DynamicMenuKind, Mode, Page, RadialItem};
 fn new_page(name: String) -> Page {
     Page {
         name,
+        sectors: 6,
         items: (1..=6)
             .map(|i| {
                 config::item(
@@ -138,11 +139,6 @@ impl Settings {
                 },
             ));
         }
-        let hint = match self.draft.radial.mode {
-            Mode::Auto => "移向目标后松键选中，原地松键后可以点击。",
-            Mode::HoldAndFlick => "按住快捷键划向目标，松键选中。回到中心松键取消。",
-            Mode::TapAndClick => "松键后圆盘保持打开，点击目标选中。",
-        };
         let mut options = row().flex_wrap().child(modes).child(div().flex_1());
         if self.draft.theme.sync_overlays {
             options = options.child(link_btn(
@@ -170,7 +166,7 @@ impl Settings {
             }
             options = options.child(note("圆盘配色", cx)).child(colors);
         }
-        top.child(options).child(note(hint, cx))
+        top.child(options)
     }
     pub fn radial(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let top = self.profiles(w, cx);
@@ -185,7 +181,10 @@ impl Settings {
                 pages = next;
             }
         }
-        let page = &pages[self.pos.page];
+        let page_index = self.pos.page;
+        let page = pages[page_index].clone();
+        let page_count = pages.len();
+        let nested = !self.pos.parents.is_empty();
         let item = page.items[self.pos.slot].clone();
         let mut left = card(cx).flex_1().min_w(px(324.)).p_3().gap_2();
         if !trail.is_empty() {
@@ -226,9 +225,41 @@ impl Settings {
             s.clear_controls();
             Ok(())
         }));
-        let multiple = pages.len() > 1;
+        let multiple = page_count > 1;
         let name = page.name.clone();
-        let wheel = self.wheel(&page.items, cx);
+        let sectors = crate::radial::layout::page_sectors(&page);
+        let wheel = self.wheel(&page, nested, page_count, page_index, cx);
+        let mut density = segment_group(cx);
+        for n in [4u8, 6, 8] {
+            density = density.child(segment(
+                cx,
+                format!("sectors-{n}"),
+                format!("{n} 扇区"),
+                sectors == usize::from(n),
+                move |s| {
+                    let i = s.pos.page;
+                    let pages = s.pages_mut();
+                    let p = &mut pages[i];
+                    p.sectors = n;
+                    let n = usize::from(n);
+                    p.items.truncate(n);
+                    while p.items.len() < n {
+                        let label = format!("动作 {}", p.items.len() + 1);
+                        p.items.push(config::item(
+                            &label,
+                            Action::SendKeys {
+                                keys: "Ctrl+C".into(),
+                            },
+                        ));
+                    }
+                    if s.pos.slot >= n {
+                        s.pos.slot = n - 1;
+                    }
+                    s.clear_controls();
+                    Ok(())
+                },
+            ));
+        }
         let mut rename =
             row().child(
                 div()
@@ -251,16 +282,20 @@ impl Settings {
         left = left
             .child(tabs)
             .child(rename)
-            .child(row().justify_center().child(wheel))
-            .child(note(
-                "双击进入子盘，拖入程序、快捷方式或文件夹即可绑定。",
-                cx,
-            ));
+            .child(
+                row()
+                    .gap_2()
+                    .items_center()
+                    .child(note("扇区密度", cx))
+                    .child(density),
+            )
+            .child(row().justify_center().child(wheel));
         let mut order = row().justify_center().gap_2();
         for (title, offset) in [("← 与上一格互换", 5), ("与下一格互换 →", 1)] {
             order = order.child(button(cx, title, title, move |s| {
                 let (page, slot) = (s.pos.page, s.pos.slot);
-                let next = (slot + offset) % 6;
+                let n = crate::radial::layout::page_sectors(&s.pages_mut()[page]);
+                let next = (slot + offset) % n;
                 s.pages_mut()[page].items.swap(slot, next);
                 s.pos.slot = next;
                 s.clear_controls();
@@ -278,15 +313,23 @@ impl Settings {
     }
     fn inspector(&mut self, item: RadialItem, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let i = self.pos.slot;
+        let page_index = self.pos.page;
+        let sectors = crate::radial::layout::page_sectors(&self.pages_mut()[page_index]);
+        let direction = match (i * 360 / sectors) % 360 {
+            0 => "正上（12 点）",
+            deg if deg < 90 => "右上",
+            90 => "正右（3 点）",
+            deg if deg < 180 => "右下",
+            180 => "正下（6 点）",
+            deg if deg < 270 => "左下",
+            270 => "正左（9 点）",
+            _ => "左上",
+        };
         let mut panel = card(cx)
             .w(px(360.))
             .flex_shrink(1.)
             .gap_2()
-            .child(heading(format!(
-                "扇区 {} · {}",
-                i + 1,
-                ["正上（12 点）", "右上", "右下", "正下", "左下", "左上"][i]
-            )))
+            .child(heading(format!("扇区 {} · {direction}", i + 1)))
             .child(
                 self.input("扇区名称", item.label(), w, cx, |s, v| {
                     match s.item_mut() {

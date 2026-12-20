@@ -8,6 +8,7 @@ pub struct Config {
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub setup_pending: bool,
+    #[serde(deserialize_with = "read_modules")]
     pub modules: BTreeMap<ModuleId, bool>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub uninstalled: BTreeSet<ModuleId>,
@@ -17,6 +18,8 @@ pub struct Config {
     pub radial: RadialConfig,
     #[serde(default)]
     pub gesture: GestureConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gesture_packs: Vec<GesturePackInstall>,
     #[serde(default)]
     pub hotkeys: HotkeysConfig,
     #[serde(default)]
@@ -28,6 +31,21 @@ pub struct Config {
     #[serde(default)]
     pub clipboard: ClipboardConfig,
     #[serde(default)]
+    pub demo_shortcuts: BTreeSet<crate::presentation::Shortcut>,
+    #[serde(default)]
+    pub live_echo: crate::presentation::echo::EchoConfig,
+    #[serde(default)]
+    pub drag_tools: crate::drag_tools::DragConfig,
+    // 旧版快捷指令面板已移除；保留字段只用于兼容旧配置反序列化，保存时不再写出。
+    #[serde(default, skip_serializing)]
+    pub panel_hotkey: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scenarios: BTreeMap<String, BTreeMap<ModuleId, bool>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tray_pins: Vec<TrayPin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bongocat: Option<std::path::PathBuf>,
+    #[serde(default)]
     pub theme: ThemeConfig,
     #[serde(default)]
     pub agent: AgentConfig,
@@ -35,7 +53,53 @@ pub struct Config {
     pub app_profiles: BTreeMap<String, AppPolicy>,
 }
 
+// 配置文件、备份和设置中心的旧快照共用同一条升级路径。
+fn read_modules<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<ModuleId, bool>, D::Error> {
+    use serde::de::value::StringDeserializer;
+    let mut modules = BTreeMap::<String, bool>::deserialize(deserializer)?
+        .into_iter()
+        .filter(|(name, _)| !super::retired_module(name))
+        .map(|(name, on)| {
+            ModuleId::deserialize(StringDeserializer::<D::Error>::new(name)).map(|id| (id, on))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    modules.entry(ModuleId::LiveEcho).or_insert(false);
+    modules.entry(ModuleId::BongoCat).or_insert(false);
+    modules.entry(ModuleId::SuperDrag).or_insert(false);
+    modules.entry(ModuleId::SelectionBar).or_insert(false);
+    Ok(modules)
+}
+
 pub const MAX_EXTENSIONS: usize = 256;
+pub const MAX_TRAY_PINS: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum TrayPin {
+    ToggleModule { module: ModuleId },
+    OpenRadial,
+    OpenBongoCat,
+}
+
+impl TrayPin {
+    pub fn module(self) -> ModuleId {
+        match self {
+            Self::ToggleModule { module } => module,
+            Self::OpenRadial => ModuleId::RadialMenu,
+            Self::OpenBongoCat => ModuleId::BongoCat,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ToggleModule { module } => module.label(),
+            Self::OpenRadial => "呼出灵控圆盘",
+            Self::OpenBongoCat => "打开 BongoCat",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,9 +125,9 @@ impl ThemePreset {
     #[cfg(any(feature = "settings-ui", test))]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Graphite => "石墨",
-            Self::Tactile => "暖橙",
-            Self::Fluent => "清透蓝",
+            Self::Graphite => "曜石青",
+            Self::Tactile => "素陶暖",
+            Self::Fluent => "霜雾银",
         }
     }
 }
@@ -139,6 +203,7 @@ pub enum Style {
     MagnifyCursor,
     HaloRing,
     MagnifyWithHalo,
+    Spotlight,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,22 +214,13 @@ pub enum PointerSensitivityPreset {
 }
 
 impl PointerSensitivityPreset {
-    pub const ALL: [Self; 3] = [Self::Calm, Self::Balanced, Self::Sensitive];
+    pub const ALL: [Self; 3] = [Self::Sensitive, Self::Balanced, Self::Calm];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Calm => "沉稳",
             Self::Balanced => "均衡",
-            Self::Sensitive => "高灵敏",
-        }
-    }
-
-    #[cfg(feature = "settings-ui")]
-    pub fn summary(self) -> &'static str {
-        match self {
-            Self::Calm => "大幅快甩或摇动 3 次",
-            Self::Balanced => "快甩或摇动 2 次",
-            Self::Sensitive => "轻甩即可放大",
+            Self::Sensitive => "轻柔",
         }
     }
 
@@ -266,10 +322,16 @@ pub struct RadialConfig {
     pub profiles: BTreeMap<String, Vec<Page>>,
 }
 
+pub fn default_sectors() -> u8 {
+    6
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Page {
     pub name: String,
+    #[serde(default = "default_sectors")]
+    pub sectors: u8,
     pub items: Vec<RadialItem>,
 }
 
@@ -313,7 +375,39 @@ pub enum DynamicMenuKind {
     ModuleToggles,
     ClipboardHistory,
 }
-#[derive(Clone, Debug, PartialEq, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VolumeOp {
+    Up,
+    Down,
+    ToggleMute,
+    #[serde(skip)]
+    WheelSteps(i16),
+}
+
+impl VolumeOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Up => "增大音量",
+            Self::Down => "减小音量",
+            Self::ToggleMute => "切换静音",
+            Self::WheelSteps(_) => "滚轮调节音量",
+        }
+    }
+}
+
+#[cfg(feature = "settings-ui")]
+impl VolumeOp {
+    pub fn from_legacy_key(keys: &str) -> Option<Self> {
+        match keys.trim().to_ascii_lowercase().as_str() {
+            "volumeup" => Some(Self::Up),
+            "volumedown" => Some(Self::Down),
+            "volumemute" => Some(Self::ToggleMute),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Copy, Serialize, Deserialize)]
 pub enum WindowOp {
     ToggleTopMost,
     Minimize,
@@ -321,10 +415,33 @@ pub enum WindowOp {
     Close,
     CloseSimilar,
     MoveToNextMonitor,
+    LeftHalf,
+    RightHalf,
+    Center,
+    RestoreLayout,
     CycleOpacity,
     LocateExecutable,
 }
-#[derive(Clone, Debug, PartialEq, Copy, Serialize, Deserialize)]
+impl WindowOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ToggleTopMost => "窗口置顶",
+            Self::Minimize => "窗口最小化",
+            Self::ToggleMaximize => "最大化/还原",
+            Self::Close => "关闭窗口",
+            Self::CloseSimilar => "关闭同类窗口",
+            Self::MoveToNextMonitor => "跨屏移动",
+            Self::CycleOpacity => "窗口半透明",
+            Self::LocateExecutable => "定位程序位置",
+            Self::LeftHalf => "左半屏",
+            Self::RightHalf => "右半屏",
+            Self::Center => "窗口居中",
+            Self::RestoreLayout => "恢复上次布局",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Copy, Serialize, Deserialize)]
 pub enum Internal {
     ReloadConfig,
     OpenConfigFile,
@@ -333,6 +450,20 @@ pub enum Internal {
     OpenSettings,
     ExcludeCurrentApp,
     Exit,
+}
+
+impl Internal {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ReloadConfig => "重新加载配置",
+            Self::OpenConfigFile => "打开配置文件",
+            Self::PauseAll => "暂停/恢复全部",
+            Self::TogglePointerStyle => "切换指针样式",
+            Self::OpenSettings => "打开设置中心",
+            Self::ExcludeCurrentApp => "排除当前程序",
+            Self::Exit => "退出 MouseInc-X",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -358,6 +489,9 @@ pub enum Action {
     },
     SendKeys {
         keys: String,
+    },
+    SystemVolume {
+        op: VolumeOp,
     },
     PasteSnippet {
         text: String,
@@ -400,6 +534,7 @@ pub enum Action {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GestureConfig {
+    pub triggers: Vec<crate::gesture::trigger::Trigger>,
     pub draw_trace: bool,
     pub draw_result: bool,
     pub trace_arrow: bool,
@@ -421,6 +556,7 @@ pub struct GestureConfig {
 impl Default for GestureConfig {
     fn default() -> Self {
         Self {
+            triggers: vec![Default::default()],
             draw_trace: true,
             draw_result: true,
             trace_arrow: true,
@@ -490,6 +626,35 @@ pub struct GestureAppGroup {
     pub match_apps: Vec<String>,
     pub ignore_global: bool,
     pub rules: Vec<GestureRule>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GesturePack {
+    Browser,
+    Explorer,
+    Code,
+    Window,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GesturePackInstall {
+    pub app: String,
+    pub pack: GesturePack,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_group: Option<String>,
+    pub entries: Vec<GesturePackEntry>,
+}
+
+// 只有仍与快照相同的绑定归手势包管理。移除时可恢复用户确认覆盖的本地规则。
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GesturePackEntry {
+    pub installed: GestureRule,
+    pub previous: Option<GestureRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_template: Option<GestureTemplate>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -566,9 +731,31 @@ impl Default for EdgeBinding {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VolumeConfig {
+    pub step_percent: u8,
+    pub preview_sound: bool,
+    pub show_osd: bool,
+}
+
+impl Default for VolumeConfig {
+    fn default() -> Self {
+        Self {
+            step_percent: 2,
+            preview_sound: true,
+            show_osd: true,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WheelEdgeConfig {
+    pub volume: VolumeConfig,
+    pub app_volume: bool,
+    pub monitor_brightness: bool,
+    pub taskbar_switch: bool,
     pub left: EdgeBinding,
     pub right: EdgeBinding,
     pub top: EdgeBinding,
@@ -582,12 +769,18 @@ impl Default for WheelEdgeConfig {
     fn default() -> Self {
         let keys = |k: &str| vec![Action::SendKeys { keys: k.into() }];
         Self {
+            volume: VolumeConfig::default(),
+            app_volume: false,
+            monitor_brightness: false,
+            taskbar_switch: false,
             left: EdgeBinding {
                 name: "音量调节".into(),
                 valid: true,
-                up_actions: keys("VolumeUp"),
-                down_actions: keys("VolumeDown"),
-                press_actions: keys("VolumeMute"),
+                up_actions: vec![Action::SystemVolume { op: VolumeOp::Up }],
+                down_actions: vec![Action::SystemVolume { op: VolumeOp::Down }],
+                press_actions: vec![Action::SystemVolume {
+                    op: VolumeOp::ToggleMute,
+                }],
             },
             top: EdgeBinding {
                 name: "标签页切换".into(),
@@ -615,6 +808,33 @@ impl Default for WheelEdgeConfig {
             excluded_apps: vec![],
         }
     }
+}
+
+#[test]
+fn old_wheel_config_keeps_explicit_volume_keys_until_migrated() {
+    let old: WheelEdgeConfig = serde_json::from_str(
+        r#"{
+        "left": {
+            "valid": true,
+            "up_actions": [{"type":"SendKeys","keys":"VolumeUp"}],
+            "down_actions": [{"type":"SendKeys","keys":"VolumeDown"}],
+            "press_actions": [{"type":"SendKeys","keys":"VolumeMute"}]
+        }
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(old.volume, VolumeConfig::default());
+    assert!(!old.app_volume && !old.monitor_brightness && !old.taskbar_switch);
+    assert!(
+        matches!(old.left.up_actions.as_slice(), [Action::SendKeys { keys }] if keys == "VolumeUp")
+    );
+    assert!(
+        matches!(old.left.down_actions.as_slice(), [Action::SendKeys { keys }] if keys == "VolumeDown")
+    );
+    assert!(
+        matches!(old.left.press_actions.as_slice(), [Action::SendKeys { keys }] if keys == "VolumeMute")
+    );
+    assert!(serde_json::from_str::<VolumeOp>(r#"{"WheelSteps":3}"#).is_err());
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -685,6 +905,7 @@ impl Default for HotCornerConfig {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WindowEnhanceConfig {
+    pub snap: crate::enhance::window_enhance::SnapConfig,
     pub alt_drag: bool,
     pub alt_resize: bool,
     pub wheel_through: bool,
@@ -696,6 +917,7 @@ pub struct WindowEnhanceConfig {
 impl Default for WindowEnhanceConfig {
     fn default() -> Self {
         Self {
+            snap: Default::default(),
             alt_drag: true,
             alt_resize: true,
             wheel_through: false,
@@ -740,6 +962,7 @@ pub fn item(label: &str, action: Action) -> RadialItem {
 fn page(name: &str, items: Vec<RadialItem>) -> Page {
     Page {
         name: name.into(),
+        sectors: 6,
         items,
     }
 }
@@ -882,7 +1105,7 @@ impl Default for Config {
             schema_version: 1,
             setup_pending: false,
             modules: ModuleId::defaults(),
-            uninstalled: BTreeSet::new(),
+            uninstalled: BTreeSet::from([ModuleId::BongoCat]),
             extensions: Vec::new(),
             pointer: PointerConfig::default(),
             radial: RadialConfig {
@@ -896,11 +1119,19 @@ impl Default for Config {
                 pages: vec![main, edit],
             },
             gesture: GestureConfig::default(),
+            gesture_packs: vec![],
             hotkeys: HotkeysConfig::default(),
             wheel_edge: WheelEdgeConfig::default(),
             hot_corner: HotCornerConfig::default(),
             window_enhance: WindowEnhanceConfig::default(),
             clipboard: ClipboardConfig::default(),
+            demo_shortcuts: BTreeSet::new(),
+            live_echo: Default::default(),
+            drag_tools: Default::default(),
+            panel_hotkey: String::new(),
+            scenarios: BTreeMap::new(),
+            tray_pins: Vec::new(),
+            bongocat: None,
             theme: ThemeConfig::default(),
             agent: AgentConfig::default(),
             app_profiles: BTreeMap::from([(

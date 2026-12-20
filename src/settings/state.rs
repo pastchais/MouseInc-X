@@ -1,7 +1,145 @@
 use super::*;
 use component::select::SelectState;
 use ipc::client::Client;
+use semver::Version;
+use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
+
+type ModuleSwitches = BTreeMap<ModuleId, bool>;
+
+const HISTORY_LIMIT: usize = 30;
+const AUTO_SAVE_DELAY: Duration = Duration::from_millis(180);
+
+// 会话级撤销栈：只保留内存中的前后配置快照，不写入磁盘，关闭设置窗口即清空。
+#[derive(Clone)]
+struct UndoEntry {
+    before: Config,
+    after: Config,
+    label: String,
+    at: Instant,
+}
+
+#[derive(Default)]
+pub struct History {
+    undo: Vec<UndoEntry>,
+    redo: Vec<UndoEntry>,
+}
+
+impl History {
+    fn push(&mut self, before: Config, after: Config, label: String, now: Instant) {
+        if before == after {
+            return;
+        }
+        self.redo.clear();
+        // 高频滑块在防抖窗口内合并为同一步，避免 Ctrl+Z 需要按几十次。
+        if let Some(last) = self.undo.last_mut()
+            && last.after == before
+            && last.label == label
+            && now.saturating_duration_since(last.at) <= AUTO_SAVE_DELAY
+        {
+            last.after = after;
+            last.at = now;
+            return;
+        }
+        if self.undo.len() >= HISTORY_LIMIT {
+            self.undo.remove(0);
+        }
+        self.undo.push(UndoEntry {
+            before,
+            after,
+            label,
+            at: now,
+        });
+    }
+
+    fn undo(&mut self) -> Option<UndoEntry> {
+        let entry = self.undo.pop()?;
+        self.redo.push(entry.clone());
+        Some(entry)
+    }
+
+    fn redo(&mut self) -> Option<UndoEntry> {
+        let entry = self.redo.pop()?;
+        self.undo.push(entry.clone());
+        Some(entry)
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+}
+
+#[derive(Clone)]
+pub struct Toast {
+    pub message: String,
+    pub since: Instant,
+    pub undo: bool,
+}
+
+fn describe_change(before: &Config, after: &Config) -> String {
+    let module_changes: Vec<_> = before
+        .modules
+        .iter()
+        .filter_map(|(&id, &was)| {
+            let now = *after.modules.get(&id)?;
+            (was != now).then_some((id, now))
+        })
+        .collect();
+    if let [(id, enabled)] = module_changes.as_slice() {
+        return format!(
+            "{} {}",
+            if *enabled { "已开启" } else { "已关闭" },
+            id.label()
+        );
+    }
+    if module_changes.len() > 1 {
+        return format!("已更新 {} 个模块", module_changes.len());
+    }
+    let added: Vec<_> = before
+        .uninstalled
+        .difference(&after.uninstalled)
+        .copied()
+        .collect();
+    let removed: Vec<_> = after
+        .uninstalled
+        .difference(&before.uninstalled)
+        .copied()
+        .collect();
+    if let [id] = added.as_slice() {
+        return format!("已添加 {}", id.label());
+    }
+    if let [id] = removed.as_slice() {
+        return format!("已移除 {}", id.label());
+    }
+    if before.theme.preset != after.theme.preset {
+        return format!("已切换主题 {}", after.theme.preset.label());
+    }
+    if before.theme.appearance != after.theme.appearance {
+        return format!("已切换为 {}", after.theme.appearance.label());
+    }
+    let diff = config::diff::compute_diff(before, after);
+    let Some(first) = diff.first() else {
+        return "已更新设置".into();
+    };
+    let leaf = first
+        .field
+        .rsplit(" · ")
+        .next()
+        .unwrap_or(&first.field)
+        .to_owned();
+    match first.after.as_str() {
+        "开" => format!("已开启 {leaf}"),
+        "关" => format!("已关闭 {leaf}"),
+        "已添加" => format!("已添加 {leaf}"),
+        "已移除" => format!("已移除 {leaf}"),
+        _ => format!("已更新 {leaf}"),
+    }
+}
 
 fn running_mouseinc() -> Option<PathBuf> {
     use windows::{
@@ -62,13 +200,40 @@ pub enum Job {
     FetchClipboard,
     ClearClipboard,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BongoCatStatus {
+    #[default]
+    NotAdded,
+    Pending,
+    Bound,
+    Running,
+    NeedsRepair,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BongoCatSnapshot {
+    pub status: BongoCatStatus,
+    pub path: Option<PathBuf>,
+    pub error: Option<String>,
+}
+pub struct BongoCatDownload {
+    pub handle: crate::bongocat::ProgressHandle,
+    pub progress: crate::bongocat::Progress,
+}
+
 #[derive(Default, PartialEq)]
 pub struct Status {
     pub online: bool,
+    pub compatibility_error: Option<String>,
+    module_switches: ModuleSwitches,
     pub paused: bool,
     pub running: Vec<ModuleId>,
     pub hotkey_error: Option<String>,
     pub hotkey_conflicts: Vec<String>,
+}
+impl Status {
+    pub(super) fn ready(&self) -> bool {
+        self.online && self.compatibility_error.is_none()
+    }
 }
 enum Event {
     Status(Status),
@@ -91,6 +256,93 @@ fn send(client: &mut Client, r: Request) -> Result<Reply> {
         r => Ok(r),
     }
 }
+fn compatibility_error(version: &str) -> Option<String> {
+    if Version::parse(version).is_ok_and(|v| v >= Version::new(0, 14, 0)) {
+        return None;
+    }
+    Some(format!(
+        "常驻核心版本 {version} 与设置中心不兼容。请先从托盘退出旧核心，再启动新版 MouseInc-X。"
+    ))
+}
+
+fn bongocat_status_from_binding(
+    installed: bool,
+    has_binding: bool,
+    binding_valid: bool,
+    running: bool,
+) -> BongoCatStatus {
+    if !installed {
+        BongoCatStatus::NotAdded
+    } else if !has_binding {
+        BongoCatStatus::Pending
+    } else if !binding_valid {
+        BongoCatStatus::NeedsRepair
+    } else if running {
+        BongoCatStatus::Running
+    } else {
+        BongoCatStatus::Bound
+    }
+}
+
+fn detect_bongocat_snapshot(cfg: &Config) -> BongoCatSnapshot {
+    if !cfg.installed(ModuleId::BongoCat) {
+        return BongoCatSnapshot {
+            status: bongocat_status_from_binding(false, false, false, false),
+            ..BongoCatSnapshot::default()
+        };
+    }
+    if cfg.bongocat.is_none() {
+        return BongoCatSnapshot {
+            status: bongocat_status_from_binding(true, false, false, false),
+            ..BongoCatSnapshot::default()
+        };
+    }
+    match crate::bongocat::bound_path(cfg) {
+        Ok(path) => BongoCatSnapshot {
+            status: bongocat_status_from_binding(true, true, true, crate::bongocat::running(&path)),
+            path: Some(path),
+            error: None,
+        },
+        Err(error) => BongoCatSnapshot {
+            status: bongocat_status_from_binding(true, true, false, false),
+            path: None,
+            error: Some(format!("{error:#}")),
+        },
+    }
+}
+
+fn read_status(pipe: &mut Client) -> Result<Status> {
+    let Reply::Status {
+        version,
+        paused,
+        running,
+        module_switches,
+        hotkey_error,
+        hotkey_conflicts,
+        ..
+    } = send(pipe, Request::GetStatus)?
+    else {
+        bail!("常驻核心状态响应异常")
+    };
+    Ok(Status {
+        online: true,
+        compatibility_error: compatibility_error(&version),
+        module_switches,
+        paused,
+        running,
+        hotkey_error,
+        hotkey_conflicts,
+    })
+}
+
+fn merge_switches(baseline: &ModuleSwitches, draft: &mut Config, latest: &ModuleSwitches) {
+    for (&id, &enabled) in latest {
+        if draft.installed(id) && draft.modules.get(&id) == baseline.get(&id) {
+            draft.modules.insert(id, enabled);
+        }
+    }
+}
+
 fn execute(job: Job, client: Option<&mut Client>, path: &std::path::Path) -> Result<Event> {
     if let Job::Practice(kind, cfg) = job {
         let Some(pipe) = client else {
@@ -117,7 +369,7 @@ fn execute(job: Job, client: Option<&mut Client>, path: &std::path::Path) -> Res
     }
     let Some(pipe) = client else {
         return match job {
-            Job::Poll => Ok(Event::Status(Status::default())),
+            Job::Poll | Job::FetchClipboard => Ok(Event::Status(Status::default())),
             Job::Cancel => Ok(Event::Cancelled),
             _ => bail!("常驻核心已离线"),
         };
@@ -154,28 +406,13 @@ fn execute(job: Job, client: Option<&mut Client>, path: &std::path::Path) -> Res
         Job::Poll => (),
         Job::Save(_) | Job::Reload | Job::Practice(..) => unreachable!(),
     }
-    let Reply::Status {
-        paused,
-        running,
-        hotkey_error,
-        hotkey_conflicts,
-        ..
-    } = send(pipe, Request::GetStatus)?
-    else {
-        bail!("常驻核心状态响应异常")
-    };
-    Ok(Event::Status(Status {
-        online: true,
-        paused,
-        running,
-        hotkey_error,
-        hotkey_conflicts,
-    }))
+    read_status(pipe).map(Event::Status)
 }
-fn worker(path: PathBuf, name: String, rx: Receiver<Job>, tx: Sender<Event>) {
+fn worker(path: PathBuf, name: String, rx: Receiver<(Job, ModuleSwitches)>, tx: Sender<Event>) {
     let mut conn = None;
+    let mut compatible = false;
     let mut next_legacy_check = Instant::now();
-    while let Ok(job) = rx.recv() {
+    while let Ok((mut job, baseline)) = rx.recv() {
         if matches!(job, Job::Poll) && Instant::now() >= next_legacy_check {
             next_legacy_check = Instant::now() + Duration::from_secs(4);
             let running = running_mouseinc();
@@ -193,7 +430,10 @@ fn worker(path: PathBuf, name: String, rx: Receiver<Job>, tx: Sender<Event>) {
         }
         if conn.is_none() {
             match Client::open(&name) {
-                Ok(c) => conn = Some(c),
+                Ok(c) => {
+                    conn = Some(c);
+                    compatible = false;
+                }
                 Err(e)
                     if e.downcast_ref::<std::io::Error>()
                         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
@@ -205,12 +445,34 @@ fn worker(path: PathBuf, name: String, rx: Receiver<Job>, tx: Sender<Event>) {
                 }
             }
         }
-        let event = match execute(job, conn.as_mut(), &path) {
+        let background = matches!(job, Job::Poll | Job::FetchClipboard);
+        let result = (|| -> Result<Event> {
+            // 首次连接只发旧核心也支持的状态查询。写入前再核对一次，覆盖两次轮询之间的托盘操作。
+            if let Some(pipe) = conn.as_mut()
+                && (!compatible || !baseline.is_empty())
+            {
+                let status = read_status(pipe)?;
+                compatible = status.ready();
+                if matches!(job, Job::Poll) || !compatible {
+                    return Ok(Event::Status(status));
+                }
+                if let Job::Save(cfg) | Job::Preview(_, cfg, _) = &mut job {
+                    merge_switches(&baseline, cfg, &status.module_switches);
+                }
+                tx.send(Event::Status(status))
+                    .map_err(|_| anyhow::anyhow!("设置中心已关闭"))?;
+            }
+            execute(job, conn.as_mut(), &path)
+        })();
+        let event = match result {
             Ok(event) => event,
             Err(e) => {
                 if e.is::<std::io::Error>() {
                     conn = None;
                     let _ = tx.send(Event::Status(Status::default()));
+                    if background {
+                        continue;
+                    }
                 }
                 Event::Error(format!("{e:#}"))
             }
@@ -226,8 +488,14 @@ pub enum HotkeyTarget {
     GlobalRule(usize),
     ActionSendKeys,
 }
+pub struct RunningApp {
+    pub name: String,
+    pub title: String,
+    pub icon: Option<std::sync::Arc<RenderImage>>,
+}
 #[derive(Default)]
 pub struct Controls {
+    pub template_names: HashMap<String, Entity<InputState>>,
     pub scan_apps: Option<Task<()>>,
     pub inputs: HashMap<&'static str, Entity<InputState>>,
     pub selects: HashMap<&'static str, Entity<SelectState<Vec<String>>>>,
@@ -235,18 +503,29 @@ pub struct Controls {
     pub area: Option<Entity<component::input::TextareaState>>,
 }
 pub struct Settings {
+    pub echo_preview: views::presentation::Preview,
+    pub scheme: Option<schemes::Options>,
+    pub reviewing: bool,
     pub maintenance: maintenance::Maintenance,
     pub path: PathBuf,
     pub saved: Config,
     pub draft: Config,
     pub status: Status,
+    pub bongocat: BongoCatSnapshot,
+    pub bongocat_download: Option<BongoCatDownload>,
     pub preview: bool,
     pub busy: bool,
     pub error: String,
     pub view: usize,
     pub pos: Position,
     pub app: String,
-    pub running_apps: Option<Vec<String>>,
+    pub running_apps: Option<Vec<RunningApp>>,
+    pub app_icons: HashMap<String, Option<std::sync::Arc<RenderImage>>>,
+    pub manual_app: bool,
+    pub picker_active: bool,
+    pub picker_token: u64,
+    pub picker_overlay: Option<crate::radial::overlay::Overlay>,
+    pub picker_hwnd: Option<isize>,
     pub gesture_scope: Option<usize>,
     pub gesture_rule: Option<usize>,
     pub gesture_template: Option<usize>,
@@ -266,6 +545,8 @@ pub struct Settings {
     pub legacy: Option<PathBuf>,
     pub legacy_error: Option<String>,
     pub setup: Option<Setup>,
+    pub setup_completion_pending: bool,
+    pub show_setup_completion: bool,
     pub removing: Option<ModuleId>,
     pub managing: bool,
     pub enabled_only: bool,
@@ -274,27 +555,37 @@ pub struct Settings {
     pub player: Entity<gif_player::Player>,
     pub exporting: bool,
     pub gesture_preview: Option<(String, String)>,
+    pub gesture_gif: Option<(String, String)>,
+    pub gif_modal_player: Option<Entity<gif_player::Player>>,
     pub recording_preview: bool,
-    pub toast: Option<(String, Instant)>,
+    pub toast: Option<Toast>,
+    pub echo_advanced: bool,
     pub title_dark: Option<bool>,
     pub recording_hotkey: Option<HotkeyTarget>,
     pub action_advanced: bool,
     pub controls: Controls,
+    pub font_fallbacks: FontFallbacks,
+    pub extensions_nav_open: bool,
     pub focus: FocusHandle,
     pub query: Option<SearchPalette>,
     pub advanced: bool,
     pub reset: bool,
     pub json: bool,
     pub hover: Option<usize>,
+    pub radial_needle: f32,
+    pub radial_scroll: f32,
     pub creating: bool,
     pub step: Vec<usize>,
     pub numbers: HashMap<&'static str, String>,
     changes: std::cell::OnceCell<Vec<config::diff::DiffEntry>>,
-    tx: Sender<Job>,
+    tx: Sender<(Job, ModuleSwitches)>,
     rx: Receiver<Event>,
     revision: u64,
     due: Option<Instant>,
     poll: Instant,
+    pub(super) undo_baseline: Config,
+    history: History,
+    last_change_at: Option<Instant>,
 }
 impl Settings {
     pub fn new(
@@ -329,16 +620,27 @@ impl Settings {
             .cloned()
             .unwrap_or_default();
         let last_theme = saved.theme.clone();
+        let bongocat = detect_bongocat_snapshot(&saved);
+        let (_, fallback_fonts, _) = resolve_fonts(&[]);
+        let font_fallbacks = FontFallbacks::from_fonts(fallback_fonts);
+        let undo_baseline = saved.clone();
         Self {
+            echo_preview: Default::default(),
+            scheme: None,
+            reviewing: false,
             path,
             maintenance: maintenance::Maintenance::new(),
             setup: saved.setup_pending.then(|| Setup::new(&saved)),
+            setup_completion_pending: false,
+            show_setup_completion: false,
             managing: false,
             enabled_only: false,
             removing: None,
             draft: saved.clone(),
             saved,
             status: Status::default(),
+            bongocat,
+            bongocat_download: None,
             preview: false,
             busy: false,
             error: String::new(),
@@ -346,6 +648,12 @@ impl Settings {
             pos: Position::default(),
             app,
             running_apps: None,
+            app_icons: HashMap::new(),
+            manual_app: false,
+            picker_active: false,
+            picker_token: 0,
+            picker_overlay: None,
+            picker_hwnd: None,
             gesture_scope: Some(0),
             gesture_rule: None,
             gesture_template: None,
@@ -369,18 +677,25 @@ impl Settings {
             player: cx.new(|_| gif_player::Player::new()),
             exporting: false,
             gesture_preview: None,
+            gesture_gif: None,
+            gif_modal_player: None,
             recording_preview: false,
             toast: None,
+            echo_advanced: false,
             title_dark: None,
             recording_hotkey: None,
             action_advanced: false,
             controls: Controls::default(),
+            font_fallbacks,
+            extensions_nav_open: true,
             focus,
             query: None,
             advanced: false,
             reset: false,
             json: false,
             hover: None,
+            radial_needle: -std::f32::consts::FRAC_PI_2,
+            radial_scroll: 0.,
             creating: false,
             step: vec![],
             numbers: HashMap::new(),
@@ -390,12 +705,35 @@ impl Settings {
             revision: 0,
             due: None,
             poll: Instant::now(),
+            undo_baseline,
+            history: History::default(),
+            last_change_at: None,
         }
     }
     pub fn toast(&mut self, message: impl Into<String>) {
-        self.toast = Some((message.into(), Instant::now()));
+        let now = Instant::now();
+        // 改动后紧跟着的显式提示（例如“请选择快捷键演示”）仍然可以撤销上一步。
+        let undo = self
+            .last_change_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_millis(200))
+            && self.history.can_undo();
+        self.toast = Some(Toast {
+            message: message.into(),
+            since: now,
+            undo,
+        });
     }
     pub fn submit(&mut self, job: Job) {
+        if let Some(message) = &self.status.compatibility_error
+            && !matches!(job, Job::Poll)
+        {
+            if matches!(job, Job::Cancel) {
+                self.replace(self.saved.clone());
+            } else {
+                self.error.clone_from(message);
+            }
+            return;
+        }
         if matches!(
             job,
             Job::Save(_) | Job::Reload | Job::Cancel | Job::Practice(..)
@@ -403,20 +741,46 @@ impl Settings {
             self.busy = true;
             self.due = None;
         }
-        if self.tx.send(job).is_err() {
+        let baseline = if matches!(job, Job::Save(_) | Job::Preview(..)) {
+            self.saved.modules.clone()
+        } else {
+            ModuleSwitches::new()
+        };
+        if self.tx.send((job, baseline)).is_err() {
             self.busy = false;
             self.error = "设置通信线程已退出".into()
         }
     }
     pub fn clear_controls(&mut self) {
+        self.echo_preview.stop();
+        self.cancel_picker();
         self.controls = Controls::default();
         self.running_apps = None;
+        self.manual_app = false;
         self.step.clear();
         self.hover = None;
         self.recording_hotkey = None;
         self.action_advanced = false;
     }
+    pub fn cancel_picker(&mut self) {
+        if !self.picker_active && self.picker_overlay.is_none() {
+            return;
+        }
+        self.picker_active = false;
+        self.picker_token = self.picker_token.wrapping_add(1);
+        if let Some(overlay) = self.picker_overlay.take() {
+            overlay.hide();
+        }
+        self.picker_hwnd = None;
+    }
     pub fn replace(&mut self, cfg: Config) {
+        self.bongocat = detect_bongocat_snapshot(&cfg);
+        self.scheme = None;
+        self.reviewing = false;
+        self.history.clear();
+        self.undo_baseline = cfg.clone();
+        self.due = None;
+        self.last_change_at = None;
         self.query = None;
         self.changes.take();
         self.clear_controls();
@@ -445,12 +809,21 @@ impl Settings {
         self.enhance_slot = 0;
         self.extension = 0;
         self.clipboard_items.clear();
+        self.poll = Instant::now();
     }
     pub fn go(&mut self, view: usize) {
+        if matches!(view, 0 | search::BONGOCAT) {
+            self.refresh_bongocat_status();
+        }
+        self.scheme = None;
+        self.reviewing = false;
         if self.view == 9 || view == 9 {
             self.enhance_action = 0;
         }
         self.view = view;
+        if view == search::PRESENTATION {
+            self.poll = Instant::now();
+        }
         self.removing = None;
         self.managing = false;
         self.enabled_only = false;
@@ -458,6 +831,9 @@ impl Settings {
         self.gesture_drawing = false;
         self.clear_controls();
         self.reset = false;
+    }
+    pub fn refresh_bongocat_status(&mut self) {
+        self.bongocat = detect_bongocat_snapshot(&self.draft);
     }
     pub fn select_enhancement(&mut self, tab: usize) {
         self.enhance_tab = tab;
@@ -482,35 +858,126 @@ impl Settings {
         self.changes
             .get_or_init(|| config::diff::compute_diff(&self.saved, &self.draft))
     }
+    pub fn open_review(&mut self) {
+        self.go(6);
+        self.reviewing = true;
+        self.due = None;
+    }
+    pub fn toggle_extensions_nav(&mut self) {
+        self.extensions_nav_open = !self.extensions_nav_open;
+    }
     pub fn save_draft(&mut self) -> Result<()> {
         if self.busy || !self.dirty() {
             return Ok(());
         }
         self.validation()?;
+        if !self.reviewing && self.needs_review() {
+            self.open_review();
+            return Ok(());
+        }
         self.submit(Job::Save(Box::new(self.draft.clone())));
         Ok(())
     }
     pub fn changed(&mut self) {
+        if self.draft == self.undo_baseline {
+            self.changes.take();
+            self.revision += 1;
+            return;
+        }
+        let before = std::mem::replace(&mut self.undo_baseline, self.draft.clone());
+        let label = describe_change(&before, &self.draft);
+        let now = Instant::now();
+        self.history
+            .push(before, self.draft.clone(), label.clone(), now);
+        self.after_change(Some(label), now);
+    }
+    fn after_change(&mut self, label: Option<String>, now: Instant) {
         self.changes.take();
         self.revision += 1;
         self.preview = false;
         self.error.clear();
-        self.due = self
-            .setup
-            .is_none()
-            .then(|| Instant::now() + Duration::from_millis(180));
-    }
-    pub fn quick_commit(&mut self, was_clean: bool) {
-        if was_clean && !self.busy && self.validation().is_ok() {
-            self.changes.take();
-            self.submit(Job::Save(Box::new(self.draft.clone())));
+        if self.setup.is_none() && !self.reviewing {
+            self.due = Some(now + AUTO_SAVE_DELAY);
+            if let Some(label) = label {
+                self.last_change_at = Some(now);
+                let preserve = self.toast.as_ref().is_some_and(|toast| {
+                    !toast.undo
+                        && now.saturating_duration_since(toast.since) < Duration::from_millis(120)
+                });
+                if preserve {
+                    if let Some(toast) = &mut self.toast {
+                        toast.undo = true;
+                    }
+                } else {
+                    self.toast = Some(Toast {
+                        message: label,
+                        since: now,
+                        undo: true,
+                    });
+                }
+            }
         } else {
-            self.changed();
+            self.due = None;
         }
+    }
+    // 批量确认/导入等一次性替换配置后调用：替换本身不触发自动保存，这里补记撤销并安排保存。
+    pub fn commit_replaced(&mut self, before: Config, label: impl Into<String>) {
+        let label = label.into();
+        let now = Instant::now();
+        self.history
+            .push(before, self.draft.clone(), label.clone(), now);
+        self.undo_baseline = self.draft.clone();
+        self.after_change(Some(label), now);
+    }
+    fn restore_history(&mut self, cfg: Config, message: String) {
+        self.bongocat = detect_bongocat_snapshot(&cfg);
+        self.clear_controls();
+        self.numbers.clear();
+        self.draft = cfg;
+        self.undo_baseline = self.draft.clone();
+        self.changes.take();
+        self.revision += 1;
+        self.preview = false;
+        self.error.clear();
+        let now = Instant::now();
+        self.last_change_at = Some(now);
+        if self.setup.is_none() && !self.reviewing {
+            self.due = Some(now + AUTO_SAVE_DELAY);
+        }
+        self.toast = Some(Toast {
+            message,
+            since: now,
+            undo: false,
+        });
+    }
+    pub fn undo(&mut self) -> bool {
+        if self.busy || self.setup.is_some() || self.reviewing {
+            return false;
+        }
+        let Some(entry) = self.history.undo() else {
+            return false;
+        };
+        self.restore_history(entry.before, format!("已撤销 · {}", entry.label));
+        true
+    }
+    pub fn redo(&mut self) -> bool {
+        if self.busy || self.setup.is_some() || self.reviewing {
+            return false;
+        }
+        let Some(entry) = self.history.redo() else {
+            return false;
+        };
+        self.restore_history(entry.after, format!("已重做 · {}", entry.label));
+        true
     }
     pub fn demo(&mut self, request: Request) -> Result<()> {
         self.validation()?;
         ensure!(self.status.online, "请先启动常驻核心");
+        ensure!(
+            self.status.compatibility_error.is_none(),
+            "请先启动兼容版本的常驻核心"
+        );
+        ensure!(!self.status.paused, "请先恢复常驻核心");
         self.due = None;
         if !self.dirty() {
             self.submit(Job::Demo(request));
@@ -543,17 +1010,45 @@ impl Settings {
         self.submit(Job::Practice(kind, Box::new(cfg)));
         Ok(())
     }
+    pub(super) fn open_module(&mut self, id: ModuleId) {
+        if self.setup.is_some() || !self.draft.installed(id) {
+            self.toast("请完成起始配置并确认模块已添加");
+            return;
+        }
+        self.query = None;
+        let target = search::module_target(id);
+        self.go(target.view());
+        if let search::Target::Enhancement { tab, .. } = target {
+            self.select_enhancement(tab);
+        }
+    }
+
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self.maintenance.restart {
             cx.quit();
             return;
         }
-        if let Some((_, since)) = &self.toast
-            && since.elapsed() >= Duration::from_millis(2550)
+        if let Some(download) = &mut self.bongocat_download {
+            let progress = download.handle.snapshot();
+            if progress != download.progress {
+                download.progress = progress;
+                cx.notify();
+            }
+        }
+        if let Some(toast) = &self.toast
+            && toast.since.elapsed() >= Duration::from_millis(2550)
         {
-            if since.elapsed() >= Duration::from_secs(3) {
+            if toast.since.elapsed() >= Duration::from_secs(3) {
                 self.toast = None;
             }
+            cx.notify();
+        }
+        let active = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
+        if !active.is_invalid()
+            && !self.busy
+            && let Some(id) = take_module(active)
+        {
+            self.open_module(id);
             cx.notify();
         }
         while let Ok(event) = self.rx.try_recv() {
@@ -574,14 +1069,37 @@ impl Settings {
                     self.legacy_error = issue;
                 }
                 Event::Status(status) => {
-                    if status == self.status {
+                    if status.compatibility_error.is_some() {
+                        self.busy = false;
+                    }
+                    // 保存后托盘可能在下一轮查询前切回旧值，此时两次状态相同，本地基线却已变化。
+                    let switches_changed = status.ready()
+                        && status.module_switches.iter().any(|(id, enabled)| {
+                            self.saved.installed(*id) && self.saved.modules.get(id) != Some(enabled)
+                        });
+                    if status == self.status && !switches_changed {
                         continue;
                     }
-                    if !status.online {
+                    if self.status.compatibility_error.as_ref() == Some(&self.error) {
+                        self.error.clear();
+                    }
+                    if !status.ready() {
                         self.preview = false;
                         self.clipboard_items.clear();
+                    } else if switches_changed {
+                        merge_switches(
+                            &self.saved.modules,
+                            &mut self.draft,
+                            &status.module_switches,
+                        );
+                        for (&id, &enabled) in &status.module_switches {
+                            if self.saved.installed(id) {
+                                self.saved.modules.insert(id, enabled);
+                            }
+                        }
+                        self.changes.take();
                     }
-                    if status.online && !self.status.online && self.dirty() {
+                    if status.ready() && !self.status.ready() && self.dirty() && !self.busy {
                         self.due = Some(Instant::now());
                     }
                     self.status = status;
@@ -612,24 +1130,32 @@ impl Settings {
                     self.poll = Instant::now();
                 }
                 Event::Saved(cfg) => {
+                    let setup_completed = self.setup_completion_pending && !cfg.setup_pending;
                     self.saved = *cfg;
+                    self.reviewing = false;
                     self.changes.take();
                     if self.setup.is_some() && !self.saved.setup_pending {
                         self.setup = None;
                         self.replace(self.saved.clone());
                         self.go(0);
                     }
-                    self.toast(if !self.status.online {
-                        "设置已保存到本机"
-                    } else if self.status.paused {
-                        "设置已保存，恢复运行后生效"
-                    } else {
-                        "设置已保存并生效"
-                    });
+                    if setup_completed {
+                        self.setup_completion_pending = false;
+                        self.show_setup_completion = true;
+                        self.go(0);
+                    }
                     self.poll = Instant::now();
                     self.preview = false;
                     self.busy = false;
                     self.error.clear();
+                    // 自动保存不弹通用提示，避免覆盖带“撤销”按钮的变更 Toast。
+                    if self.setup.is_none()
+                        && !self.reviewing
+                        && self.draft != self.saved
+                        && self.due.is_none()
+                    {
+                        self.due = Some(Instant::now() + AUTO_SAVE_DELAY);
+                    }
                 }
                 Event::Loaded(cfg) => {
                     self.saved = *cfg;
@@ -638,8 +1164,13 @@ impl Settings {
                     self.error.clear();
                 }
                 Event::Cancelled => {
+                    self.setup_completion_pending = false;
+                    self.show_setup_completion = false;
                     if self.dirty() {
                         self.replace(self.saved.clone());
+                        if self.saved.setup_pending {
+                            self.setup = Some(Setup::new(&self.saved));
+                        }
                     } else {
                         self.preview = false;
                     }
@@ -671,8 +1202,12 @@ impl Settings {
             if self.view == 6 && self.maintenance.refresh() {
                 cx.notify();
             }
+            if self.view == search::BONGOCAT {
+                self.refresh_bongocat_status();
+                cx.notify();
+            }
             self.submit(Job::Poll);
-            if self.status.online
+            if self.status.ready()
                 && self.view == 5
                 && self.enhance_tab == 4
                 && self.draft.installed(ModuleId::ClipboardTools)
@@ -680,19 +1215,177 @@ impl Settings {
                 self.submit(Job::FetchClipboard);
             }
         }
-        if self.setup.is_none() && !self.busy && self.due.is_some_and(|due| Instant::now() >= due) {
+        if self.setup.is_none()
+            && !self.reviewing
+            && !self.busy
+            && self.due.is_some_and(|due| Instant::now() >= due)
+        {
             self.due = None;
-            if self.status.online && self.validation().is_ok() {
-                if self.dirty() {
-                    self.submit(Job::Preview(
-                        self.revision,
-                        Box::new(self.draft.clone()),
-                        None,
-                    ))
-                } else {
-                    self.submit(Job::Cancel)
+            if self.validation().is_ok() {
+                if self.draft != self.saved {
+                    self.submit(Job::Save(Box::new(self.draft.clone())));
+                } else if self.preview {
+                    self.submit(Job::Cancel);
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BongoCatStatus, Config, History, ModuleId, bongocat_status_from_binding,
+        compatibility_error, describe_change, merge_switches,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn bongocat_status_distinguishes_connection_states() {
+        assert_eq!(
+            bongocat_status_from_binding(false, false, false, false),
+            BongoCatStatus::NotAdded
+        );
+        assert_eq!(
+            bongocat_status_from_binding(true, false, false, false),
+            BongoCatStatus::Pending
+        );
+        assert_eq!(
+            bongocat_status_from_binding(true, true, false, false),
+            BongoCatStatus::NeedsRepair
+        );
+        assert_eq!(
+            bongocat_status_from_binding(true, true, true, false),
+            BongoCatStatus::Bound
+        );
+        assert_eq!(
+            bongocat_status_from_binding(true, true, true, true),
+            BongoCatStatus::Running
+        );
+    }
+
+    #[test]
+    fn version_gate_rejects_legacy_and_unrecognized_cores() {
+        assert!(compatibility_error("0.9.1").is_some());
+        assert!(compatibility_error("0.10.0").is_some());
+        assert!(compatibility_error("0.11.0-rc.1").is_some());
+        assert!(compatibility_error("unknown").is_some());
+        assert!(compatibility_error("0.11.0").is_some());
+        assert!(compatibility_error("0.14.0").is_none());
+    }
+
+    #[test]
+    fn tray_updates_preserve_local_module_edits_and_uninstalls() -> anyhow::Result<()> {
+        let mut draft = Config::default();
+        let baseline = draft.modules.clone();
+        draft.set_enabled(ModuleId::LiveEcho, true)?;
+        draft.set_installed(ModuleId::SelectionBar, false)?;
+        draft.gesture.sensitive = 73;
+        let mut latest = baseline.clone();
+        latest.insert(ModuleId::MouseGesture, true);
+        latest.insert(ModuleId::SelectionBar, true);
+        merge_switches(&baseline, &mut draft, &latest);
+        assert!(draft.modules[&ModuleId::MouseGesture]);
+        assert!(draft.modules[&ModuleId::LiveEcho]);
+        assert!(!draft.modules[&ModuleId::SelectionBar]);
+        assert_eq!(draft.gesture.sensitive, 73);
+        crate::config::validate(&draft)
+    }
+    #[test]
+    fn history_describes_changes_merges_slider_steps_and_round_trips_redo() {
+        let base = Config::default();
+        let mut toggled = base.clone();
+        toggled.set_enabled(ModuleId::MouseGesture, true).unwrap();
+        assert_eq!(describe_change(&base, &toggled), "已开启 鼠标手势");
+
+        let mut themed = toggled.clone();
+        themed.theme.preset = crate::config::ThemePreset::Tactile;
+        assert_eq!(describe_change(&toggled, &themed), "已切换主题 素陶暖");
+        let mut appearance = themed.clone();
+        appearance.theme.appearance = crate::config::ThemeAppearance::Dark;
+        assert_eq!(describe_change(&themed, &appearance), "已切换为 深色");
+        let mut scaled = appearance.clone();
+        scaled.pointer.max_scale = 3.0;
+        assert_eq!(describe_change(&appearance, &scaled), "已更新 最大倍率");
+        let mut added = base.clone();
+        added
+            .set_installed(ModuleId::ClipboardTools, false)
+            .unwrap();
+        assert_eq!(describe_change(&base, &added), "已移除 剪贴板历史");
+        assert_eq!(describe_change(&added, &base), "已添加 剪贴板历史");
+
+        let t0 = Instant::now();
+        let mut history = History::default();
+        let first = base.clone();
+        let mut second = first.clone();
+        second.pointer.max_scale = 3.0;
+        let mut third = second.clone();
+        third.pointer.max_scale = 3.5;
+        history.push(first.clone(), second.clone(), "已更新 最大倍率".into(), t0);
+        history.push(
+            second.clone(),
+            third.clone(),
+            "已更新 最大倍率".into(),
+            t0 + Duration::from_millis(120),
+        );
+        assert_eq!(history.undo.len(), 1);
+        assert!(history.undo[0].before == first);
+        assert!(history.undo[0].after == third);
+
+        history.push(
+            third.clone(),
+            toggled.clone(),
+            "已开启 鼠标手势".into(),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(history.undo.len(), 2);
+        let undone = history.undo().unwrap();
+        assert!(undone.before == third);
+        assert!(undone.after == toggled);
+        assert_eq!(history.undo.len(), 1);
+        assert_eq!(history.redo.len(), 1);
+        let undone = history.undo().unwrap();
+        assert!(undone.before == first);
+        assert!(undone.after == third);
+        let redone = history.redo().unwrap();
+        assert!(redone.after == third);
+        assert_eq!(history.undo.len(), 1);
+        assert_eq!(history.redo.len(), 1);
+
+        // 新改动会清空重做分支。
+        history.push(
+            first.clone(),
+            added.clone(),
+            "已移除 剪贴板历史".into(),
+            t0 + Duration::from_secs(2),
+        );
+        assert!(history.redo.is_empty());
+    }
+
+    #[test]
+    fn history_is_bounded_to_thirty_steps() {
+        let base = Config::default();
+        let mut history = History::default();
+        let mut current = base;
+        let t0 = Instant::now();
+        for i in 0..40 {
+            let mut next = current.clone();
+            next.pointer.max_scale = i as f32 + 1.0;
+            history.push(
+                current.clone(),
+                next.clone(),
+                format!("step {i}"),
+                t0 + Duration::from_secs(i + 1),
+            );
+            current = next;
+        }
+        assert_eq!(history.undo.len(), 30);
+        assert_eq!(history.undo.first().unwrap().label, "step 10");
+        assert_eq!(history.undo.last().unwrap().label, "step 39");
+        for _ in 0..30 {
+            assert!(history.undo().is_some());
+        }
+        assert!(history.undo().is_none());
+        assert_eq!(history.redo.len(), 30);
     }
 }

@@ -104,15 +104,11 @@ impl Pointer {
             self.foreground = fg;
             self.name = context::process_name(fg);
         }
-        if cfg
-            .pointer
-            .excluded_apps
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(&self.name))
-        {
+        let policy = cfg.module_policy(ModuleId::PointerLocator, &self.name);
+        if policy.excluded {
             return false;
         }
-        if !self.previewing && !cfg.enabled_for(ModuleId::PointerLocator, &self.name) {
+        if !self.previewing && !policy.effective {
             return false;
         }
         !cfg.pointer.pause_in_fullscreen || !context::fullscreen(fg)
@@ -172,7 +168,8 @@ impl Pointer {
         self.frame(now, cfg)
     }
     pub fn frame(&mut self, now: u64, cfg: &Config) -> Result<()> {
-        let Some(scale) = self.detector.scale(now, &cfg.pointer) else {
+        let motion = crate::theme::system_animations_enabled();
+        let Some(effect) = self.detector.effect(now, &cfg.pointer, motion) else {
             self.interrupt();
             return Ok(());
         };
@@ -184,7 +181,7 @@ impl Pointer {
             self.interrupt();
             return Ok(());
         }
-        let Ok((_, dpi)) = context::screen(cursor.ptScreenPos) else {
+        let Ok((monitor, dpi)) = context::screen(cursor.ptScreenPos) else {
             self.interrupt();
             return Ok(());
         };
@@ -197,10 +194,12 @@ impl Pointer {
             &self.window,
             image,
             cursor.ptScreenPos,
-            scale,
+            effect.scale,
             dpi,
             cfg.pointer.style,
             pal.halo,
+            effect,
+            monitor,
         )
     }
 }

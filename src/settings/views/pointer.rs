@@ -2,7 +2,7 @@ use super::*;
 use config::{PointerSensitivityPreset, Style};
 
 impl Settings {
-    fn slider(
+    pub(super) fn slider(
         &mut self,
         key: &'static str,
         value: f32,
@@ -40,48 +40,24 @@ impl Settings {
         } else {
             PointerSensitivityPreset::detect(&p)
         };
-        let primary = cx.theme().primary;
         let enabled = self.draft.modules[&ModuleId::PointerLocator];
-        let status = if !enabled && self.draft.needs_listener(ModuleId::PointerLocator) {
-            "仅在单独启用的应用中生效"
-        } else if !enabled {
-            "全局已关闭，仍可预览和校准"
-        } else if !p.fast_move_enabled && !p.shake_enabled {
-            "请至少开启一种触发方式"
-        } else if active_preset.is_none() {
-            "正在使用自定义灵敏度"
-        } else {
-            "按使用习惯选择灵敏度，或自动校准快甩"
-        };
 
-        let mut preset_row = row().gap_3();
-        for preset in PointerSensitivityPreset::ALL {
+        let mut presets = segment_group(cx).flex_1();
+        for preset in [
+            PointerSensitivityPreset::Sensitive,
+            PointerSensitivityPreset::Balanced,
+            PointerSensitivityPreset::Calm,
+        ] {
             let selected = active_preset == Some(preset);
-            preset_row = preset_row.child(
-                card(cx)
-                    .flex_1()
-                    .p(px(12.))
-                    .gap_1()
-                    .id(SharedString::from(format!("ptr-preset-{preset:?}")))
-                    .cursor_pointer()
-                    .when(selected, |d| d.border_color(primary))
-                    .hover(move |d| d.border_color(primary))
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(13.5))
-                                    .when(selected, |d| d.text_color(primary))
-                                    .child(preset.label()),
-                            )
-                            .when(selected, |r| r.child(kbd("当前", cx))),
-                    )
-                    .child(note(preset.summary(), cx))
-                    .on_click(cx.listener(move |s, _, _, cx| {
+            presets = presets.child(
+                segment(
+                    cx,
+                    format!("ptr-preset-{preset:?}"),
+                    preset.label(),
+                    selected,
+                    move |s| {
                         if s.busy || selected {
-                            return;
+                            return Ok(());
                         }
                         preset.apply(&mut s.draft.pointer);
                         for name in ["快甩判定窗口", "摇动判定窗口"] {
@@ -89,100 +65,67 @@ impl Settings {
                             s.controls.inputs.remove(name);
                         }
                         s.controls.sliders.clear();
-                        s.changed();
-                        cx.notify();
-                    })),
+                        Ok(())
+                    },
+                )
+                .flex_1(),
             );
         }
 
         let mut body = col()
-            .child(
-                row()
-                    .justify_between()
-                    .child(
-                        col()
-                            .gap_1()
-                            .flex_1()
-                            .child(heading("触发方式与灵敏度"))
-                            .child(note(status, cx)),
-                    )
-                    .child(row().child(note("全局启用", cx)).child(module_switch(
-                        cx,
-                        ModuleId::PointerLocator,
-                        enabled,
-                        false,
-                    ))),
-            )
-            .child(preset_row)
             .child(
                 card(cx)
                     .gap_3()
                     .child(
                         row()
                             .justify_between()
-                            .child(col().gap_0().flex_1().child("快速甩动").child(note(
-                                format!(
-                                    "{} 毫秒内移动至少 {:.0}% 屏宽",
-                                    p.window_ms,
-                                    p.fast_move_ratio * 100.
-                                ),
-                                cx,
-                            )))
-                            .when(
-                                p.fast_move_ratio != self.saved.pointer.fast_move_ratio
-                                    || p.window_ms != self.saved.pointer.window_ms
-                                    || self.numbers.contains_key("快甩判定窗口")
-                                    || p.fast_move_enabled != self.saved.pointer.fast_move_enabled,
-                                |r| {
-                                    r.child(link_btn(cx, "restore-flick", "还原快甩", |s| {
-                                        s.draft.pointer.fast_move_ratio =
-                                            s.saved.pointer.fast_move_ratio;
-                                        s.draft.pointer.fast_move_enabled =
-                                            s.saved.pointer.fast_move_enabled;
-                                        s.draft.pointer.window_ms = s.saved.pointer.window_ms;
-                                        s.numbers.remove("快甩判定窗口");
-                                        s.controls.inputs.remove("快甩判定窗口");
-                                        s.controls.sliders.remove("快甩阈值");
-                                        Ok(())
-                                    }))
-                                },
+                            .child(heading("指针定位"))
+                            .child(module_switch(cx, ModuleId::PointerLocator, enabled)),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                button(cx, "calibrate-pointer", "全屏快甩校准", |s| {
+                                    s.start_practice(practice::Kind::Pointer)
+                                })
+                                .primary(),
                             )
-                            .child(practice_button(cx, practice::Kind::Pointer).primary())
-                            .child(toggle(cx, "fast", p.fast_move_enabled, |s, v| {
-                                s.draft.pointer.fast_move_enabled = v
-                            })),
-                    )
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(col().gap_0().child("来回摇动").child(note(
-                                format!(
-                                    "{} 毫秒内折返 {} 次，每段至少 {:.0}% 屏宽",
-                                    p.shake_window_ms,
-                                    p.shake_min_reversals.saturating_sub(1),
-                                    p.shake_amplitude_ratio * 100.
-                                ),
-                                cx,
-                            )))
-                            .child(toggle(cx, "shake", p.shake_enabled, |s, v| {
-                                s.draft.pointer.shake_enabled = v
-                            })),
-                    )
-                    .child(
-                        row()
-                            .justify_between()
-                            .child("全屏游戏或视频自动暂停")
-                            .child(toggle(cx, "full", p.pause_in_fullscreen, |s, v| {
-                                s.draft.pointer.pause_in_fullscreen = v
+                            .child(button(cx, "try-pointer", "预览效果", |s| {
+                                s.demo(Request::TriggerPointerPreview)
                             })),
                     ),
+            )
+            .child(
+                card(cx)
+                    .gap_3()
+                    .child(row().gap_3().child(heading("灵敏度")).child(presets))
+                    .child(row().justify_between().child("快速甩动").child(toggle(
+                        cx,
+                        "fast",
+                        p.fast_move_enabled,
+                        |s, v| s.draft.pointer.fast_move_enabled = v,
+                    )))
+                    .child(row().justify_between().child("来回摇动").child(toggle(
+                        cx,
+                        "shake",
+                        p.shake_enabled,
+                        |s, v| s.draft.pointer.shake_enabled = v,
+                    )))
+                    .child(row().justify_between().child("全屏自动暂停").child(toggle(
+                        cx,
+                        "full",
+                        p.pause_in_fullscreen,
+                        |s, v| s.draft.pointer.pause_in_fullscreen = v,
+                    ))),
             );
 
         let mut styles = segment_group(cx);
         for (style, title) in [
-            (Style::MagnifyCursor, "放大"),
+            (Style::MagnifyCursor, "纯指针放大"),
             (Style::HaloRing, "光环"),
-            (Style::MagnifyWithHalo, "放大与光环"),
+            (Style::MagnifyWithHalo, "放大 + 雷达波纹"),
+            (Style::Spotlight, "聚光灯暗角"),
         ] {
             styles = styles.child(segment(cx, title, title, p.style == style, move |s| {
                 s.draft.pointer.style = style;
@@ -191,17 +134,13 @@ impl Settings {
         }
         body = body.child(
             card(cx)
+                .gap_3()
                 .child(
                     row()
                         .justify_between()
                         .flex_wrap()
                         .child(heading("定位效果"))
-                        .child(row().flex_wrap().child(styles).child(button(
-                            cx,
-                            "try-pointer",
-                            "预览效果",
-                            |s| s.demo(Request::TriggerPointerPreview),
-                        ))),
+                        .child(styles),
                 )
                 .child(
                     row()
@@ -226,7 +165,7 @@ impl Settings {
             cx,
             "advanced",
             if self.advanced {
-                "▾ 收起高级自定义参数"
+                "▾ 收起高级设置"
             } else {
                 "▸ 高级设置"
             },
@@ -252,7 +191,7 @@ impl Settings {
                 .child(
                     row()
                         .justify_between()
-                        .child("快甩触发门槛（越右越不易误触）")
+                        .child("快甩触发门槛")
                         .child(kbd(distance(p.fast_move_ratio), cx)),
                 )
                 .child(self.slider(
@@ -265,7 +204,7 @@ impl Settings {
                 .child(
                     row()
                         .justify_between()
-                        .child("摇动折返段数（4 = 连续折返 3 次）")
+                        .child("摇动折返段数")
                         .child(kbd(format!("{} 段", p.shake_min_reversals), cx)),
                 )
                 .child(self.slider(
@@ -287,8 +226,7 @@ impl Settings {
                     (2., 30., 1.),
                     cx,
                     |c, v| c.pointer.shake_amplitude_ratio = v as f64 / 100.,
-                ))
-                .child(note("时间窗口与动画时长（毫秒，1 ~ 60000）", cx));
+                ));
 
             for (i, (name, ms)) in [
                 ("快甩判定窗口", p.window_ms),

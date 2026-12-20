@@ -89,8 +89,13 @@ impl Drop for TimerResolution {
 fn angle_delta(from: f32, to: f32) -> f32 {
     (to - from + PI).rem_euclid(TAU) - PI
 }
-fn pop_scale(t: f32) -> f32 {
-    1. - 0.10 * (1. - t).powi(3)
+// 140ms 临界阻尼绽放：无回弹，关闭系统动画时直接落在终态。
+fn critically_damped(t: f32) -> f32 {
+    let ease = |x: f32| 1. - (1. + 8. * x) * (-8. * x).exp();
+    (ease(t.clamp(0., 1.)) / ease(1.)).clamp(0., 1.)
+}
+fn bloom_scale(t: f32) -> f32 {
+    0.86 + 0.14 * critically_damped(t)
 }
 struct Session {
     ctx: InvocationContext,
@@ -105,8 +110,9 @@ struct Session {
     last: Instant,
     next: Instant,
     animating: bool,
+    motion: bool,
     frame_dirty: bool,
-    levels: [f32; 6],
+    levels: [f32; 8],
     direction: Option<f32>,
     target: Option<f32>,
     scene: Arc<Scene>,
@@ -129,7 +135,8 @@ impl Session {
     }
     fn hit(&self, pt: POINT) -> Option<usize> {
         let (dx, dy) = self.offset(pt);
-        layout::hit(dx, dy, self.holding).filter(|&i| i < self.nav.page().items.len())
+        let sectors = layout::page_sectors(self.nav.page());
+        layout::hit(dx, dy, self.holding, sectors).filter(|&i| i < self.nav.page().items.len())
     }
     fn track(&mut self, pt: POINT) {
         let hover = self.hit(pt);
@@ -146,27 +153,39 @@ impl Session {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.05);
         self.last = now;
-        let t = ((now - self.start).as_secs_f32() / 0.105).min(1.);
-        self.animating = t < 1.;
+        let t = if self.motion {
+            ((now - self.start).as_secs_f32() / 0.140).min(1.)
+        } else {
+            1.
+        };
+        self.animating = self.motion && t < 1.;
         for (i, level) in self.levels.iter_mut().enumerate() {
             let target = if self.hover == Some(i) { 1. } else { 0. };
             let prev = *level;
-            *level += (target - *level) * (1. - (-24. * dt).exp());
-            if (*level - target).abs() < 0.005 {
-                *level = target;
+            if self.motion {
+                *level += (target - *level) * (1. - (-24. * dt).exp());
+                if (*level - target).abs() < 0.005 {
+                    *level = target;
+                } else {
+                    self.animating = true;
+                }
             } else {
-                self.animating = true;
+                *level = target;
             }
             if (*level - prev).abs() > 1e-4 {
                 self.frame_dirty = true;
             }
         }
-        let next_dir = match (self.direction, self.target) {
-            (Some(a), Some(b)) if angle_delta(a, b).abs() > 0.002 => {
-                self.animating = true;
-                Some(a + angle_delta(a, b) * (1. - (-30. * dt).exp()))
+        let next_dir = if self.motion {
+            match (self.direction, self.target) {
+                (Some(a), Some(b)) if angle_delta(a, b).abs() > 0.002 => {
+                    self.animating = true;
+                    Some(a + angle_delta(a, b) * (1. - (-30. * dt).exp()))
+                }
+                _ => self.target,
             }
-            _ => self.target,
+        } else {
+            self.target
         };
         if next_dir != self.direction {
             self.direction = next_dir;
@@ -183,7 +202,7 @@ impl Session {
         if t >= 1. {
             return overlay.show(&self.frame, x, y, 255);
         }
-        let scale = pop_scale(t);
+        let scale = bloom_scale(t);
         let pad = (1. - scale) * side as f32 / 2.;
         self.scaled.data_mut().fill(0);
         self.scaled.draw_pixmap(
@@ -197,7 +216,7 @@ impl Session {
             Transform::from_scale(scale, scale).post_translate(pad, pad),
             None,
         );
-        let alpha = (110. + 145. * (1. - (1. - t).powi(2))) as u8;
+        let alpha = (110. + 145. * critically_damped(t)) as u8;
         overlay.show(&self.scaled, x, y, alpha)
     }
 }
@@ -367,8 +386,9 @@ impl Radial {
             last: start,
             next: start + interval,
             animating: true,
+            motion: crate::theme::system_animations_enabled(),
             frame_dirty: true,
-            levels: [0.; 6],
+            levels: [0.; 8],
             direction: None,
             target: None,
             frame: scene.rest_frame.clone(),
@@ -458,7 +478,7 @@ impl Radial {
         let s = self.session.as_mut().unwrap();
         let key = PageKey::new(&s.nav, s.unit, crate::theme::BrandPalette::radial(cfg));
         s.scene = self.renderer.as_mut().unwrap().get(key)?;
-        s.levels = [0.; 6];
+        s.levels = [0.; 8];
         s.frame_dirty = true;
         s.track(context::cursor_pos()?);
         s.present(&self.window)
@@ -504,8 +524,8 @@ impl Radial {
                 s.holding = false;
                 self.repaint(cfg)?;
             }
-            49..=54 => return self.select(vk - 49, cfg),
-            97..=102 => return self.select(vk - 97, cfg),
+            49..=56 => return self.select(vk - 49, cfg),
+            97..=104 => return self.select(vk - 97, cfg),
             _ => {}
         }
         Ok(None)

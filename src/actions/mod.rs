@@ -3,8 +3,8 @@ pub mod hotkey_parse;
 mod input_sim;
 pub mod launcher;
 pub mod selection;
-pub(crate) mod volume;
-mod window_ops;
+pub mod volume;
+pub(crate) mod window_ops;
 use crate::{
     config::*,
     modules::{ModuleId, context::InvocationContext},
@@ -22,6 +22,7 @@ pub fn dynamic(
     match kind {
         DynamicMenuKind::ActiveWindows => Ok(vec![Page {
             name: "活跃窗口".into(),
+            sectors: 6,
             items: launcher::active()?,
         }]),
         DynamicMenuKind::ClipboardHistory => {
@@ -33,8 +34,7 @@ pub fn dynamic(
         }
         DynamicMenuKind::ModuleToggles => {
             cfg.require_installed(ModuleId::RadialMenu)?;
-            let items: Vec<_> = ModuleId::AVAILABLE
-                .into_iter()
+            let items: Vec<_> = ModuleId::builtins()
                 .filter(|&module| cfg.installed(module))
                 .map(|module| {
                     let name = module.label();
@@ -46,13 +46,19 @@ pub fn dynamic(
                 .chunks(6)
                 .map(|chunk| Page {
                     name: "模块开关".into(),
+                    sectors: 6,
                     items: chunk.to_vec(),
                 })
                 .collect())
         }
     }
 }
-pub fn execute(owner: HWND, ctx: &InvocationContext, a: &Action) -> Result<()> {
+pub fn execute(
+    owner: HWND,
+    ctx: &InvocationContext,
+    a: &Action,
+    cfg: &Config,
+) -> Result<Option<volume::Change>> {
     let target = ctx.target_hwnd;
     match a {
         Action::LaunchOrSwitch { .. } => launcher::launch(a),
@@ -60,6 +66,9 @@ pub fn execute(owner: HWND, ctx: &InvocationContext, a: &Action) -> Result<()> {
             launcher::shell(&selection::expand(owner, target, url)?, "", "", false)
         }
         Action::SendKeys { keys } => input_sim::chord(target, keys),
+        Action::SystemVolume { op } => {
+            return volume::adjust(owner, ctx.open_cursor_pos, *op, cfg).map(Some);
+        }
         Action::PasteSnippet { text } => selection::paste(owner, target, text),
         Action::WindowOp { op } => window_ops::run(target, *op),
         Action::Switch { hwnd } => launcher::activate(HWND(*hwnd as _)),
@@ -104,7 +113,8 @@ pub fn execute(owner: HWND, ctx: &InvocationContext, a: &Action) -> Result<()> {
         }
         Action::LegacyUnsupported { note, .. } => anyhow::bail!("旧版动作暂不支持：{note}"),
         _ => unreachable!("control and scheduling actions handled by App"),
-    }
+    }?;
+    Ok(None)
 }
 
 pub fn expand_environment(command: &str) -> String {
@@ -137,9 +147,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dynamic_pages_exclude_uninstalled_modules() -> Result<()> {
+    fn dynamic_pages_exclude_uninstalled_and_companion_modules() -> Result<()> {
         let mut cfg = Config::default();
-        for module in ModuleId::AVAILABLE {
+        cfg.set_installed(ModuleId::BongoCat, true)?;
+        cfg.set_enabled(ModuleId::BongoCat, true)?;
+        for module in ModuleId::builtins() {
             if module != ModuleId::RadialMenu {
                 cfg.set_installed(module, false)?;
             }

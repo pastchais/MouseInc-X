@@ -44,6 +44,24 @@ impl Default for Options {
     }
 }
 
+pub(crate) fn validate_proxy(proxy: &str) -> Result<()> {
+    if proxy.is_empty() {
+        return Ok(());
+    }
+    let url = Url::parse(proxy).context("代理地址格式错误")?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path().trim_matches('/').is_empty()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "代理仅支持无凭据的 HTTP、HTTPS 或 SOCKS5 地址"
+    );
+    Ok(())
+}
+
 impl Options {
     fn sources(&self) -> Vec<String> {
         let mut sources = Vec::new();
@@ -78,20 +96,7 @@ impl Options {
             https(source)?;
         }
         ensure!(matches!(self.hours, 0 | 24 | 168), "检查频率无效");
-        if !self.proxy.is_empty() {
-            let url = Url::parse(&self.proxy).context("代理地址格式错误")?;
-            ensure!(
-                matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
-                    && url.host().is_some()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.path().trim_matches('/').is_empty()
-                    && url.query().is_none()
-                    && url.fragment().is_none(),
-                "代理仅支持无凭据的 HTTP、HTTPS 或 SOCKS5 地址"
-            );
-        }
-        Ok(())
+        validate_proxy(&self.proxy)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -693,9 +698,17 @@ mod tests {
     }
     #[test]
     fn channels_version_and_integrity() -> Result<()> {
-        let data = br#"[{"tag_name":"v0.8.0","draft":false,"prerelease":false,"assets":[]},{"tag_name":"v1.0.0","draft":true,"prerelease":false,"assets":[]},{"tag_name":"v0.10.0-rc.1","draft":false,"prerelease":true,"assets":[]}]"#;
-        assert!(!select(data, false)?.newer()?);
-        assert!(select(data, true)?.newer()?);
+        let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
+        let next = Version::new(current.major, current.minor + 1, 0);
+        let data = serde_json::to_vec(&serde_json::json!([
+            {"tag_name": format!("v{current}"), "draft":false, "prerelease":false, "assets":[]},
+            {"tag_name": format!("v{next}"), "draft":true, "prerelease":false, "assets":[]},
+            {"tag_name": format!("v{next}-rc.1"), "draft":false, "prerelease":true, "assets":[]}
+        ]))?;
+        assert!(!select(&data, false)?.newer()?);
+        let beta = select(&data, true)?;
+        assert!(beta.newer()?);
+        assert_eq!(beta.tag_name, format!("v{next}-rc.1"));
         assert!(https("http://example.org").is_err());
         let temp = NamedTempFile::new()?;
         let offline = Options {

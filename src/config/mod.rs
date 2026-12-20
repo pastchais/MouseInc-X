@@ -3,6 +3,9 @@ pub mod backup;
 pub mod diff;
 #[cfg(any(feature = "settings-ui", test))]
 pub mod legacy_import;
+mod migrate;
+#[cfg(feature = "settings-ui")]
+pub(crate) use migrate::upgrade_share;
 pub mod schema;
 use crate::{actions::hotkey_parse::parse, modules::ModuleId};
 use anyhow::{Context, Result, ensure};
@@ -14,6 +17,49 @@ use std::{
 };
 
 const NAME: &str = "MouseInc-X.json";
+pub(crate) const RETIRED_HISTORY_MODULE: &str = "ActionHistory";
+pub(crate) fn retired_module(id: &str) -> bool {
+    matches!(id, RETIRED_HISTORY_MODULE | "Keycast" | "CommandPanel")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModulePolicySource {
+    NotAdded,
+    ExternalIntegration,
+    UnknownProcess,
+    ExclusionList,
+    ApplicationRule,
+    GlobalDefault,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModulePolicy {
+    pub installed: bool,
+    pub builtin: bool,
+    pub global_enabled: bool,
+    pub application_override: Option<bool>,
+    pub excluded: bool,
+    pub effective: bool,
+    pub source: ModulePolicySource,
+}
+
+fn excluded_apps(cfg: &Config, id: ModuleId) -> &[String] {
+    match id {
+        ModuleId::PointerLocator => &cfg.pointer.excluded_apps,
+        ModuleId::MouseGesture => &cfg.gesture.excluded_apps,
+        ModuleId::Hotkeys => &cfg.hotkeys.excluded_apps,
+        ModuleId::WheelEdge => &cfg.wheel_edge.excluded_apps,
+        ModuleId::HotCorner => &cfg.hot_corner.excluded_apps,
+        ModuleId::WindowEnhance => &cfg.window_enhance.excluded_apps,
+        ModuleId::ClipboardTools => &cfg.clipboard.excluded_apps,
+        ModuleId::RadialMenu
+        | ModuleId::LiveEcho
+        | ModuleId::BongoCat
+        | ModuleId::SuperDrag
+        | ModuleId::SelectionBar => &[],
+    }
+}
+
 impl Config {
     pub fn installed(&self, id: ModuleId) -> bool {
         ModuleId::AVAILABLE.contains(&id) && !self.uninstalled.contains(&id)
@@ -21,7 +67,7 @@ impl Config {
     pub fn require_installed(&self, id: ModuleId) -> Result<()> {
         ensure!(
             self.installed(id),
-            "{}未安装，请先在模块管理中安装",
+            "{}未添加，请先在「管理模块」中添加",
             id.label()
         );
         Ok(())
@@ -39,7 +85,13 @@ impl Config {
         }
         self.modules.insert(id, false);
         self.uninstalled.insert(id);
-        // 删除正向例外，避免重装后恢复监听。用户的禁用策略与模块参数保留。
+        self.tray_pins.retain(|pin| pin.module() != id);
+        for scenario in self.scenarios.values_mut() {
+            scenario.remove(&id);
+        }
+        if id == ModuleId::BongoCat {
+            self.bongocat = None;
+        }
         for policy in self.app_profiles.values_mut() {
             if policy.modules.get(&id) == Some(&true) {
                 policy.modules.remove(&id);
@@ -48,7 +100,8 @@ impl Config {
         Ok(())
     }
     pub fn needs_listener(&self, id: ModuleId) -> bool {
-        self.installed(id)
+        id.is_builtin()
+            && self.installed(id)
             && (self.modules[&id]
                 || self
                     .app_profiles
@@ -56,11 +109,97 @@ impl Config {
                     .any(|p| p.modules.get(&id) == Some(&true)))
     }
     pub fn enabled_for(&self, id: ModuleId, name: &str) -> bool {
-        self.installed(id)
-            && crate::modules::context::policy(self, name)
-                .and_then(|p| p.modules.get(&id))
-                .copied()
-                .unwrap_or(self.modules[&id])
+        self.module_policy(id, name).effective
+    }
+
+    pub fn module_policy(&self, id: ModuleId, name: &str) -> ModulePolicy {
+        let installed = self.installed(id);
+        let builtin = id.is_builtin();
+        let global_enabled = self.modules[&id];
+        let application_override = if builtin {
+            crate::modules::context::policy(self, name)
+                .and_then(|policy| policy.modules.get(&id).copied())
+        } else {
+            None
+        };
+        let unknown_process = name.is_empty()
+            && builtin
+            && (!excluded_apps(self, id).is_empty()
+                || self
+                    .app_profiles
+                    .values()
+                    .any(|policy| policy.modules.contains_key(&id)));
+        let excluded = builtin
+            && excluded_apps(self, id)
+                .iter()
+                .any(|excluded| excluded.eq_ignore_ascii_case(name));
+        let source = if !installed {
+            ModulePolicySource::NotAdded
+        } else if !builtin {
+            ModulePolicySource::ExternalIntegration
+        } else if unknown_process {
+            ModulePolicySource::UnknownProcess
+        } else if excluded {
+            ModulePolicySource::ExclusionList
+        } else if application_override.is_some() {
+            ModulePolicySource::ApplicationRule
+        } else {
+            ModulePolicySource::GlobalDefault
+        };
+        let effective = installed
+            && builtin
+            && !unknown_process
+            && !excluded
+            && application_override.unwrap_or(global_enabled);
+        ModulePolicy {
+            installed,
+            builtin,
+            global_enabled,
+            application_override,
+            excluded,
+            effective,
+            source,
+        }
+    }
+
+    pub fn application_policies(&self, id: ModuleId) -> Vec<(String, bool)> {
+        let mut names = Vec::<String>::new();
+        if self.module_policy(id, "").source == ModulePolicySource::UnknownProcess {
+            names.push(String::new());
+        }
+        for name in self
+            .app_profiles
+            .keys()
+            .map(String::as_str)
+            .chain(excluded_apps(self, id).iter().map(String::as_str))
+        {
+            if !names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names
+            .into_iter()
+            .map(|name| {
+                let effective = self.module_policy(id, &name).effective;
+                (name, effective)
+            })
+            .collect()
+    }
+
+    pub fn tray_pin_available(&self, pin: TrayPin) -> bool {
+        self.installed(pin.module())
+            && match pin {
+                TrayPin::OpenBongoCat => {
+                    self.modules[&ModuleId::BongoCat] && self.bongocat.is_some()
+                }
+                TrayPin::ToggleModule {
+                    module: ModuleId::BongoCat,
+                } => false,
+                _ => true,
+            }
     }
 }
 pub fn resolve(path: Option<PathBuf>) -> Result<PathBuf> {
@@ -124,7 +263,9 @@ fn load_config(path: &Path) -> Result<Config> {
 }
 fn read_validated(path: &Path) -> Result<Config> {
     let data = fs::read_to_string(path).with_context(|| path.display().to_string())?;
-    let cfg = serde_json::from_str(data.trim_start_matches('\u{feff}'))?;
+    let mut value: serde_json::Value = serde_json::from_str(data.trim_start_matches('\u{feff}'))?;
+    migrate::upgrade(&mut value);
+    let cfg: Config = serde_json::from_value(value)?;
     validate(&cfg)?;
     Ok(cfg)
 }
@@ -164,6 +305,29 @@ fn save_config(path: &Path, cfg: &Config) -> Result<()> {
 
 pub fn validate(cfg: &Config) -> Result<()> {
     ensure!(cfg.schema_version == 1, "schema_version 必须为 1");
+    cfg.live_echo.validate()?;
+    cfg.gesture.validate_triggers()?;
+    cfg.window_enhance.snap.validate()?;
+    for (name, switches) in &cfg.scenarios {
+        ensure!(
+            !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control),
+            "场景名称为空或含无效字符"
+        );
+        ensure!(
+            !matches!(name.as_str(), "工作" | "游戏" | "录屏"),
+            "「{name}」是内置场景名"
+        );
+        ensure!(
+            switches
+                .keys()
+                .all(|id| id.is_builtin() && cfg.installed(*id)),
+            "场景「{name}」含不可用模块"
+        );
+    }
+    ensure!(
+        matches!(cfg.wheel_edge.volume.step_percent, 1 | 2 | 5),
+        "音量步长应为 1、2 或 5 个百分点"
+    );
     ensure!(
         cfg.extensions.len() <= MAX_EXTENSIONS,
         "最多可添加 {MAX_EXTENSIONS} 个扩展"
@@ -188,6 +352,35 @@ pub fn validate(cfg: &Config) -> Result<()> {
     for id in ModuleId::AVAILABLE {
         ensure!(cfg.modules.contains_key(&id), "模块清单缺少{}", id.label());
     }
+    ensure!(
+        cfg.tray_pins.len() <= MAX_TRAY_PINS,
+        "托盘最多置顶 {MAX_TRAY_PINS} 个动作"
+    );
+    let mut pins = std::collections::BTreeSet::new();
+    for &pin in &cfg.tray_pins {
+        ensure!(
+            cfg.installed(pin.module()),
+            "请先添加{}",
+            pin.module().label()
+        );
+        ensure!(
+            pin != (TrayPin::ToggleModule {
+                module: ModuleId::BongoCat
+            }),
+            "请使用打开 BongoCat 的置顶动作"
+        );
+        ensure!(pins.insert(pin), "托盘置顶动作重复");
+    }
+    ensure!(
+        !cfg.app_profiles
+            .values()
+            .any(|p| p.modules.contains_key(&ModuleId::BongoCat)),
+        "BongoCat 桌宠仅使用全局开关"
+    );
+    ensure!(
+        cfg.bongocat.is_none() || cfg.installed(ModuleId::BongoCat),
+        "请先添加 BongoCat 桌宠"
+    );
     for &id in &cfg.uninstalled {
         ensure!(ModuleId::AVAILABLE.contains(&id), "{}尚不可用", id.label());
         ensure!(
@@ -196,7 +389,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
                     .app_profiles
                     .values()
                     .any(|p| p.modules.get(&id) == Some(&true)),
-            "{}已卸载，不能启用",
+            "{}已移除，不能启用",
             id.label()
         );
     }
@@ -222,6 +415,12 @@ pub fn validate(cfg: &Config) -> Result<()> {
         .global_rules
         .iter()
         .chain(cfg.gesture.app_groups.iter().flat_map(|g| g.rules.iter()))
+        .chain(
+            cfg.gesture_packs
+                .iter()
+                .flat_map(|p| p.entries.iter())
+                .flat_map(|entry| std::iter::once(&entry.installed).chain(entry.previous.iter())),
+        )
     {
         ensure!(
             !rule.sign.trim().is_empty() && !rule.name.trim().is_empty(),
@@ -318,8 +517,13 @@ fn validate_pages(pages: &[Page]) -> Result<()> {
     ensure!(!pages.is_empty(), "缺少圆盘页面");
     for page in pages {
         ensure!(
-            !page.name.trim().is_empty() && page.items.len() == 6,
-            "每页需要名称和 6 个扇区，检查 {}",
+            !page.name.trim().is_empty() && matches!(page.sectors, 4 | 6 | 8),
+            "每页需要名称和 4 / 6 / 8 个扇区，检查 {}",
+            page.name
+        );
+        ensure!(
+            page.items.len() == usize::from(page.sectors),
+            "扇区数量与配置不符，检查 {}",
             page.name
         );
         for item in &page.items {
@@ -337,6 +541,13 @@ fn validate_pages(pages: &[Page]) -> Result<()> {
 }
 fn validate_action(a: &Action) -> Result<()> {
     match a {
+        Action::ToggleModule { module } => {
+            ensure!(
+                module.is_builtin(),
+                "请在「管理模块」中启停{}",
+                module.label()
+            )
+        }
         Action::Delay { ms } => ensure!(
             *ms <= i32::MAX as u64,
             "等待时间必须在 0 到 2147483647 ms 内"
@@ -366,6 +577,14 @@ mod tests {
 
     #[test]
     fn extension_defaults_and_validation() -> Result<()> {
+        assert!(
+            validate_action(&Action::Sequence {
+                steps: vec![Action::ToggleModule {
+                    module: ModuleId::BongoCat
+                }],
+            })
+            .is_err()
+        );
         let mut cfg = Config::default();
         let old = serde_json::to_value(&cfg)?;
         assert!(old.get("extensions").is_none());
@@ -409,8 +628,10 @@ mod tests {
     fn uninstall_clears_positive_overrides_preserves_exclusions_and_parameters() -> Result<()> {
         let mut cfg = Config::default();
         cfg.pointer.max_scale = 3.75;
-        for id in ModuleId::AVAILABLE {
+        for id in ModuleId::builtins() {
             cfg.set_enabled(id, true)?;
+            cfg.tray_pins.push(TrayPin::ToggleModule { module: id });
+            cfg.scenarios.insert("办公".into(), [(id, true)].into());
             cfg.app_profiles
                 .entry("on.exe".into())
                 .or_default()
@@ -422,6 +643,8 @@ mod tests {
                 .modules
                 .insert(id, false);
             cfg.set_installed(id, false)?;
+            assert!(cfg.tray_pins.is_empty());
+            assert!(cfg.scenarios["办公"].is_empty());
             assert!(!cfg.installed(id));
             assert!(!cfg.needs_listener(id));
             assert!(!cfg.enabled_for(id, "on.exe"));
@@ -431,7 +654,7 @@ mod tests {
         }
         validate(&cfg)?;
         let mut restored: Config = serde_json::from_slice(&serde_json::to_vec(&cfg)?)?;
-        for id in ModuleId::AVAILABLE {
+        for id in ModuleId::builtins() {
             assert!(!restored.installed(id));
             restored.set_installed(id, true)?;
             assert!(!restored.needs_listener(id));
@@ -446,7 +669,6 @@ mod tests {
     #[test]
     fn conflicting_saved_states_cannot_activate_a_listener() -> Result<()> {
         let mut cfg = Config::default();
-        assert!(cfg.set_enabled(ModuleId::Keycast, true).is_err());
         let id = ModuleId::MouseGesture;
         cfg.set_installed(id, false)?;
         cfg.modules.insert(id, true);
@@ -487,6 +709,130 @@ mod tests {
             assert!(!cfg.enabled_for(id, "msedge.exe"));
         }
     }
+
+    #[test]
+    fn module_policy_explains_application_exclusion_and_integration_precedence() -> Result<()> {
+        let mut cfg = Config::default();
+        let id = ModuleId::ClipboardTools;
+        cfg.set_enabled(id, true)?;
+        cfg.app_profiles
+            .entry("Editor.EXE".into())
+            .or_default()
+            .modules
+            .insert(id, false);
+
+        let application = cfg.module_policy(id, "editor.exe");
+        assert!(application.installed && application.builtin);
+        assert!(application.global_enabled);
+        assert_eq!(application.application_override, Some(false));
+        assert!(!application.excluded && !application.effective);
+        assert_eq!(application.source, ModulePolicySource::ApplicationRule);
+        assert_eq!(cfg.enabled_for(id, "editor.exe"), application.effective);
+        assert_eq!(
+            cfg.application_policies(id)
+                .into_iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("editor.exe")),
+            Some(("Editor.EXE".into(), false))
+        );
+
+        cfg.app_profiles
+            .get_mut("Editor.EXE")
+            .unwrap()
+            .modules
+            .insert(id, true);
+        let forced_on = cfg.module_policy(id, "editor.exe");
+        assert!(forced_on.effective);
+        assert_eq!(forced_on.source, ModulePolicySource::ApplicationRule);
+        cfg.set_enabled(id, false)?;
+        let unknown = cfg.module_policy(id, "");
+        assert!(!unknown.effective);
+        assert_eq!(unknown.source, ModulePolicySource::UnknownProcess);
+        cfg.set_enabled(id, true)?;
+
+        cfg.clipboard.excluded_apps.push("EDITOR.EXE".into());
+        let excluded = cfg.module_policy(id, "editor.exe");
+        assert!(excluded.excluded);
+        assert!(!excluded.effective);
+        assert_eq!(excluded.source, ModulePolicySource::ExclusionList);
+        assert_eq!(cfg.enabled_for(id, "editor.exe"), excluded.effective);
+
+        let unknown = cfg.module_policy(id, "");
+        assert!(!unknown.effective);
+        assert_eq!(unknown.source, ModulePolicySource::UnknownProcess);
+        assert_eq!(
+            cfg.application_policies(id)
+                .into_iter()
+                .find(|(name, _)| name.is_empty()),
+            Some((String::new(), false))
+        );
+
+        cfg.set_installed(id, false)?;
+        let removed = cfg.module_policy(id, "editor.exe");
+        assert!(!removed.installed && !removed.effective);
+        assert_eq!(removed.source, ModulePolicySource::NotAdded);
+
+        cfg.set_installed(ModuleId::BongoCat, true)?;
+        cfg.set_enabled(ModuleId::BongoCat, true)?;
+        let integration = cfg.module_policy(ModuleId::BongoCat, "editor.exe");
+        assert!(integration.installed && !integration.builtin);
+        assert!(!integration.effective);
+        assert_eq!(integration.source, ModulePolicySource::ExternalIntegration);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_process_keeps_global_behavior_only_without_app_constraints() -> Result<()> {
+        let mut cfg = Config::default();
+        cfg.app_profiles.clear();
+        cfg.clipboard.excluded_apps.clear();
+        let id = ModuleId::ClipboardTools;
+        cfg.set_enabled(id, true)?;
+        assert!(cfg.module_policy(id, "").effective);
+
+        cfg.clipboard.excluded_apps.push("private.exe".into());
+        let unknown = cfg.module_policy(id, "");
+        assert!(!unknown.effective);
+        assert_eq!(unknown.source, ModulePolicySource::UnknownProcess);
+        Ok(())
+    }
+
+    #[test]
+    fn v09_upgrades_with_independent_opt_in_and_no_demo_commands() -> Result<()> {
+        let mut value = serde_json::to_value(Config::default())?;
+        value.as_object_mut().unwrap().remove("demo_shortcuts");
+        let modules = value["modules"].as_object_mut().unwrap();
+        modules.remove("LiveEcho");
+        modules.insert("Keycast".to_owned(), true.into());
+        migrate::upgrade(&mut value);
+        let mut upgraded: Config = serde_json::from_value(value.clone())?;
+        validate(&upgraded)?;
+        assert!(!upgraded.installed(ModuleId::BongoCat));
+        assert!(!upgraded.needs_listener(ModuleId::LiveEcho));
+        assert!(upgraded.demo_shortcuts.is_empty());
+        upgraded.set_enabled(ModuleId::LiveEcho, true)?;
+        assert!(upgraded.needs_listener(ModuleId::LiveEcho));
+        value["demo_shortcuts"] = serde_json::json!(["任意文本"]);
+        assert!(serde_json::from_value::<Config>(value).is_err());
+        Ok(())
+    }
+    #[test]
+    fn legacy_keycast_flag_cannot_enable_keyboard_activity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(NAME);
+        let mut value = serde_json::to_value(Config::default())?;
+        value["modules"]["Keycast"] = true.into();
+        value["app_profiles"]["msedge.exe"]["modules"]["Keycast"] = true.into();
+        fs::write(&path, serde_json::to_vec(&value)?)?;
+        let mut cfg = load(&path)?;
+        assert!(!cfg.needs_listener(ModuleId::LiveEcho));
+        assert!(!cfg.installed(ModuleId::BongoCat));
+        save(&path, &cfg)?;
+        assert!(!fs::read_to_string(&path)?.contains("Keycast"));
+        assert!(load(&path)? == Config::default());
+        cfg.wheel_edge.volume.step_percent = 0;
+        assert!(validate(&cfg).is_err());
+        Ok(())
+    }
     #[test]
     fn default_roundtrip() {
         let c = Config::default();
@@ -499,8 +845,10 @@ mod tests {
         assert_eq!(serde_json::to_vec(&copy).unwrap(), bytes);
     }
     #[test]
-    fn v03_config_without_gesture_remains_compatible() {
-        let mut value = serde_json::to_value(Config::default()).unwrap();
+    fn v03_config_without_gesture_remains_compatible() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(NAME);
+        let mut value = serde_json::to_value(Config::default())?;
         let obj = value.as_object_mut().unwrap();
         for key in [
             "gesture",
@@ -511,23 +859,30 @@ mod tests {
             "clipboard",
             "theme",
             "agent",
+            "uninstalled",
         ] {
             obj.remove(key);
         }
+        obj.get_mut("modules")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("BongoCat");
         if let Some(ptr) = obj.get_mut("pointer").and_then(|v| v.as_object_mut()) {
             ptr.remove("shake_min_reversals");
             ptr.remove("shake_amplitude_ratio");
         }
-        let loaded: Config = serde_json::from_value(value).unwrap();
-        validate(&loaded).unwrap();
+        fs::write(&path, serde_json::to_vec(&value)?)?;
+        let loaded = load(&path)?;
         assert!(!loaded.setup_pending);
-        assert!(loaded.uninstalled.is_empty());
+        assert_eq!(loaded.uninstalled, [ModuleId::BongoCat].into());
         assert!(!loaded.modules[&ModuleId::MouseGesture]);
         assert!(!loaded.modules[&ModuleId::Hotkeys]);
         assert!(!loaded.modules[&ModuleId::ClipboardTools]);
         assert_eq!(loaded.clipboard.max_items, 24);
         assert_eq!(loaded.theme, ThemeConfig::default());
         assert_eq!(loaded.agent, AgentConfig::default());
+        Ok(())
     }
     #[test]
     fn reject_bad_config() {

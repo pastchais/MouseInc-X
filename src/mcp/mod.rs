@@ -51,7 +51,7 @@ MouseInc-X 内置单文件 MCP 服务器（`MouseInc-X.exe --mcp`），所有工
 | 场景 | MCP 工具 | 说明 |
 | --- | --- | --- |
 | 查询状态与运行模块 | `mouseinc_get_status` | 查看在线状态、运行模块、主题、热键冲突 |
-| 开关功能模块 | `mouseinc_set_module` | 切换已安装模块的全局开关，按应用启用的例外继续生效 |
+| 开关功能模块 | `mouseinc_set_module` | 切换已添加模块的全局开关，按应用启用的例外继续生效 |
 | 切换品牌主题预设 | `mouseinc_set_theme` | `graphite` / `tactile` / `fluent` + `system` / `dark` / `light` |
 | 校准指针防误触灵敏度 | `mouseinc_set_pointer_sensitivity` | 一键 `calm` / `balanced` / `sensitive` 或自定义参数 |
 | 定制灵控 6 格圆盘 | `mouseinc_list_radial` / `mouseinc_upsert_radial_slot` | 调整任意页任意扇区标签与动作 |
@@ -119,6 +119,9 @@ fn parse_module(name: &str) -> Result<ModuleId> {
         "HotCorner" | "hot_corner" => Ok(ModuleId::HotCorner),
         "WindowEnhance" | "window_enhance" => Ok(ModuleId::WindowEnhance),
         "ClipboardTools" | "clipboard" => Ok(ModuleId::ClipboardTools),
+        "LiveEcho" | "live_echo" => Ok(ModuleId::LiveEcho),
+        "SuperDrag" | "super_drag" => Ok(ModuleId::SuperDrag),
+        "SelectionBar" | "selection_bar" => Ok(ModuleId::SelectionBar),
         other => bail!("未知模块 {other}"),
     }
 }
@@ -132,11 +135,11 @@ fn tools_schema() -> Value {
         },
         {
             "name": "mouseinc_set_module",
-            "description": "切换已安装模块的全局开关，按应用启用的例外继续生效",
+            "description": "切换已添加模块的全局开关，按应用启用的例外继续生效",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "module": { "type": "string", "enum": ModuleId::AVAILABLE },
+                    "module": { "type": "string", "enum": ModuleId::builtins().collect::<Vec<_>>() },
                     "enabled": { "type": "boolean" }
                 },
                 "required": ["module", "enabled"]
@@ -817,6 +820,18 @@ mod tests {
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 16);
+        let module_tool = tools
+            .iter()
+            .find(|t| t["name"] == "mouseinc_set_module")
+            .unwrap();
+        let modules = module_tool["inputSchema"]["properties"]["module"]["enum"]
+            .as_array()
+            .unwrap();
+        for module in modules {
+            parse_module(module.as_str().unwrap())?;
+        }
+        assert!(parse_module("BongoCat").is_err());
+        assert!(parse_module("Keycast").is_err());
         assert!(
             tools
                 .iter()

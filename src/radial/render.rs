@@ -55,6 +55,10 @@ impl Drop for FontFile {
     }
 }
 
+const POD_W: f32 = 76.;
+const POD_H: f32 = 44.;
+const SECTOR_INNER: f32 = INNER + 5.;
+
 pub struct Renderer {
     font: FontFile,
     pub family: String,
@@ -86,12 +90,12 @@ impl Renderer {
     pub fn build(&self, key: &PageKey) -> Result<Scene> {
         let unit = key.unit;
         let pal = &key.palette;
+        let sectors = page_sectors(&key.page);
         let side = (HALF * 2. * unit).round() as u32;
         let mut pix = Pixmap::new(side, side).context("圆盘画布")?;
         let tr = Transform::from_scale(unit, unit);
         let text = rgba(pal.radial_text);
         let accent = rgba(pal.radial_active);
-        let muted = rgba(pal.radial_muted);
         let face = self.font.face()?;
         let mut paint = Paint {
             anti_alias: true,
@@ -119,6 +123,21 @@ impl Renderer {
             tr,
             None,
         );
+        // 连续圆形底盘：所有花瓣固定嵌在底盘内，选中不改变外径。
+        paint.set_color(rgba(pal.radial_base));
+        let chassis = PathBuilder::from_circle(HALF, HALF, CHASSIS).unwrap();
+        pix.fill_path(&chassis, &paint, FillRule::Winding, tr, None);
+        paint.set_color(rgba(pal.radial_border));
+        pix.stroke_path(
+            &chassis,
+            &paint,
+            &Stroke {
+                width: 1.2,
+                ..Default::default()
+            },
+            tr,
+            None,
+        );
         if pal.preset == ThemePreset::Tactile {
             let mut tick_paint = Paint {
                 anti_alias: true,
@@ -127,11 +146,11 @@ impl Renderer {
             tick_paint.set_color(rgba(pal.radial_border));
             let tick_stroke = Stroke {
                 width: 1.2,
-                dash: StrokeDash::new(vec![2.0, 8.0], 0.0),
+                dash: StrokeDash::new(vec![2.0, 7.0], 0.0),
                 ..Default::default()
             };
             pix.stroke_path(
-                &PathBuilder::from_circle(HALF, HALF, OUTER + 6.).unwrap(),
+                &PathBuilder::from_circle(HALF, HALF, CHASSIS + 5.).unwrap(),
                 &tick_paint,
                 &tick_stroke,
                 tr,
@@ -139,7 +158,7 @@ impl Renderer {
             );
         }
         paint.set_color(rgba(pal.radial_center));
-        let center_disk = PathBuilder::from_circle(HALF, HALF, INNER - 1.).unwrap();
+        let center_disk = PathBuilder::from_circle(HALF, HALF, INNER - 2.).unwrap();
         pix.fill_path(&center_disk, &paint, FillRule::Winding, tr, None);
         paint.set_color(rgba(pal.radial_border));
         pix.stroke_path(
@@ -152,49 +171,10 @@ impl Renderer {
             tr,
             None,
         );
-        Self::label(
-            &face,
-            &mut pix,
-            if key.nested { "← 返回" } else { "ESC" },
-            (HALF, HALF + 5.),
-            (10.5, 53.),
-            unit,
-            muted,
-        );
-        let n = key.count;
-        let step = (38. / n as f32).min(8.);
-        for i in 0..n {
-            let x = HALF + (i as f32 - (n - 1) as f32 / 2.) * step;
-            if i == key.index {
-                paint.set_color(accent);
-            } else {
-                paint.set_color_rgba8(
-                    pal.radial_muted[0],
-                    pal.radial_muted[1],
-                    pal.radial_muted[2],
-                    120,
-                );
-            }
-            pix.fill_path(
-                &PathBuilder::from_circle(x, HALF + 18., 1.9).unwrap(),
-                &paint,
-                FillRule::Winding,
-                tr,
-                None,
-            );
-        }
-        let mut sprites = Vec::new();
-        let mut labels = Vec::new();
-        let mut label = |name: &str| -> Result<()> {
-            let mut tile = Pixmap::new((64. * unit).ceil() as u32, (20. * unit).ceil() as u32)
-                .context("圆盘标签")?;
-            Self::label(&face, &mut tile, name, (32., 10.), (13., 59.), unit, text);
-            labels.push(tile);
-            Ok(())
-        };
-        label(&key.page.name)?;
+        let mut sprites = Vec::with_capacity(sectors);
+        let mut center_pods = Vec::with_capacity(sectors + 1);
+        center_pods.push(Self::idle_pod(&face, key, unit, pal)?);
         for item in &key.page.items {
-            label(item.label())?;
             let mut tile = Pixmap::new((80. * unit).ceil() as u32, (56. * unit).ceil() as u32)
                 .context("圆盘图标")?;
             self.icons
@@ -208,18 +188,39 @@ impl Renderer {
                 unit,
                 text,
             );
+            let mut active = Pixmap::new((80. * unit).ceil() as u32, (56. * unit).ceil() as u32)
+                .context("圆盘选中图标")?;
+            self.icons
+                .draw(&mut active, item, 40. * unit, 18. * unit, 25. * unit, text);
+            Self::label(
+                &face,
+                &mut active,
+                item.label(),
+                (40., 46.),
+                (13., 74.),
+                unit,
+                text,
+            );
             sprites.push((
                 tile,
+                active,
                 matches!(
                     item,
                     RadialItem::SubMenu { .. } | RadialItem::DynamicSubMenu { .. }
                 ),
             ));
+            center_pods.push(Self::item_pod(
+                &face,
+                item.label(),
+                &item_summary(item),
+                unit,
+                pal,
+            )?);
         }
-        let mut rest_slices = Vec::with_capacity(6);
+        let mut rest_slices = Vec::with_capacity(sectors);
         let side_i = side as i32;
-        for i in 0..6 {
-            let (ox, oy, tile) = build_rest_slice(i, sprites.get(i), side_i, unit, pal)?;
+        for i in 0..sectors {
+            let (ox, oy, tile) = build_rest_slice(i, sectors, sprites.get(i), side_i, unit, pal)?;
             rest_slices.push((ox, oy, tile));
         }
         let mut rest_frame = pix.clone();
@@ -234,9 +235,9 @@ impl Renderer {
             );
         }
         rest_frame.draw_pixmap(
-            ((HALF - 32.) * unit).round() as i32,
-            ((HALF - 20.) * unit).round() as i32,
-            labels[0].as_ref(),
+            ((HALF - POD_W / 2.) * unit).round() as i32,
+            ((HALF - POD_H / 2.) * unit).round() as i32,
+            center_pods[0].as_ref(),
             &PixmapPaint::default(),
             Transform::identity(),
             None,
@@ -246,10 +247,116 @@ impl Renderer {
             rest_frame,
             rest_slices,
             sprites,
-            labels,
+            center_pods,
+            sectors,
             palette: *pal,
             unit,
         })
+    }
+    fn idle_pod(
+        face: &FontRef<'_>,
+        key: &PageKey,
+        unit: f32,
+        pal: &BrandPalette,
+    ) -> Result<Pixmap> {
+        let mut tile = Pixmap::new((POD_W * unit).ceil() as u32, (POD_H * unit).ceil() as u32)
+            .context("圆盘中心信息")?;
+        let text = rgba(pal.radial_text);
+        let accent = rgba(pal.radial_active);
+        if key.nested {
+            Self::label(
+                face,
+                &mut tile,
+                "← 返回",
+                (POD_W / 2., POD_H / 2.),
+                (11.5, 60.),
+                unit,
+                text,
+            );
+            return Ok(tile);
+        }
+        Self::label(
+            face,
+            &mut tile,
+            &key.page.name,
+            (POD_W / 2., 14.),
+            (11.5, 60.),
+            unit,
+            text,
+        );
+        let count = key.count.clamp(1, 9);
+        let step = 7.;
+        let start = POD_W / 2. - (count as f32 - 1.) * step / 2.;
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        for i in 0..count {
+            if i == key.index.min(count - 1) {
+                paint.set_color(accent);
+            } else {
+                paint.set_color_rgba8(
+                    pal.radial_muted[0],
+                    pal.radial_muted[1],
+                    pal.radial_muted[2],
+                    120,
+                );
+            }
+            let x = start + i as f32 * step;
+            if let Some(dot) = PathBuilder::from_circle(x, 31., 1.8) {
+                tile.fill_path(
+                    &dot,
+                    &paint,
+                    FillRule::Winding,
+                    Transform::from_scale(unit, unit),
+                    None,
+                );
+            }
+        }
+        Ok(tile)
+    }
+    fn item_pod(
+        face: &FontRef<'_>,
+        name: &str,
+        summary: &str,
+        unit: f32,
+        pal: &BrandPalette,
+    ) -> Result<Pixmap> {
+        let mut tile = Pixmap::new((POD_W * unit).ceil() as u32, (POD_H * unit).ceil() as u32)
+            .context("圆盘中心信息")?;
+        let text = rgba(pal.radial_text);
+        let muted = rgba(pal.radial_muted);
+        if summary.trim().is_empty() {
+            Self::label(
+                face,
+                &mut tile,
+                name,
+                (POD_W / 2., POD_H / 2.),
+                (11.5, 60.),
+                unit,
+                text,
+            );
+        } else {
+            Self::label(
+                face,
+                &mut tile,
+                name,
+                (POD_W / 2., 14.),
+                (11.5, 60.),
+                unit,
+                text,
+            );
+            Self::label(
+                face,
+                &mut tile,
+                summary,
+                (POD_W / 2., 30.),
+                (9.5, 60.),
+                unit,
+                muted,
+            );
+        }
+        Ok(tile)
     }
     fn label(
         face: &FontRef<'_>,
@@ -439,8 +546,9 @@ pub struct Scene {
     pub base: Pixmap,
     pub rest_frame: Pixmap,
     rest_slices: Vec<(i32, i32, Pixmap)>,
-    sprites: Vec<(Pixmap, bool)>,
-    labels: Vec<Pixmap>,
+    sprites: Vec<(Pixmap, Pixmap, bool)>,
+    center_pods: Vec<Pixmap>,
+    sectors: usize,
     unit: f32,
     palette: BrandPalette,
 }
@@ -448,7 +556,7 @@ impl Scene {
     pub fn paint(
         &self,
         frame: &mut Pixmap,
-        levels: &[f32; 6],
+        levels: &[f32],
         hover: Option<usize>,
         direction: Option<f32>,
     ) {
@@ -461,62 +569,74 @@ impl Scene {
         let tr = Transform::from_scale(unit, unit);
         let pal = &self.palette;
         let accent = rgba(pal.radial_active);
-        let mut brush = Paint::default();
-        let stamp = |frame: &mut Pixmap, tile: &Pixmap, x: f32, y: f32| {
+        let stamp = |frame: &mut Pixmap, tile: &Pixmap, x: f32, y: f32, opacity: f32| {
+            if opacity <= 0.001 {
+                return;
+            }
             frame.draw_pixmap(
                 (x * unit).round() as i32,
                 (y * unit).round() as i32,
                 tile.as_ref(),
-                &PixmapPaint::default(),
+                &PixmapPaint {
+                    opacity: opacity.clamp(0., 1.),
+                    ..Default::default()
+                },
                 Transform::identity(),
                 None,
             );
         };
-        for (i, &level) in levels.iter().enumerate() {
+        for i in 0..self.sectors {
+            let level = levels.get(i).copied().unwrap_or(0.);
             if level <= 0.001 {
-                let (ox, oy, tile) = &self.rest_slices[i];
-                frame.draw_pixmap(
-                    *ox,
-                    *oy,
-                    tile.as_ref(),
-                    &PixmapPaint::default(),
-                    Transform::identity(),
-                    None,
-                );
+                if let Some((ox, oy, tile)) = self.rest_slices.get(i) {
+                    frame.draw_pixmap(
+                        *ox,
+                        *oy,
+                        tile.as_ref(),
+                        &PixmapPaint::default(),
+                        Transform::identity(),
+                        None,
+                    );
+                }
                 continue;
             }
-            petal(frame, i, level, pal, tr);
-            if let Some((tile, submenu)) = self.sprites.get(i) {
-                let (s, c) = angle(i).sin_cos();
-                let r = 94. + level * EXPAND * 0.5;
+            petal(frame, i, self.sectors, level, pal, tr);
+            if let Some((rest, active, submenu)) = self.sprites.get(i) {
+                let (s, c) = angle(i, self.sectors).sin_cos();
+                let r = 94.;
                 let (x, y) = (HALF + c * r, HALF + s * r);
-                let [red, green, blue, _] = pal.radial_active;
-                brush.set_color_rgba8(red, green, blue, (18. + 34. * level) as u8);
-                frame.fill_path(
-                    &PathBuilder::from_circle(x, y - 10., 16. + level).unwrap(),
-                    &brush,
-                    FillRule::Winding,
-                    tr,
-                    None,
-                );
-                stamp(frame, tile, x - 40., y - 28.);
+                stamp(frame, rest, x - 40., y - 28., 1. - level);
+                stamp(frame, active, x - 40., y - 28., level);
                 if *submenu {
-                    draw_submenu_chevron(frame, i, level, accent, tr);
+                    draw_submenu_chevron(frame, i, self.sectors, accent, tr);
                 }
             }
         }
-        let label_idx = hover.map_or(0, |i| (i + 1).min(self.labels.len() - 1));
-        stamp(frame, &self.labels[label_idx], HALF - 32., HALF - 20.);
-        if let Some(a) = direction {
-            brush.set_color(accent);
-            rim(frame, a, 0.42, INNER - 1., &brush, tr);
+        let needle = direction.or_else(|| hover.map(|i| angle(i, self.sectors)));
+        if let Some(a) = needle {
+            let mut paint = Paint {
+                anti_alias: true,
+                ..Default::default()
+            };
+            paint.set_color(accent);
+            rim(frame, a, 0.36, INNER + 2.5, &paint, tr);
+        }
+        let pod = hover.map_or(0, |i| (i + 1).min(self.center_pods.len() - 1));
+        if let Some(tile) = self.center_pods.get(pod) {
+            stamp(frame, tile, HALF - POD_W / 2., HALF - POD_H / 2., 1.);
         }
     }
 }
-fn draw_submenu_chevron(frame: &mut Pixmap, i: usize, level: f32, accent: Color, tr: Transform) {
-    let (s, c) = angle(i).sin_cos();
+fn draw_submenu_chevron(
+    frame: &mut Pixmap,
+    i: usize,
+    sectors: usize,
+    accent: Color,
+    tr: Transform,
+) {
+    let (s, c) = angle(i, sectors).sin_cos();
     let mut path = PathBuilder::new();
-    let r = OUTER + level * EXPAND - 9.;
+    let r = OUTER - 10.;
     let (x, y) = (HALF + c * r, HALF + s * r);
     path.move_to(x - 3. * c - 4. * s, y - 3. * s + 4. * c);
     path.line_to(x, y);
@@ -539,13 +659,14 @@ fn draw_submenu_chevron(frame: &mut Pixmap, i: usize, level: f32, accent: Color,
 }
 fn build_rest_slice(
     i: usize,
-    sprite: Option<&(Pixmap, bool)>,
+    sectors: usize,
+    sprite: Option<&(Pixmap, Pixmap, bool)>,
     side: i32,
     unit: f32,
     pal: &BrandPalette,
 ) -> Result<(i32, i32, Pixmap)> {
-    let mid = angle(i);
-    let half = (30. - GAP / 2.).to_radians();
+    let mid = angle(i, sectors);
+    let half = (180. / sectors as f32 - GAP / 2.).to_radians();
     let mut min_x = f32::MAX;
     let mut min_y = f32::MAX;
     let mut max_x = f32::MIN;
@@ -556,7 +677,7 @@ fn build_rest_slice(
         max_x = max_x.max(x);
         max_y = max_y.max(y);
     };
-    for &r in &[INNER + 1., OUTER + 3.] {
+    for &r in &[SECTOR_INNER, OUTER + 1.5] {
         for step in 0..=8 {
             let a = (mid - half) + (2. * half) * (step as f32 / 8.);
             let (x, y) = polar(a, r);
@@ -575,21 +696,8 @@ fn build_rest_slice(
     let h = (ey - oy).max(1) as u32;
     let mut pix = Pixmap::new(w, h).context("扇区静态缓存")?;
     let tr = Transform::from_scale(unit, unit).post_translate(-ox as f32, -oy as f32);
-    petal(&mut pix, i, 0., pal, tr);
-    if let Some((tile, submenu)) = sprite {
-        let mut brush = Paint {
-            anti_alias: true,
-            ..Default::default()
-        };
-        let [red, green, blue, _] = pal.radial_active;
-        brush.set_color_rgba8(red, green, blue, 18);
-        pix.fill_path(
-            &PathBuilder::from_circle(cx, cy - 10., 16.).unwrap(),
-            &brush,
-            FillRule::Winding,
-            tr,
-            None,
-        );
+    petal(&mut pix, i, sectors, 0., pal, tr);
+    if let Some((tile, _, submenu)) = sprite {
         pix.draw_pixmap(
             ((cx - 40.) * unit).round() as i32 - ox,
             ((cy - 28.) * unit).round() as i32 - oy,
@@ -599,7 +707,7 @@ fn build_rest_slice(
             None,
         );
         if *submenu {
-            draw_submenu_chevron(&mut pix, i, 0., rgba(pal.radial_active), tr);
+            draw_submenu_chevron(&mut pix, i, sectors, rgba(pal.radial_active), tr);
         }
     }
     Ok((ox, oy, pix))
@@ -632,7 +740,7 @@ fn rim(pix: &mut Pixmap, a: f32, span: f32, r: f32, paint: &Paint, tr: Transform
         &path.finish().unwrap(),
         paint,
         &Stroke {
-            width: 2.5,
+            width: 3.0,
             line_cap: LineCap::Round,
             ..Default::default()
         },
@@ -640,14 +748,16 @@ fn rim(pix: &mut Pixmap, a: f32, span: f32, r: f32, paint: &Paint, tr: Transform
         None,
     );
 }
-fn sector(a: f32, r: f32) -> Path {
-    let half = (30. - GAP / 2.).to_radians();
+fn sector(a: f32, sectors: usize) -> Path {
+    let half = (180. / sectors as f32 - GAP / 2.).to_radians();
     let (start, end) = (a - half, a + half);
-    let inner = INNER + 3.;
+    let inner = SECTOR_INNER;
     let mut p = PathBuilder::new();
     let (x, y) = polar(start, inner + 7.);
     p.move_to(x, y);
-    for (radius, a0, a1, corner, sign) in [(r, start, end, 11., 1.), (inner, end, start, 7., -1.)] {
+    for (radius, a0, a1, corner, sign) in
+        [(OUTER, start, end, 11., 1.), (inner, end, start, 7., -1.)]
+    {
         let da = sign * corner / radius;
         let (x, y) = polar(a0, radius - sign * corner);
         p.line_to(x, y);
@@ -662,34 +772,37 @@ fn sector(a: f32, r: f32) -> Path {
     p.close();
     p.finish().unwrap()
 }
-fn petal(pix: &mut Pixmap, i: usize, level: f32, pal: &BrandPalette, tr: Transform) {
-    let radius = OUTER + EXPAND * level;
-    let path = sector(angle(i), radius);
+fn mix(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    let t = t.clamp(0., 1.);
+    let ch = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    [
+        ch(a[0], b[0]),
+        ch(a[1], b[1]),
+        ch(a[2], b[2]),
+        ch(a[3], b[3]),
+    ]
+}
+fn petal(
+    pix: &mut Pixmap,
+    i: usize,
+    sectors: usize,
+    level: f32,
+    pal: &BrandPalette,
+    tr: Transform,
+) {
+    let path = sector(angle(i, sectors), sectors);
     let mut paint = Paint::default();
-    let mut fill = pal.radial_base;
-    for (base, accent) in fill[..3].iter_mut().zip(pal.radial_active) {
-        *base = (*base as f32 + (accent as f32 - *base as f32) * 0.18 * level).round() as u8;
-    }
-    paint.set_color(rgba(fill));
+    paint.set_color(rgba(mix(pal.radial_base, pal.radial_tile_active, level)));
     pix.fill_path(&path, &paint, FillRule::Winding, tr, None);
-    let mut border = pal.radial_border;
-    for (base, accent) in border.iter_mut().zip(pal.radial_active) {
-        *base = (*base as f32 + (accent as f32 - *base as f32) * level).round() as u8;
-    }
-    paint.set_color(rgba(border));
+    paint.set_color(rgba(mix(pal.radial_border, pal.radial_active, level)));
     pix.stroke_path(
         &path,
         &paint,
         &Stroke {
-            width: 1. + 0.5 * level,
+            width: 1.,
             ..Default::default()
         },
         tr,
         None,
     );
-    if level > 0. {
-        let [r, g, b, _] = pal.radial_active;
-        paint.set_color_rgba8(r, g, b, (255. * level) as u8);
-        rim(pix, angle(i), 0.36, radius - 1.5, &paint, tr);
-    }
 }

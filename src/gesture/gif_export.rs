@@ -194,10 +194,11 @@ fn draw_frame(
         }
     }
 
-    // Faint silhouette of full trajectory
+    // Faint silhouette of full trajectory (smoothed like the live brush)
+    let smooth = super::overlay::smooth_trace(curve);
     let mut full = PathBuilder::new();
-    full.move_to(curve[0][0], curve[0][1]);
-    for p in &curve[1..] {
+    full.move_to(smooth[0][0], smooth[0][1]);
+    for p in &smooth[1..] {
         full.line_to(p[0], p[1]);
     }
     if let Some(full_path) = full.finish() {
@@ -216,43 +217,22 @@ fn draw_frame(
         );
     }
 
-    // Active animated trace
-    let end = upto.clamp(2, curve.len());
-    let slice = &curve[..end];
-    let mut active = PathBuilder::new();
-    active.move_to(slice[0][0], slice[0][1]);
-    for p in &slice[1..] {
-        active.line_to(p[0], p[1]);
-    }
-    let alpha = (fade.clamp(0.0, 1.0) * 255.0).round() as u8;
-    if let Some(active_path) = active.finish() {
-        paint.set_color_rgba8(ac[0], ac[1], ac[2], alpha / 4);
-        pix.stroke_path(
-            &active_path,
-            &paint,
-            &Stroke {
-                width: 11.0,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Default::default()
-            },
-            Transform::identity(),
-            None,
-        );
-        paint.set_color_rgba8(ac[0], ac[1], ac[2], alpha);
-        pix.stroke_path(
-            &active_path,
-            &paint,
-            &Stroke {
-                width: 4.8,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Default::default()
-            },
-            Transform::identity(),
-            None,
-        );
-    }
+    // Active animated trace shares the live spline + pressure-tapered brush.
+    let ratio = upto as f32 / curve.len().max(1) as f32;
+    let end = ((ratio * smooth.len() as f32).round() as usize).clamp(2, smooth.len());
+    let slice = &smooth[..end];
+    let fade = fade.clamp(0.0, 1.0);
+    super::overlay::paint_brush(
+        &mut pix,
+        slice,
+        Color::from_rgba8(ac[0], ac[1], ac[2], 255),
+        fade,
+        4.8,
+        true,
+        true,
+        false,
+    );
+    let alpha = (fade * 255.0).round() as u8;
 
     // Start anchor
     paint.set_color_rgba8(fg[0], fg[1], fg[2], alpha);

@@ -17,7 +17,7 @@ pub const BASE_ID: i32 = 0x5100;
 
 pub struct Hotkeys {
     hwnd: HWND,
-    registered: Vec<(i32, usize)>,
+    registered: Vec<i32>,
     conflicts: Vec<String>,
 }
 
@@ -31,7 +31,7 @@ impl Hotkeys {
     }
 
     pub fn disable(&mut self) {
-        for (id, _) in self.registered.drain(..) {
+        for id in self.registered.drain(..) {
             unsafe {
                 let _ = UnregisterHotKey(Some(self.hwnd), id);
             }
@@ -41,35 +41,38 @@ impl Hotkeys {
 
     pub fn sync(&mut self, enabled: bool, cfg: &Config) {
         self.disable();
-        if !enabled {
-            return;
+        if enabled {
+            for (idx, rule) in cfg
+                .hotkeys
+                .rules
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.valid)
+            {
+                self.register(BASE_ID + idx as i32, &rule.name, &rule.keys);
+            }
         }
-        for (idx, rule) in cfg.hotkeys.rules.iter().enumerate() {
-            if !rule.valid {
-                continue;
-            }
-            let Ok(chord) = parse(&rule.keys) else {
-                self.conflicts
-                    .push(format!("{}（{}）：快捷键格式无效", rule.name, rule.keys));
-                continue;
-            };
-            let id = BASE_ID + idx as i32;
-            let res = unsafe {
-                RegisterHotKey(
-                    Some(self.hwnd),
-                    id,
-                    HOT_KEY_MODIFIERS(chord.modifiers) | MOD_NOREPEAT,
-                    chord.key as u32,
-                )
-            };
-            if res.is_ok() {
-                self.registered.push((id, idx));
-            } else {
-                self.conflicts.push(format!(
-                    "{}（{}）注册失败，可能已被占用",
-                    rule.name, rule.keys
-                ));
-            }
+    }
+
+    fn register(&mut self, id: i32, name: &str, keys: &str) {
+        let Ok(chord) = parse(keys) else {
+            self.conflicts
+                .push(format!("{name}（{keys}）快捷键格式无效"));
+            return;
+        };
+        let res = unsafe {
+            RegisterHotKey(
+                Some(self.hwnd),
+                id,
+                HOT_KEY_MODIFIERS(chord.modifiers) | MOD_NOREPEAT,
+                chord.key as u32,
+            )
+        };
+        if res.is_ok() {
+            self.registered.push(id);
+        } else {
+            self.conflicts
+                .push(format!("{name}（{keys}）注册失败，可能已被占用"));
         }
     }
 
@@ -83,7 +86,10 @@ impl Hotkeys {
     }
 
     pub fn handle(&self, id: i32, cfg: &Config) -> Option<(InvocationContext, Vec<Action>)> {
-        let &(_, idx) = self.registered.iter().find(|&&(reg_id, _)| reg_id == id)?;
+        if !self.registered.contains(&id) {
+            return None;
+        }
+        let idx = usize::try_from(id.checked_sub(BASE_ID)?).ok()?;
         let rule = cfg.hotkeys.rules.get(idx)?;
         if !rule.valid || rule.actions.is_empty() {
             return None;
@@ -98,13 +104,9 @@ impl Hotkeys {
             )
         });
         if !is_pause {
-            if !ctx.process_name.is_empty()
-                && (!cfg.enabled_for(ModuleId::Hotkeys, &ctx.process_name)
-                    || cfg
-                        .hotkeys
-                        .excluded_apps
-                        .iter()
-                        .any(|a| a.eq_ignore_ascii_case(&ctx.process_name)))
+            if !cfg
+                .module_policy(ModuleId::Hotkeys, &ctx.process_name)
+                .effective
             {
                 return None;
             }
