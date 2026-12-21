@@ -58,6 +58,7 @@ pub struct StorageInfo {
     pub current_root: PathBuf,
     pub config_path: PathBuf,
     pub default_root: PathBuf,
+    pub reset_target_root: PathBuf,
     pub mode: StorageMode,
     pub cache_bytes: u64,
     pub custom_root: Option<PathBuf>,
@@ -292,12 +293,17 @@ fn dir_size(path: &Path) -> u64 {
 }
 
 #[cfg(any(feature = "settings-ui", test))]
-fn estimate_migration_bytes(config_dir: &Path, state_dir: &Path) -> u64 {
+fn estimate_config_bytes(config_dir: &Path) -> u64 {
     let mut total = fs::metadata(config_dir.join(NAME))
         .map(|m| m.len())
         .unwrap_or(0);
     total = total.saturating_add(dir_size(&config_dir.join(".backups")));
-    total = total.saturating_add(dir_size(&state_dir.join("resources")));
+    total
+}
+
+#[cfg(any(feature = "settings-ui", test))]
+fn estimate_state_bytes(state_dir: &Path) -> u64 {
+    let mut total = dir_size(&state_dir.join("resources"));
     for name in STATE_FILES {
         if let Ok(meta) = fs::metadata(state_dir.join(name)) {
             total = total.saturating_add(meta.len());
@@ -552,11 +558,19 @@ pub fn inspect_storage(current_config: &Path) -> Result<StorageInfo> {
     } else {
         default.clone()
     };
+    let portable_dir = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let reset_target_root = resolve_default_config(portable_dir.as_deref(), &default)
+        .ok()
+        .and_then(|(cfg, _)| cfg.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| default.clone());
     let cache_bytes = cache_size_in(&state_dir);
     Ok(StorageInfo {
         current_root,
         config_path: abs_config,
         default_root: default,
+        reset_target_root,
         mode,
         cache_bytes,
         custom_root: locator.custom_root,
@@ -668,6 +682,15 @@ fn switch_storage_in(
     );
 
     ensure_writable(&new_root)?;
+    let target_state_dir = if store_custom_locator {
+        new_root.clone()
+    } else {
+        validate_target_dir(locator_root)?
+    };
+    let migrate_state = !paths_equal(current_state_dir, &target_state_dir);
+    if migrate_state && !paths_equal(&new_root, &target_state_dir) {
+        ensure_writable(&target_state_dir)?;
+    }
     let new_config_path = new_root.join(NAME);
     check_path(&new_config_path)?;
 
@@ -685,16 +708,37 @@ fn switch_storage_in(
                 .with_context(|| format!("目标目录中的配置无效：{}", new_config_path.display()))?;
         }
         StorageSwitchMode::MigrateExisting => {
-            let needed = estimate_migration_bytes(&old_root, current_state_dir);
+            let config_bytes = estimate_config_bytes(&old_root);
+            let state_bytes = if migrate_state {
+                estimate_state_bytes(current_state_dir)
+            } else {
+                0
+            };
+            let primary_needed = if paths_equal(&new_root, &target_state_dir) {
+                config_bytes.saturating_add(state_bytes)
+            } else {
+                config_bytes
+            };
             let free = available_bytes(&new_root)?;
             ensure!(
-                free >= needed.saturating_add(MIN_FREE_MARGIN_BYTES),
+                free >= primary_needed.saturating_add(MIN_FREE_MARGIN_BYTES),
                 "目标磁盘剩余空间不足（需要至少 {} MiB，当前可用 {} MiB）",
-                needed
+                primary_needed
                     .saturating_add(MIN_FREE_MARGIN_BYTES)
                     .div_ceil(1024 * 1024),
                 free / (1024 * 1024)
             );
+            if migrate_state && !paths_equal(&new_root, &target_state_dir) {
+                let state_free = available_bytes(&target_state_dir)?;
+                ensure!(
+                    state_free >= state_bytes.saturating_add(MIN_FREE_MARGIN_BYTES),
+                    "状态目录所在磁盘剩余空间不足（需要至少 {} MiB，当前可用 {} MiB）",
+                    state_bytes
+                        .saturating_add(MIN_FREE_MARGIN_BYTES)
+                        .div_ceil(1024 * 1024),
+                    state_free / (1024 * 1024)
+                );
+            }
 
             if abs_current_config.try_exists()? {
                 backup::snapshot(&abs_current_config).context("迁移前备份原配置失败")?;
@@ -716,17 +760,23 @@ fn switch_storage_in(
                     &mut transaction,
                     &mut copied_files,
                 )?;
-                copy_tree_verified(
-                    &current_state_dir.join("resources"),
-                    &new_root.join("resources"),
-                    &mut transaction,
-                    &mut copied_files,
-                )?;
-                for name in STATE_FILES {
-                    let src = current_state_dir.join(name);
-                    if src.is_file() {
-                        copy_file_verified(&src, &new_root.join(name), &mut transaction)?;
-                        copied_files += 1;
+                if migrate_state {
+                    copy_tree_verified(
+                        &current_state_dir.join("resources"),
+                        &target_state_dir.join("resources"),
+                        &mut transaction,
+                        &mut copied_files,
+                    )?;
+                    for name in STATE_FILES {
+                        let src = current_state_dir.join(name);
+                        if src.is_file() {
+                            copy_file_verified(
+                                &src,
+                                &target_state_dir.join(name),
+                                &mut transaction,
+                            )?;
+                            copied_files += 1;
+                        }
                     }
                 }
                 if new_config_path.try_exists()? {
@@ -1148,6 +1198,90 @@ mod tests {
             b"NEW"
         );
         assert!(rollback_leftovers(&new_dir).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reset_to_portable_places_config_in_portable_and_state_in_locator_root() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let locator_root = root.path().join("localappdata");
+        let portable_dir = root.path().join("portable");
+        let custom_dir = root.path().join("custom");
+        fs::create_dir_all(&locator_root)?;
+        fs::create_dir_all(&portable_dir)?;
+        fs::create_dir_all(custom_dir.join("resources"))?;
+
+        let custom_config = custom_dir.join(NAME);
+        let mut cfg = Config::default();
+        cfg.pointer.max_scale = 3.4;
+        save(&custom_config, &cfg)?;
+        fs::write(custom_dir.join("updates.json"), r#"{"hours":12}"#)?;
+        fs::write(custom_dir.join("resources").join("tone.wav"), b"WAVE")?;
+
+        // 从自定义目录恢复到便携目录时：配置与备份写回便携目录，状态与资源写回默认状态根目录。
+        let report = switch_storage_in(
+            &custom_config,
+            &custom_dir,
+            &portable_dir,
+            &locator_root,
+            false,
+            StorageSwitchMode::MigrateExisting,
+            false,
+        )?;
+        assert_eq!(report.new_config_path, portable_dir.join(NAME));
+        assert_eq!(
+            read_validated(&portable_dir.join(NAME))?.pointer.max_scale,
+            3.4
+        );
+        assert!(locator_root.join("updates.json").is_file());
+        assert_eq!(
+            fs::read(locator_root.join("resources").join("tone.wav"))?,
+            b"WAVE"
+        );
+        assert!(!portable_dir.join("updates.json").exists());
+        assert!(!portable_dir.join("resources").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn reset_from_custom_at_locator_root_to_portable_avoids_self_overwrite() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let locator_root = root.path().join("localappdata");
+        let portable_dir = root.path().join("portable");
+        fs::create_dir_all(locator_root.join("resources"))?;
+        fs::create_dir_all(&portable_dir)?;
+
+        let custom_config = locator_root.join(NAME);
+        let mut cfg = Config::default();
+        cfg.pointer.max_scale = 2.9;
+        save(&custom_config, &cfg)?;
+        fs::write(locator_root.join("updates.json"), r#"{"hours":6}"#)?;
+        fs::write(locator_root.join("resources").join("keep.wav"), b"KEEP")?;
+
+        let report = switch_storage_in(
+            &custom_config,
+            &locator_root,
+            &portable_dir,
+            &locator_root,
+            false,
+            StorageSwitchMode::MigrateExisting,
+            false,
+        )?;
+        assert_eq!(report.new_config_path, portable_dir.join(NAME));
+        assert_eq!(
+            read_validated(&portable_dir.join(NAME))?.pointer.max_scale,
+            2.9
+        );
+        assert_eq!(
+            fs::read_to_string(locator_root.join("updates.json"))?,
+            r#"{"hours":6}"#
+        );
+        assert_eq!(
+            fs::read(locator_root.join("resources").join("keep.wav"))?,
+            b"KEEP"
+        );
+        assert!(rollback_leftovers(&locator_root).is_empty());
+        assert!(rollback_leftovers(&portable_dir).is_empty());
         Ok(())
     }
 }

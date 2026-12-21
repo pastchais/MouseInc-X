@@ -351,7 +351,7 @@ impl Settings {
                             .min_w_0()
                             .truncate()
                             .text_size(px(13.))
-                            .child(short_path(&info.default_root, 64)),
+                            .child(short_path(&info.reset_target_root, 64)),
                     )
                     .child(
                         row()
@@ -376,7 +376,9 @@ impl Settings {
                                     .label("仅切回默认")
                                     .disabled(
                                         blocked
-                                            || !storage::has_existing_config(&info.default_root),
+                                            || !storage::has_existing_config(
+                                                &info.reset_target_root,
+                                            ),
                                     )
                                     .on_click(cx.listener(|s, _, _, cx| {
                                         s.submit(Job::ResetStorage {
