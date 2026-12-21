@@ -32,7 +32,7 @@ pub(super) fn brightness(point: POINT) -> Result<Command> {
     Ok(Command::Brightness(monitor.0 as isize))
 }
 
-pub(super) type Reply = (POINT, Result<String>);
+pub(super) type Reply = (POINT, Result<(String, Option<f32>)>);
 type Request = (Command, POINT, i16);
 
 pub(super) struct Worker {
@@ -131,7 +131,11 @@ impl Drop for Monitors {
     }
 }
 
-fn adjust_brightness(monitor: HMONITOR, steps: i16, active: &Weak<()>) -> Result<String> {
+fn adjust_brightness(
+    monitor: HMONITOR,
+    steps: i16,
+    active: &Weak<()>,
+) -> Result<(String, Option<f32>)> {
     ensure!(steps != 0, "亮度调整步数为零");
     let mut count = 0;
     unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count) }
@@ -184,7 +188,7 @@ fn adjust_brightness(monitor: HMONITOR, steps: i16, active: &Weak<()>) -> Result
     } else {
         format!("亮度 {min}%–{max}%")
     };
-    Ok(label)
+    Ok((label, Some(f32::from(max) / 100.0)))
 }
 
 fn next_brightness(minimum: u32, current: u32, maximum: u32, steps: i16) -> Result<(u32, u8)> {
@@ -224,7 +228,9 @@ mod tests {
         }
         assert_eq!(inbox.try_recv()?.2, 1);
         assert!(inbox.try_recv().is_err());
-        outbox.send((point, Ok("亮度 5%".into()))).unwrap();
+        outbox
+            .send((point, Ok(("亮度 5%".into(), Some(0.05)))))
+            .unwrap();
         assert!(worker.take().is_some());
         assert_eq!(inbox.try_recv()?.2, 5);
         assert_eq!(worker.pending.front().unwrap().2, -1);

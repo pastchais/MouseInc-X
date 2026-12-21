@@ -1,5 +1,12 @@
 use crate::config::{Config, ThemeAppearance, ThemeConfig, ThemePreset};
 use anyhow::{Context, Result, ensure};
+use std::{
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 use tiny_skia::*;
 use windows::{
     Win32::{
@@ -11,6 +18,32 @@ use windows::{
     },
     core::{BOOL, w},
 };
+
+const SYSTEM_CACHE_TTL_MS: u64 = 1000;
+static DARK_CACHE: AtomicU64 = AtomicU64::new(0);
+static ANIM_CACHE: AtomicU64 = AtomicU64::new(0);
+
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn cached_bool(slot: &AtomicU64, query: impl FnOnce() -> bool) -> bool {
+    let now = monotonic_ms();
+    let packed = slot.load(Ordering::Relaxed);
+    let ts = packed >> 2;
+    if packed & 2 != 0 && now.saturating_sub(ts) < SYSTEM_CACHE_TTL_MS {
+        return packed & 1 != 0;
+    }
+    let val = query();
+    slot.store((now << 2) | 2 | u64::from(val), Ordering::Relaxed);
+    val
+}
+
+pub fn invalidate_system_cache() {
+    DARK_CACHE.store(0, Ordering::Relaxed);
+    ANIM_CACHE.store(0, Ordering::Relaxed);
+}
 
 #[cfg_attr(not(feature = "settings-ui"), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
@@ -49,34 +82,38 @@ pub struct BrandPalette {
 
 /// 系统关闭“在 Windows 中显示动画”时，所有浮层直接落到终态，不调度过渡帧。
 pub fn system_animations_enabled() -> bool {
-    let mut allowed = BOOL::default();
-    unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some((&raw mut allowed).cast()),
-            Default::default(),
-        )
-    }
-    .is_ok()
-        && allowed.as_bool()
+    cached_bool(&ANIM_CACHE, || {
+        let mut allowed = BOOL::default();
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&raw mut allowed).cast()),
+                Default::default(),
+            )
+        }
+        .is_ok()
+            && allowed.as_bool()
+    })
 }
 
 pub fn system_is_dark() -> bool {
-    let mut val = 0u32;
-    let mut size = size_of::<u32>() as u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("AppsUseLightTheme"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&raw mut val).cast()),
-            Some(&mut size),
-        )
-    };
-    if status.is_ok() { val == 0 } else { true }
+    cached_bool(&DARK_CACHE, || {
+        let mut val = 0u32;
+        let mut size = size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                w!("AppsUseLightTheme"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&raw mut val).cast()),
+                Some(&mut size),
+            )
+        };
+        if status.is_ok() { val == 0 } else { true }
+    })
 }
 
 pub fn is_dark(cfg: &ThemeConfig) -> bool {

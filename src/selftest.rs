@@ -111,7 +111,53 @@ pub fn run() -> Result<()> {
         hud.pixels().iter().any(|pixel| pixel.alpha() > 200),
         "手势 HUD 渲染为空"
     );
-    println!("[OK] gesture recognizer, trace+HUD offscreen render, disabled hook state");
+    // 校验音量 100% / 已静音 100% / 亮度 / 长中文标题在 100%~200% DPI 下均零截断。
+    for (title, progress) in [
+        ("音量 100%", Some(1.0)),
+        ("已静音 100%", Some(1.0)),
+        ("应用音量 85%", Some(0.85)),
+        ("亮度 100%", Some(1.0)),
+        ("在文件资源管理器中显示当前窗口程序", None),
+    ] {
+        for scale in [1.0, 1.5, 2.0] {
+            let spec = overlay::HudSpec {
+                title,
+                subtitle: None,
+                accent: tiny_skia::Color::from_rgba8(24, 184, 155, 255),
+                matched: true,
+                font_size: 21.,
+                direction: progress.is_none().then_some(0.0),
+                cancelled: false,
+                cursor: None,
+                opacity: 1.0,
+            };
+            ensure!(
+                overlay::hud_text_fits(&spec, progress, scale)?,
+                "HUD 文本被截断：{title} @ {:.0}%",
+                scale * 100.0
+            );
+            let pix = overlay::render_hud_offscreen_with_progress(&spec, progress, scale)?;
+            ensure!(
+                pix.pixels().iter().any(|pixel| pixel.alpha() > 200),
+                "HUD 离屏渲染为空：{title}"
+            );
+        }
+    }
+    // 4K / 200% DPI 轨迹与 HUD 离屏渲染
+    let trace_4k = overlay::render_trace_styled(
+        &[[20., 20.], [20., 620.], [340., 620.]],
+        420,
+        660,
+        tiny_skia::Color::from_rgba8(24, 184, 155, 255),
+        6.0,
+        true,
+    )
+    .context("4K/200% DPI 手势轨迹渲染")?;
+    ensure!(
+        trace_4k.pixels().iter().any(|p| p.alpha() > 200),
+        "4K/200% DPI 手势轨迹渲染为空"
+    );
+    println!("[OK] gesture recognizer, trace+HUD offscreen render, zero-truncation volume/CJK HUD");
     let json = serde_json::to_vec(&cfg)?;
     let copy: Config = serde_json::from_slice(&json)?;
     config::validate(&copy)?;
@@ -211,6 +257,83 @@ pub fn run() -> Result<()> {
     drop(renderer);
     app::register_class()?;
     let hwnd = app::window(WS_EX_TOOLWINDOW)?;
+    // 手势轨迹 + HUD 120 帧真实分层窗口渲染耗时与 GDI 零泄漏校验
+    {
+        let mut g_overlay = overlay::GestureOverlay::new()?;
+        let monitor = windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let mut pts = vec![windows::Win32::Foundation::POINT { x: 100, y: 100 }];
+        // 预热首帧后开始检测 GDI 句柄零增长
+        pts.push(windows::Win32::Foundation::POINT { x: 120, y: 100 });
+        g_overlay.draw_trace(
+            &pts,
+            tiny_skia::Color::from_rgba8(24, 184, 155, 255),
+            3.0,
+            true,
+            192,
+        )?;
+        g_overlay.draw_hud(
+            monitor,
+            192,
+            &overlay::HudSpec {
+                title: "关闭标签页",
+                subtitle: None,
+                accent: tiny_skia::Color::from_rgba8(24, 184, 155, 255),
+                matched: true,
+                font_size: 22.0,
+                direction: Some(0.0),
+                cancelled: false,
+                cursor: Some(windows::Win32::Foundation::POINT { x: 120, y: 100 }),
+                opacity: 1.0,
+            },
+        )?;
+        let gdi_before = gdi();
+        let frame_start = std::time::Instant::now();
+        for i in 0..120 {
+            let p = windows::Win32::Foundation::POINT {
+                x: 120 + i * 3,
+                y: 100 + (i / 3) * 2,
+            };
+            pts.push(p);
+            g_overlay.draw_trace(
+                &pts,
+                tiny_skia::Color::from_rgba8(24, 184, 155, 255),
+                3.0,
+                true,
+                192,
+            )?;
+            g_overlay.draw_hud(
+                monitor,
+                192,
+                &overlay::HudSpec {
+                    title: "关闭标签页",
+                    subtitle: None,
+                    accent: tiny_skia::Color::from_rgba8(24, 184, 155, 255),
+                    matched: true,
+                    font_size: 22.0,
+                    direction: Some(0.3),
+                    cancelled: false,
+                    cursor: Some(p),
+                    opacity: 1.0,
+                },
+            )?;
+        }
+        let elapsed_ms = frame_start.elapsed().as_secs_f64() * 1000.0 / 120.0;
+        let gdi_after = gdi();
+        g_overlay.hide();
+        ensure!(
+            gdi_after <= gdi_before,
+            "手势轨迹 + HUD 120 帧渲染后 GDI 句柄增长：{gdi_before} -> {gdi_after}"
+        );
+        println!(
+            "[OK] gesture trace+HUD 200% DPI {:.3} ms/frame (120 frames), GDI stable ({gdi_before} -> {gdi_after})",
+            elapsed_ms
+        );
+    }
     let mut pointer = Pointer::new(hwnd)?;
     let mut module = FeatureModule::default();
     let original = devices()?;

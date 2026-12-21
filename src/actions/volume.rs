@@ -3,7 +3,7 @@ mod feedback;
 pub(crate) mod system_keys;
 
 use crate::{
-    config::{Config, VolumeOp},
+    config::{Config, VolumeOp, VolumeOsdMode},
     gesture::overlay::{HudOverlay, HudSpec},
     modules::context,
     theme::BrandPalette,
@@ -15,6 +15,7 @@ use feedback::Level;
 use std::sync::OnceLock;
 use std::{
     cell::RefCell,
+    thread,
     time::{Duration, Instant},
 };
 use tiny_skia::Color;
@@ -64,7 +65,11 @@ fn default_output() -> Result<IMMDevice> {
     }
 }
 
-pub(crate) fn adjust_process(pid: u32, steps: i16, step_percent: u8) -> Result<String> {
+pub(crate) fn adjust_process(
+    pid: u32,
+    steps: i16,
+    step_percent: u8,
+) -> Result<(String, Option<f32>)> {
     ensure!(pid != 0, "无法确定前台进程");
     let _apartment = Apartment::enter()?;
     unsafe {
@@ -113,7 +118,8 @@ pub(crate) fn adjust_process(pid: u32, steps: i16, step_percent: u8) -> Result<S
         } else {
             "应用音量"
         };
-        Ok(format!("{state} {percent}"))
+        let progress = Some(f32::from(max) / 100.0);
+        Ok((format!("{state} {percent}"), progress))
     }
 }
 
@@ -171,6 +177,48 @@ impl Endpoint {
         .context("调整系统音量失败")?;
         Ok((before.percent, self.level()?))
     }
+
+    fn change_native(&self, op: VolumeOp) -> Result<(Level, Level)> {
+        let before = self.level()?;
+        let (vk, repeat) = match op {
+            VolumeOp::Up => (system_keys::VOLUME_UP, 1),
+            VolumeOp::Down => (system_keys::VOLUME_DOWN, 1),
+            VolumeOp::ToggleMute => (system_keys::VOLUME_MUTE, 1),
+            VolumeOp::WheelSteps(steps) if steps > 0 => (
+                system_keys::VOLUME_UP,
+                steps.unsigned_abs().min(25) as usize,
+            ),
+            VolumeOp::WheelSteps(steps) if steps < 0 => (
+                system_keys::VOLUME_DOWN,
+                steps.unsigned_abs().min(25) as usize,
+            ),
+            VolumeOp::WheelSteps(_) => return Ok((before.clone(), before)),
+        };
+        system_keys::send_native_volume_key(vk, repeat)?;
+        let expects_change = match op {
+            VolumeOp::Up | VolumeOp::WheelSteps(1..) => before.percent < 100 || before.muted,
+            VolumeOp::Down | VolumeOp::WheelSteps(..=-1) => before.percent > 0 || before.muted,
+            _ => false,
+        };
+        if !expects_change {
+            let mut after = self.level()?;
+            if op == VolumeOp::ToggleMute && after.muted == before.muted {
+                after.muted = !before.muted;
+            }
+            return Ok((before, after));
+        }
+        let start = Instant::now();
+        loop {
+            let after = self.level()?;
+            if after.percent != before.percent || after.muted != before.muted {
+                return Ok((before, after));
+            }
+            if start.elapsed() >= Duration::from_millis(24) {
+                return Ok((before, after));
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+    }
 }
 
 #[cfg(feature = "settings-ui")]
@@ -222,7 +270,14 @@ thread_local! {
 }
 
 impl Feedback {
-    fn show(&mut self, title: &str, matched: bool, point: POINT, cfg: &Config) -> Result<()> {
+    fn show(
+        &mut self,
+        title: &str,
+        matched: bool,
+        progress: Option<f32>,
+        point: POINT,
+        cfg: &Config,
+    ) -> Result<()> {
         let (screen, dpi) = context::screen(point)?;
         let [r, g, b, a] = BrandPalette::radial(cfg).radial_active;
         let spec = HudSpec {
@@ -239,9 +294,17 @@ impl Feedback {
         if self.hud.is_none() {
             self.hud = Some(HudOverlay::new()?);
         }
-        self.hud.as_mut().unwrap().draw(screen, dpi, &spec)?;
+        self.hud
+            .as_mut()
+            .unwrap()
+            .draw_with_progress(screen, dpi, &spec, progress)?;
         self.hide_at = Some(Instant::now() + Duration::from_millis(900));
         Ok(())
+    }
+
+    fn hide_now(&mut self) {
+        self.hud = None;
+        self.hide_at = None;
     }
 
     fn schedule(&mut self, owner: HWND) -> Result<()> {
@@ -280,27 +343,47 @@ impl Feedback {
     }
 }
 
+fn should_play_tone(op: VolumeOp, before: u8, after: &Level, preview_sound: bool) -> bool {
+    preview_sound && op != VolumeOp::ToggleMute && before != after.percent && after.audible()
+}
+
 pub fn adjust(owner: HWND, point: POINT, op: VolumeOp, cfg: &Config) -> Result<Change> {
     let options = cfg.wheel_edge.volume;
+    let osd_mode = options.effective_osd_mode();
+    let use_native = osd_mode == VolumeOsdMode::Native
+        && (op == VolumeOp::ToggleMute || options.step_percent == 2);
     let result = STATE.with(|cell| {
-        let (before, level) = Endpoint::current()?.change(op, options.step_percent)?;
-        let changed = op != VolumeOp::ToggleMute && before != level.percent;
-        if options.preview_sound && changed && level.audible() {
+        let endpoint = Endpoint::current()?;
+        if use_native {
+            let (before, after) = endpoint.change_native(op)?;
+            if should_play_tone(op, before.percent, &after, options.preview_sound) {
+                system_keys::queue_target(after.percent)?;
+            }
+            let mut state = cell.borrow_mut();
+            state.hide_now();
+            state.schedule(owner)?;
+            return Ok(Change {
+                before: before.percent,
+                after: after.percent,
+                muted: after.muted,
+            });
+        }
+        let (before, level) = endpoint.change(op, options.step_percent)?;
+        if should_play_tone(op, before, &level, options.preview_sound) {
             system_keys::queue_target(level.percent)?;
         }
         let mut state = cell.borrow_mut();
-        if options.show_osd {
-            let label = if level.muted {
-                "已静音 ·"
-            } else {
-                "音量"
-            };
+        if osd_mode != VolumeOsdMode::Off {
+            let label = if level.muted { "已静音" } else { "音量" };
             state.show(
                 &format!("{label} {}%", level.percent),
                 !level.muted,
+                Some(f32::from(level.percent) / 100.0),
                 point,
                 cfg,
             )?;
+        } else {
+            state.hide_now();
         }
         state.schedule(owner)?;
         Ok(Change {
@@ -315,13 +398,19 @@ pub fn adjust(owner: HWND, point: POINT, op: VolumeOp, cfg: &Config) -> Result<C
     result
 }
 
-pub(crate) fn show_percent(owner: HWND, point: POINT, title: &str, cfg: &Config) -> Result<()> {
-    if !cfg.wheel_edge.volume.show_osd {
+pub(crate) fn show_percent(
+    owner: HWND,
+    point: POINT,
+    title: &str,
+    progress: Option<f32>,
+    cfg: &Config,
+) -> Result<()> {
+    if cfg.wheel_edge.volume.effective_osd_mode() == VolumeOsdMode::Off {
         return Ok(());
     }
     let result = STATE.with(|cell| {
         let mut state = cell.borrow_mut();
-        state.show(title, true, point, cfg)?;
+        state.show(title, true, progress, point, cfg)?;
         state.schedule(owner)
     });
     if result.is_err() {
@@ -347,4 +436,33 @@ pub fn reset(owner: HWND) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lvl(percent: u8, muted: bool) -> Level {
+        Level {
+            device: "test".into(),
+            percent,
+            muted,
+        }
+    }
+
+    #[test]
+    fn tone_triggers_only_on_real_audible_non_mute_change() {
+        assert!(should_play_tone(VolumeOp::Up, 50, &lvl(52, false), true));
+        assert!(!should_play_tone(VolumeOp::Up, 50, &lvl(52, false), false));
+        assert!(!should_play_tone(VolumeOp::Up, 100, &lvl(100, false), true));
+        assert!(!should_play_tone(VolumeOp::Down, 0, &lvl(0, false), true));
+        assert!(!should_play_tone(VolumeOp::Down, 2, &lvl(0, false), true));
+        assert!(!should_play_tone(VolumeOp::Up, 50, &lvl(52, true), true));
+        assert!(!should_play_tone(
+            VolumeOp::ToggleMute,
+            50,
+            &lvl(52, false),
+            true
+        ));
+    }
 }

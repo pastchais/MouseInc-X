@@ -1,5 +1,58 @@
 use super::*;
 use std::{cell::RefCell, collections::VecDeque};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+
+const DWM_TOLERANCE_PX: i32 = 16;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct FrameInsets {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl FrameInsets {
+    fn for_window(hwnd: HWND) -> Self {
+        let mut win = RECT::default();
+        let mut ext = RECT::default();
+        unsafe {
+            if GetWindowRect(hwnd, &mut win).is_err()
+                || DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&raw mut ext).cast(),
+                    size_of::<RECT>() as u32,
+                )
+                .is_err()
+            {
+                return Self::default();
+            }
+        }
+        Self {
+            left: (ext.left - win.left).clamp(0, 32),
+            top: (ext.top - win.top).clamp(0, 32),
+            right: (win.right - ext.right).clamp(0, 32),
+            bottom: (win.bottom - ext.bottom).clamp(0, 32),
+        }
+    }
+
+    fn expand(self, visible: RECT) -> RECT {
+        RECT {
+            left: visible.left - self.left,
+            top: visible.top - self.top,
+            right: visible.right + self.right,
+            bottom: visible.bottom + self.bottom,
+        }
+    }
+}
+
+fn rect_within_tolerance(actual: RECT, expected: RECT, tol: i32) -> bool {
+    (actual.left - expected.left).abs() <= tol
+        && (actual.top - expected.top).abs() <= tol
+        && (actual.right - expected.right).abs() <= tol
+        && (actual.bottom - expected.bottom).abs() <= tol
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct WindowId {
@@ -80,18 +133,32 @@ fn move_to(hwnd: HWND, dest: RECT, maximized: bool) -> Result<()> {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             ensure!(!IsZoomed(hwnd).as_bool(), "窗口无法退出最大化");
         }
+        let insets = FrameInsets::for_window(hwnd);
+        let outer = insets.expand(dest);
         SetWindowPos(
             hwnd,
             None,
-            dest.left,
-            dest.top,
-            dest.right - dest.left,
-            dest.bottom - dest.top,
+            outer.left,
+            outer.top,
+            outer.right - outer.left,
+            outer.bottom - outer.top,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         )?;
         let mut actual = RECT::default();
         GetWindowRect(hwnd, &mut actual)?;
-        ensure!(actual == dest, "目标应用限制了窗口位置或尺寸");
+        let mut visible = actual;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut visible).cast(),
+            size_of::<RECT>() as u32,
+        );
+        ensure!(
+            rect_within_tolerance(visible, dest, DWM_TOLERANCE_PX)
+                || rect_within_tolerance(actual, outer, DWM_TOLERANCE_PX)
+                || rect_within_tolerance(actual, dest, DWM_TOLERANCE_PX),
+            "目标应用限制了窗口位置或尺寸"
+        );
     }
     Ok(())
 }
@@ -162,7 +229,8 @@ pub(super) fn apply(hwnd: HWND, op: WindowOp) -> Result<()> {
     if !maximized {
         let mut current = RECT::default();
         unsafe { GetWindowRect(hwnd, &mut current)? };
-        if current == dest {
+        let outer = FrameInsets::for_window(hwnd).expand(dest);
+        if rect_within_tolerance(current, outer, 2) || rect_within_tolerance(current, dest, 2) {
             return Ok(());
         }
     }
@@ -252,6 +320,41 @@ mod tests {
         assert_eq!(history.previous(id), Some(normal));
         history.commit(id, None);
         assert!(history.previous(id).is_none());
+    }
+
+    #[test]
+    fn dwm_border_insets_expand_and_tolerance_accepts_invisible_frame() {
+        let dest = RECT {
+            left: 0,
+            top: 0,
+            right: 960,
+            bottom: 1040,
+        };
+        let insets = FrameInsets {
+            left: 7,
+            top: 0,
+            right: 7,
+            bottom: 7,
+        };
+        let outer = insets.expand(dest);
+        assert_eq!(
+            outer,
+            RECT {
+                left: -7,
+                top: 0,
+                right: 967,
+                bottom: 1047,
+            }
+        );
+        assert!(rect_within_tolerance(outer, dest, DWM_TOLERANCE_PX));
+        assert!(!rect_within_tolerance(
+            RECT {
+                right: 1200,
+                ..dest
+            },
+            dest,
+            DWM_TOLERANCE_PX
+        ));
     }
 
     #[test]

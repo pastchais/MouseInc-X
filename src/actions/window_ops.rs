@@ -1,6 +1,6 @@
 use crate::{
     config::WindowOp,
-    modules::context::{monitor_info, process_path},
+    modules::context::{monitor_info, process_name, process_path, shell_window},
 };
 use anyhow::{Context, Result, ensure};
 use windows::{
@@ -75,12 +75,34 @@ fn opacity(hwnd: HWND, style: u32) -> Result<()> {
             _ => 217,
         };
         SetLayeredWindowAttributes(hwnd, key, next, flags | LWA_ALPHA)?;
+        if next == 255 && (flags.0 & LWA_COLORKEY.0) == 0 {
+            let cleaned = style & !WS_EX_LAYERED.0;
+            SetLastError(ERROR_SUCCESS);
+            if SetWindowLongW(hwnd, GWL_EXSTYLE, cleaned as i32) == 0
+                && GetLastError() != ERROR_SUCCESS
+            {
+                return Err(windows::core::Error::from_thread().into());
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
     }
     Ok(())
 }
 pub fn run(hwnd: HWND, op: WindowOp) -> Result<()> {
     unsafe {
         ensure!(IsWindow(Some(hwnd)).as_bool(), "原前台窗口已关闭");
+        ensure!(
+            op == WindowOp::LocateExecutable || !shell_window(hwnd),
+            "不能对桌面或任务栏执行窗口操作"
+        );
         let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         match op {
             WindowOp::ToggleTopMost => {
@@ -136,20 +158,19 @@ pub fn run(hwnd: HWND, op: WindowOp) -> Result<()> {
 unsafe extern "system" fn collect_similar(candidate: HWND, data: LPARAM) -> BOOL {
     unsafe {
         let (target, process, windows) = &mut *(data.0 as *mut (HWND, String, Vec<HWND>));
-        if candidate == *target
-            || !IsWindowVisible(candidate).as_bool()
-            || super::super::modules::context::shell_window(candidate)
+        if candidate == *target || !IsWindowVisible(candidate).as_bool() || shell_window(candidate)
         {
             return true.into();
         }
-        if super::super::modules::context::process_name(candidate).eq_ignore_ascii_case(process) {
+        if process_name(candidate).eq_ignore_ascii_case(process) {
             windows.push(candidate);
         }
         true.into()
     }
 }
 fn close_similar(hwnd: HWND) -> Result<()> {
-    let process = super::super::modules::context::process_name(hwnd);
+    let process = process_name(hwnd);
+    ensure!(!process.is_empty(), "无法识别目标窗口所属进程");
     let mut state = (hwnd, process, vec![]);
     unsafe {
         EnumWindows(Some(collect_similar), LPARAM(&mut state as *mut _ as isize))

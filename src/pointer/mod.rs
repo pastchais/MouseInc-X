@@ -2,12 +2,13 @@ pub mod cursor_capture;
 pub(crate) mod detector;
 pub(crate) mod overlay;
 use crate::{
-    config::Config,
+    config::{Config, Style},
     modules::{ModuleId, context},
     radial::overlay::Overlay,
 };
 use anyhow::{Result, ensure};
 use detector::{Detector, MotionSample};
+use tiny_skia::Pixmap;
 use windows::Win32::{
     Foundation::*,
     UI::{
@@ -16,6 +17,7 @@ use windows::Win32::{
     },
 };
 pub const TIMER: usize = 11;
+const SPOTLIGHT_INTERVAL_MS: u64 = 16;
 
 pub fn raw_input(hwnd: HWND, on: bool) -> Result<()> {
     let device = RAWINPUTDEVICE {
@@ -56,9 +58,11 @@ pub struct Pointer {
     window: Overlay,
     detector: Detector,
     cache: cursor_capture::Cache,
+    spotlight_buf: Option<Pixmap>,
     timer: bool,
     previewing: bool,
     last_sample: Option<u64>,
+    last_frame: Option<u64>,
     foreground: HWND,
     name: String,
 }
@@ -69,9 +73,11 @@ impl Pointer {
             window: Overlay::new(true)?,
             detector: Detector::default(),
             cache: Default::default(),
+            spotlight_buf: None,
             timer: false,
             previewing: false,
             last_sample: None,
+            last_frame: None,
             foreground: HWND::default(),
             name: String::new(),
         })
@@ -87,6 +93,8 @@ impl Pointer {
         self.previewing = false;
         self.detector.interrupt();
         self.last_sample = None;
+        self.last_frame = None;
+        self.spotlight_buf = None;
         if self.timer {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER);
@@ -96,7 +104,7 @@ impl Pointer {
         }
     }
     fn allowed(&mut self, cfg: &Config) -> bool {
-        if [1, 2, 4, 5, 6].into_iter().any(down) {
+        if crate::drag_tools::is_dragging() || [1, 2, 4, 5, 6].into_iter().any(down) {
             return false;
         }
         let fg = unsafe { GetForegroundWindow() };
@@ -160,14 +168,27 @@ impl Pointer {
         Ok(())
     }
     fn start(&mut self, now: u64, cfg: &Config) -> Result<()> {
+        let period = if cfg.pointer.style == Style::Spotlight {
+            SPOTLIGHT_INTERVAL_MS as u32
+        } else {
+            10
+        };
         ensure!(
-            unsafe { SetTimer(Some(self.hwnd), TIMER, 10, None) } != 0,
+            unsafe { SetTimer(Some(self.hwnd), TIMER, period, None) } != 0,
             "指针定时器"
         );
         self.timer = true;
+        self.last_frame = None;
         self.frame(now, cfg)
     }
     pub fn frame(&mut self, now: u64, cfg: &Config) -> Result<()> {
+        if cfg.pointer.style == Style::Spotlight
+            && self
+                .last_frame
+                .is_some_and(|last| now.saturating_sub(last) < SPOTLIGHT_INTERVAL_MS)
+        {
+            return Ok(());
+        }
         let motion = crate::theme::system_animations_enabled();
         let Some(effect) = self.detector.effect(now, &cfg.pointer, motion) else {
             self.interrupt();
@@ -189,8 +210,9 @@ impl Pointer {
             self.interrupt();
             return Ok(());
         };
+        self.last_frame = Some(now);
         let pal = crate::theme::BrandPalette::resolve(&cfg.theme);
-        overlay::draw(
+        overlay::draw_buffered(
             &self.window,
             image,
             cursor.ptScreenPos,
@@ -200,6 +222,7 @@ impl Pointer {
             pal.halo,
             effect,
             monitor,
+            &mut self.spotlight_buf,
         )
     }
 }

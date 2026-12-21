@@ -13,18 +13,42 @@ pub(super) enum ItemKind {
     Text(String),
 }
 
+fn starts_with_non_http_uri(value: &str) -> bool {
+    if value.starts_with("\\\\") {
+        return true;
+    }
+    let first_token = value.split_whitespace().next().unwrap_or(value);
+    if let Some((scheme, _)) = first_token.split_once("://") {
+        let valid_scheme = !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if valid_scheme
+            && !scheme.eq_ignore_ascii_case("http")
+            && !scheme.eq_ignore_ascii_case("https")
+        {
+            return true;
+        }
+    }
+    let lower = first_token.to_ascii_lowercase();
+    ["javascript:", "vbscript:", "file:", "data:"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
 impl ItemKind {
     pub fn from_dropped_text(text: String, link: bool) -> Result<Self> {
         let value = text.trim();
         ensure!(!value.is_empty(), "拖拽内容为空");
-        if link
-            || value
+        let is_standalone_http = !value.contains(char::is_whitespace)
+            && (value
                 .get(..7)
                 .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
-            || value
-                .get(..8)
-                .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
-        {
+                || value
+                    .get(..8)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("https://")));
+        if link || is_standalone_http {
             ensure!(!value.contains(char::is_whitespace), "链接中含有空白字符");
             let url = Url::parse(value).context("链接格式有误")?;
             ensure!(
@@ -36,7 +60,7 @@ impl ItemKind {
             return Ok(Self::Link(url));
         }
         ensure!(
-            !value.starts_with("\\\\") && !value.contains("://"),
+            !starts_with_non_http_uri(value),
             "请投放文字、网页链接或文件"
         );
         Ok(Self::Text(text))
@@ -70,6 +94,7 @@ impl StagedItem {
         matches!(self.kind, ItemKind::File(_))
     }
 
+    #[cfg(test)]
     pub fn refresh_missing_item(&mut self) -> bool {
         let missing = match &self.kind {
             ItemKind::File(path) => !path.exists(),
@@ -129,6 +154,7 @@ impl StagedItem {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PushOutcome {
     Added,
@@ -166,6 +192,7 @@ impl Stage {
         self.items.iter().find(|item| item.id == id)
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, kind: ItemKind) -> PushOutcome {
         let key = kind.key();
         if self.items.iter().any(|item| item.kind.key() == key) {
@@ -184,19 +211,6 @@ impl Stage {
         PushOutcome::Added
     }
 
-    pub fn push_many(&mut self, kinds: impl IntoIterator<Item = ItemKind>) -> Vec<u64> {
-        let mut added = Vec::new();
-        for kind in kinds {
-            let key = kind.key();
-            if self.push(kind) == PushOutcome::Added
-                && let Some(item) = self.items.iter().rev().find(|item| item.kind.key() == key)
-            {
-                added.push(item.id);
-            }
-        }
-        added
-    }
-
     pub fn remove(&mut self, id: u64) -> Option<StagedItem> {
         let index = self.items.iter().position(|item| item.id == id)?;
         Some(self.items.remove(index))
@@ -206,7 +220,50 @@ impl Stage {
         std::mem::take(&mut self.items)
     }
 
+    /// 异步投放路径：不阻塞主线程调用 `Path::exists()`，由后台线程异步核对存在性。
+    pub fn push_many_unchecked(&mut self, kinds: impl IntoIterator<Item = ItemKind>) -> Vec<u64> {
+        let mut added = Vec::new();
+        for kind in kinds {
+            let key = kind.key();
+            if self.items.iter().any(|item| item.kind.key() == key) || self.items.len() >= MAX_ITEMS
+            {
+                continue;
+            }
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1);
+            self.items.push(StagedItem {
+                id,
+                kind,
+                missing: false,
+            });
+            added.push(id);
+        }
+        added
+    }
+
+    pub fn file_paths(&self) -> Vec<(u64, PathBuf)> {
+        self.items
+            .iter()
+            .filter_map(|item| item.path().map(|p| (item.id, p.to_path_buf())))
+            .collect()
+    }
+
+    /// 应用后台线程返回的文件存在性检查结果，返回是否有状态变化。
+    pub fn apply_missing(&mut self, statuses: &[(u64, bool)]) -> bool {
+        let mut changed = false;
+        for &(id, missing) in statuses {
+            if let Some(item) = self.items.iter_mut().find(|item| item.id == id)
+                && item.missing != missing
+            {
+                item.missing = missing;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// 只对文件条目做存在性检查，并返回是否有条目状态发生变化。
+    #[cfg(test)]
     pub fn refresh_missing(&mut self) -> bool {
         let mut changed = false;
         for item in &mut self.items {
@@ -294,6 +351,15 @@ mod tests {
             ItemKind::from_dropped_text("https://example.org/".into(), false),
             Ok(ItemKind::Link(_))
         ));
+        // 正文包含网页链接必须允许作为普通文本投放
+        assert!(matches!(
+            ItemKind::from_dropped_text("详见 https://example.org/docs 了解详情".into(), false),
+            Ok(ItemKind::Text(_))
+        ));
+        assert!(matches!(
+            ItemKind::from_dropped_text("https://example.org/ 是项目主页".into(), false),
+            Ok(ItemKind::Text(_))
+        ));
         for value in [
             "file:///C:/a.exe",
             "javascript:alert(0)",
@@ -301,6 +367,14 @@ mod tests {
             "custom:foo",
         ] {
             assert!(ItemKind::from_dropped_text(value.into(), true).is_err());
+        }
+        for value in [
+            "file:///C:/a.exe",
+            "ftp://example.org/file.zip",
+            "javascript:alert(0)",
+            r"\\server\share\a.txt",
+        ] {
+            assert!(ItemKind::from_dropped_text(value.into(), false).is_err());
         }
     }
 }

@@ -23,33 +23,52 @@ use std::{
     time::{Duration, Instant},
 };
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
-use windows::Win32::{
-    Foundation::*,
-    Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
-    Media::{timeBeginPeriod, timeEndPeriod},
-    System::LibraryLoader::GetModuleHandleW,
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::{
+            DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+            MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromPoint,
+        },
+        Media::{timeBeginPeriod, timeEndPeriod},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+    core::PCWSTR,
 };
 
 pub const FRAME: u32 = WM_APP + 21;
 pub const KEY: u32 = WM_APP + 12;
 pub const ID: i32 = 0x4d58;
 
-fn display_interval() -> Duration {
+fn display_interval(point: POINT) -> Duration {
     let mut dm = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
     let hz = unsafe {
-        if EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool()
-            && dm.dmDisplayFrequency >= 30
-        {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let device = if GetMonitorInfoW(monitor, (&raw mut info.monitorInfo)).as_bool() {
+            PCWSTR(info.szDevice.as_ptr())
+        } else {
+            PCWSTR::null()
+        };
+        let ok = EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut dm).as_bool()
+            || (!device.is_null()
+                && EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm).as_bool());
+        if ok && dm.dmDisplayFrequency >= 30 {
             dm.dmDisplayFrequency.clamp(60, 144) as u64
         } else {
             60
         }
     };
     Duration::from_nanos(1_000_000_000 / hz)
+}
+
+fn is_radial_key(vk: u32) -> bool {
+    matches!(vk, 8 | 27 | 49..=56 | 97..=104)
 }
 
 fn unit_for_screen(rect: RECT, dpi: u32) -> f32 {
@@ -61,7 +80,7 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if code == HC_ACTION as i32 {
             let vk = (*(l.0 as *const KBDLLHOOKSTRUCT)).vkCode;
             let dest = DEST.get();
-            if !dest.is_invalid() && matches!(vk,8|27|49..=54|97..=102) {
+            if !dest.is_invalid() && is_radial_key(vk) {
                 if matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
                     let _ = PostMessageW(Some(dest), KEY, WPARAM(vk as usize), LPARAM(0));
                 }
@@ -112,6 +131,7 @@ struct Session {
     animating: bool,
     motion: bool,
     frame_dirty: bool,
+    full_uploaded: bool,
     levels: [f32; 8],
     direction: Option<f32>,
     target: Option<f32>,
@@ -191,17 +211,26 @@ impl Session {
             self.direction = next_dir;
             self.frame_dirty = true;
         }
+        let mut uploaded_now = false;
         if self.frame_dirty {
             self.scene
                 .paint(&mut self.frame, &self.levels, self.hover, self.direction);
             self.frame_dirty = false;
+            self.full_uploaded = false;
         }
         let side = self.frame.width() as i32;
         let x = self.center.x - side / 2;
         let y = self.center.y - side / 2;
         if t >= 1. {
-            return overlay.show(&self.frame, x, y, 255);
+            if !self.full_uploaded {
+                overlay.upload(&self.frame)?;
+                self.full_uploaded = true;
+                uploaded_now = true;
+            }
+            let _ = uploaded_now;
+            return overlay.present(x, y, 255);
         }
+        self.full_uploaded = false;
         let scale = bloom_scale(t);
         let pad = (1. - scale) * side as f32 / 2.;
         self.scaled.data_mut().fill(0);
@@ -371,7 +400,7 @@ impl Radial {
             .unwrap()
             .get(PageKey::new(&nav, unit, pal))?;
         let holding = !preview && cfg.radial.mode != Mode::TapAndClick;
-        let interval = display_interval();
+        let interval = display_interval(pt);
         let start = Instant::now();
         self.session = Some(Session {
             ctx,
@@ -388,6 +417,7 @@ impl Radial {
             animating: true,
             motion: crate::theme::system_animations_enabled(),
             frame_dirty: true,
+            full_uploaded: false,
             levels: [0.; 8],
             direction: None,
             target: None,
@@ -604,9 +634,19 @@ mod tests {
 
     #[test]
     fn display_interval_stays_within_smooth_desktop_refresh_bounds() {
-        let interval = display_interval();
+        let interval = display_interval(POINT::default());
         assert!(interval >= Duration::from_nanos(1_000_000_000 / 144));
         assert!(interval <= Duration::from_nanos(1_000_000_000 / 60));
+    }
+
+    #[test]
+    fn radial_keyboard_hook_intercepts_all_eight_sectors_and_numpad() {
+        for vk in [8, 27, 49, 54, 55, 56, 97, 102, 103, 104] {
+            assert!(is_radial_key(vk), "vk {vk} should be intercepted");
+        }
+        for vk in [48, 57, 96, 105, 65] {
+            assert!(!is_radial_key(vk), "vk {vk} should not be intercepted");
+        }
     }
 
     #[test]

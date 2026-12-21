@@ -494,22 +494,117 @@ pub struct HudSpec<'a> {
 }
 
 pub fn render_hud_offscreen(spec: &HudSpec<'_>, unit: f32) -> Result<Pixmap> {
-    let font = FontFile::load_system()?;
-    let face = font.face()?;
-    render_hud_with_face(&face, spec, unit)
+    render_hud_offscreen_with_progress(spec, None, unit)
 }
 
-fn approx_text_width(text: &str, px: f32) -> f32 {
-    text.chars()
-        .map(|ch| {
-            if ch.is_ascii() {
-                if ch == ' ' { 0.32 } else { 0.58 }
-            } else {
-                1.0
-            }
-        })
-        .sum::<f32>()
-        * px
+pub fn render_hud_offscreen_with_progress(
+    spec: &HudSpec<'_>,
+    progress: Option<f32>,
+    unit: f32,
+) -> Result<Pixmap> {
+    let font = FontFile::load_system()?;
+    let face = font.face()?;
+    render_hud_with_face(&face, spec, progress, unit)
+}
+
+/// 使用 ab_glyph 真实字形推进宽度与字距测量单行文本像素宽度，彻底消除中文与数字估算截断。
+pub(crate) fn measure_text(face: &FontRef<'_>, text: &str, px_size: f32) -> f32 {
+    let font =
+        face.as_scaled(px_size * face.height_unscaled() / face.units_per_em().unwrap_or(1000.));
+    let mut width = 0.0f32;
+    let mut prev = None;
+    for ch in text.chars() {
+        let id = font.glyph_id(ch);
+        if let Some(p) = prev {
+            width += font.kern(p, id);
+        }
+        width += font.h_advance(id);
+        prev = Some(id);
+    }
+    width
+}
+
+pub(crate) fn hud_text_fits(spec: &HudSpec<'_>, progress: Option<f32>, unit: f32) -> Result<bool> {
+    let font = FontFile::load_system()?;
+    let face = font.face()?;
+    let metrics = hud_layout_metrics(&face, spec, progress, unit);
+    let title_w = measure_text(&face, spec.title, metrics.title_px);
+    if title_w > metrics.title_max_w {
+        return Ok(false);
+    }
+    if let Some(sub) = spec.subtitle {
+        let sub_w = measure_text(&face, sub, metrics.sub_px);
+        if sub_w > metrics.sub_max_w {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+struct HudLayoutMetrics {
+    title_px: f32,
+    sub_px: f32,
+    pad: f32,
+    pill_w: f32,
+    pill_h: f32,
+    has_progress: bool,
+    title_max_w: f32,
+    sub_max_w: f32,
+}
+
+fn hud_layout_metrics(
+    face: &FontRef<'_>,
+    spec: &HudSpec<'_>,
+    progress: Option<f32>,
+    unit: f32,
+) -> HudLayoutMetrics {
+    let title_px = spec.font_size.clamp(14.0, 40.0) * unit;
+    let sub_px = (spec.font_size * 0.58).clamp(11.0, 20.0) * unit;
+    let pad = 12.0 * unit;
+    let two_line = spec.subtitle.is_some();
+    let has_progress = !two_line && progress.is_some();
+    let has_arrow = !two_line && !has_progress && spec.direction.is_some();
+    let title_w = measure_text(face, spec.title, title_px);
+    let sub_w = spec
+        .subtitle
+        .map_or(0.0, |sub| measure_text(face, sub, sub_px));
+    let pill_h = if two_line {
+        title_px + sub_px + 26.0 * unit
+    } else if has_progress {
+        title_px + 34.0 * unit
+    } else {
+        title_px + 22.0 * unit
+    };
+    let max_pill_w = 680.0 * unit;
+    let (pill_w, title_max_w, sub_max_w) = if two_line {
+        let content_w = title_w.max(sub_w);
+        let w = (content_w + 40.0 * unit).clamp(160.0 * unit, max_pill_w);
+        let avail = (w - 28.0 * unit).max(20.0 * unit);
+        (w, avail, avail)
+    } else if has_progress {
+        let w = (title_w + 42.0 * unit).clamp(176.0 * unit, max_pill_w);
+        let avail = (w - 34.0 * unit).max(20.0 * unit);
+        (w, avail, 0.0)
+    } else if has_arrow {
+        // 左侧箭头 + 分隔线占用 49dp，右侧留白 18dp，额外预留 4dp 避免浮点取整触发省略号。
+        let w = (title_w + 71.0 * unit).clamp(124.0 * unit, max_pill_w);
+        let avail = (w - 67.0 * unit).max(20.0 * unit);
+        (w, avail, 0.0)
+    } else {
+        let w = (title_w + 40.0 * unit).clamp(96.0 * unit, max_pill_w);
+        let avail = (w - 34.0 * unit).max(20.0 * unit);
+        (w, avail, 0.0)
+    };
+    HudLayoutMetrics {
+        title_px,
+        sub_px,
+        pad,
+        pill_w,
+        pill_h,
+        has_progress,
+        title_max_w,
+        sub_max_w,
+    }
 }
 
 fn draw_direction_arrow(
@@ -551,24 +646,22 @@ fn draw_direction_arrow(
     }
 }
 
-fn render_hud_with_face(face: &FontRef<'_>, spec: &HudSpec<'_>, unit: f32) -> Result<Pixmap> {
-    let title_px = spec.font_size.clamp(14.0, 40.0) * unit;
-    let sub_px = (spec.font_size * 0.58).clamp(11.0, 20.0) * unit;
-    let pad = 12.0 * unit;
-    let two_line = spec.subtitle.is_some();
-    let pill_h = if two_line {
-        title_px + sub_px + 26.0 * unit
+fn render_hud_with_face(
+    face: &FontRef<'_>,
+    spec: &HudSpec<'_>,
+    progress: Option<f32>,
+    unit: f32,
+) -> Result<Pixmap> {
+    let metrics = hud_layout_metrics(face, spec, progress, unit);
+    let title_px = metrics.title_px;
+    let sub_px = metrics.sub_px;
+    let pad = metrics.pad;
+    let pill_w = metrics.pill_w;
+    let pill_h = metrics.pill_h;
+    let radius = if metrics.has_progress {
+        (14.0 * unit).min(pill_h / 2.0)
     } else {
-        title_px + 22.0 * unit
-    };
-    let has_arrow = !two_line && spec.direction.is_some();
-    let arrow_w = if has_arrow { 30.0 * unit } else { 0.0 };
-    let pill_w = if two_line {
-        let approx_chars = spec.title.chars().count().clamp(6, 24) as f32;
-        (approx_chars * title_px * 0.85 + 56.0 * unit).clamp(180.0 * unit, 440.0 * unit)
-    } else {
-        let text_w = approx_text_width(spec.title, title_px);
-        (arrow_w + text_w + 34.0 * unit).clamp(96.0 * unit, 460.0 * unit)
+        pill_h / 2.0
     };
     let w = (pill_w + pad * 2.0).ceil() as u32;
     let h = (pill_h + pad * 2.0).ceil() as u32;
@@ -577,7 +670,7 @@ fn render_hud_with_face(face: &FontRef<'_>, spec: &HudSpec<'_>, unit: f32) -> Re
         anti_alias: true,
         ..Default::default()
     };
-    if let Some(shadow) = rounded_rect(pad, pad + 3.0 * unit, pill_w, pill_h, pill_h / 2.0) {
+    if let Some(shadow) = rounded_rect(pad, pad + 3.0 * unit, pill_w, pill_h, radius) {
         paint.set_color_rgba8(0, 0, 0, 95);
         pix.fill_path(
             &shadow,
@@ -587,7 +680,7 @@ fn render_hud_with_face(face: &FontRef<'_>, spec: &HudSpec<'_>, unit: f32) -> Re
             None,
         );
     }
-    if let Some(bg) = rounded_rect(pad, pad, pill_w, pill_h, pill_h / 2.0) {
+    if let Some(bg) = rounded_rect(pad, pad, pill_w, pill_h, radius) {
         if spec.cancelled {
             paint.set_color_rgba8(52, 57, 68, 228);
         } else if spec.matched {
@@ -661,7 +754,7 @@ fn render_hud_with_face(face: &FontRef<'_>, spec: &HudSpec<'_>, unit: f32) -> Re
             &mut pix,
             spec.title,
             (cx, pad + pill_h * 0.36),
-            (title_px, pill_w - 28.0 * unit),
+            (title_px, metrics.title_max_w),
             text_color,
         );
         let sub_color = if spec.cancelled {
@@ -676,9 +769,51 @@ fn render_hud_with_face(face: &FontRef<'_>, spec: &HudSpec<'_>, unit: f32) -> Re
             &mut pix,
             sub,
             (cx, pad + pill_h * 0.75),
-            (sub_px, pill_w - 28.0 * unit),
+            (sub_px, metrics.sub_max_w),
             sub_color,
         );
+    } else if let Some(frac) = progress {
+        let frac = frac.clamp(0.0, 1.0);
+        draw_centered_text(
+            face,
+            &mut pix,
+            spec.title,
+            (cx, pad + 11.0 * unit + title_px * 0.45),
+            (title_px, metrics.title_max_w),
+            text_color,
+        );
+        let bar_pad_x = 18.0 * unit;
+        let bar_w = (pill_w - bar_pad_x * 2.0).max(24.0 * unit);
+        let bar_h = (5.0 * unit).max(3.0);
+        let bar_x = pad + bar_pad_x;
+        let bar_y = pad + pill_h - 11.0 * unit - bar_h;
+        if let Some(track) = rounded_rect(bar_x, bar_y, bar_w, bar_h, bar_h / 2.0) {
+            paint.set_color_rgba8(255, 255, 255, 42);
+            pix.fill_path(
+                &track,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+        let fill_w = (bar_w * frac).min(bar_w);
+        if fill_w >= 1.0
+            && let Some(fill) = rounded_rect(bar_x, bar_y, fill_w.max(bar_h), bar_h, bar_h / 2.0)
+        {
+            if spec.matched {
+                paint.set_color(spec.accent);
+            } else {
+                paint.set_color_rgba8(148, 163, 184, 190);
+            }
+            pix.fill_path(
+                &fill,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
     } else {
         let cy = pad + pill_h / 2.0;
         let mut text_start = pad + 17.0 * unit;
@@ -750,7 +885,7 @@ pub struct GestureOverlay {
 impl GestureOverlay {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            trace: Overlay::new(true)?,
+            trace: Overlay::new_reusable(true, 128)?,
             hud: HudOverlay::new()?,
         })
     }
@@ -782,8 +917,8 @@ impl GestureOverlay {
         let max_x = points.iter().map(|p| p.x).max().unwrap() + pad;
         let min_y = points.iter().map(|p| p.y).min().unwrap() - pad;
         let max_y = points.iter().map(|p| p.y).max().unwrap() + pad;
-        let w = (max_x - min_x).clamp(8, 3840) as u32;
-        let h = (max_y - min_y).clamp(8, 2160) as u32;
+        let w = (max_x - min_x).clamp(8, 16384) as u32;
+        let h = (max_y - min_y).clamp(8, 16384) as u32;
         let local: Vec<[f32; 2]> = points
             .iter()
             .map(|p| [(p.x - min_x) as f32, (p.y - min_y) as f32])
@@ -813,12 +948,22 @@ impl HudOverlay {
     }
 
     pub(crate) fn draw(&mut self, monitor: RECT, dpi: u32, spec: &HudSpec<'_>) -> Result<()> {
+        self.draw_with_progress(monitor, dpi, spec, None)
+    }
+
+    pub(crate) fn draw_with_progress(
+        &mut self,
+        monitor: RECT,
+        dpi: u32,
+        spec: &HudSpec<'_>,
+        progress: Option<f32>,
+    ) -> Result<()> {
         if self.font.is_none() {
             self.font = Some(FontFile::load_system()?);
         }
         let face = self.font.as_ref().unwrap().face()?;
         let unit = hud_scale(monitor, dpi)?;
-        let pix = render_hud_with_face(&face, spec, unit)?;
+        let pix = render_hud_with_face(&face, spec, progress, unit)?;
         let pos = match spec.cursor {
             Some(cursor) => hud_origin_near(
                 monitor,
@@ -966,6 +1111,36 @@ mod tests {
         let pix = render_hud_offscreen(&spec, 1.5)?;
         assert!(pix.width() < 800 && pix.height() < 160);
         assert!(pix.pixels().iter().any(|pixel| pixel.alpha() > 200));
+        Ok(())
+    }
+
+    #[test]
+    fn volume_and_long_chinese_huds_never_truncate() -> Result<()> {
+        for (title, progress) in [
+            ("音量 100%", Some(1.0)),
+            ("已静音 100%", Some(1.0)),
+            ("应用音量 88%", Some(0.88)),
+            ("亮度 100%", Some(1.0)),
+            ("在文件资源管理器中定位当前运行程序", None),
+        ] {
+            let spec = HudSpec {
+                title,
+                subtitle: None,
+                accent: Color::from_rgba8(24, 184, 155, 255),
+                matched: true,
+                font_size: 21.,
+                direction: progress.is_none().then_some(0.0),
+                cancelled: false,
+                cursor: None,
+                opacity: 1.0,
+            };
+            assert!(
+                hud_text_fits(&spec, progress, 1.5)?,
+                "HUD text unexpectedly truncated: {title}"
+            );
+            let pix = render_hud_offscreen_with_progress(&spec, progress, 1.5)?;
+            assert!(pix.pixels().iter().any(|p| p.alpha() > 200));
+        }
         Ok(())
     }
 }

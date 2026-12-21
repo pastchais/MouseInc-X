@@ -60,6 +60,14 @@ impl HotCornerDetector {
         self.state = State::Idle;
     }
 
+    fn is_idle(&self) -> bool {
+        self.state == State::Idle
+    }
+
+    fn is_dwelling(&self) -> bool {
+        matches!(self.state, State::Dwelling { .. })
+    }
+
     pub fn poll(
         &mut self,
         pt: POINT,
@@ -152,6 +160,7 @@ pub struct HotCornerEngine {
     hwnd: HWND,
     running: bool,
     detector: HotCornerDetector,
+    last_cursor: Option<POINT>,
 }
 
 impl HotCornerEngine {
@@ -160,6 +169,7 @@ impl HotCornerEngine {
             hwnd,
             running: false,
             detector: HotCornerDetector::default(),
+            last_cursor: None,
         }
     }
 
@@ -171,6 +181,7 @@ impl HotCornerEngine {
             );
             self.running = true;
             self.detector.reset();
+            self.last_cursor = None;
         } else if !on {
             self.disable();
         }
@@ -185,6 +196,7 @@ impl HotCornerEngine {
             self.running = false;
         }
         self.detector.reset();
+        self.last_cursor = None;
     }
 
     pub fn tick(
@@ -195,10 +207,25 @@ impl HotCornerEngine {
     ) -> Result<Option<(InvocationContext, Vec<Action>)>> {
         if !self.running || radial_visible {
             self.detector.reset();
+            self.last_cursor = None;
             return Ok(None);
         }
+        let pt = context::cursor_pos()?;
+        // 指针未移动且不在停留计时阶段时零开销早退，避免无意义的系统调用。
+        if !self.detector.is_dwelling() && self.last_cursor == Some(pt) {
+            return Ok(None);
+        }
+        self.last_cursor = Some(pt);
+        let (monitor, dpi) = context::screen(pt)?;
+        if self.detector.is_idle() {
+            let scale = (dpi as f32 / 96.0).max(1.0);
+            let size_px = (cfg.hot_corner.corner_size_dp as f32 * scale).round() as i32;
+            if detect_corner(pt.x, pt.y, monitor, size_px).is_none() {
+                return Ok(None);
+            }
+        }
         let fg = unsafe { GetForegroundWindow() };
-        if cfg.hot_corner.pause_in_fullscreen && context::fullscreen(fg) {
+        if cfg.hot_corner.pause_in_fullscreen && context::fullscreen_on(fg, pt) {
             self.detector.reset();
             return Ok(None);
         }
@@ -207,8 +234,6 @@ impl HotCornerEngine {
             self.detector.reset();
             return Ok(None);
         }
-        let pt = context::cursor_pos()?;
-        let (monitor, dpi) = context::screen(pt)?;
         let buttons = [1u16, 2, 4, 5, 6].into_iter().any(pointer::down);
         if let Some(corner) = self
             .detector

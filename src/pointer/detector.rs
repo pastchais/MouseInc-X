@@ -182,13 +182,13 @@ impl Detector {
     }
 }
 
-/// 拖拽中的水平轻摇判定：只统计 X 轴往复段数，复用指针快甩的方向翻转算法。
-pub(crate) fn horizontal_shake(
+/// 拖拽中的水平轻摇判定：与 `PointerConfig` 解耦，采用 DPI 独立物理像素阈值，
+/// 要求达到最少往返次数且水平主导（`travel_x > 1.8 * travel_y`），过滤斜向与画圈误触。
+pub(crate) fn drag_horizontal_shake(
     samples: &[(u64, i32, i32)],
     now: u64,
     window_ms: u64,
-    monitor_width: i32,
-    amplitude_ratio: f64,
+    amplitude_px: f64,
     min_reversals: usize,
 ) -> bool {
     let mut points = samples
@@ -197,12 +197,14 @@ pub(crate) fn horizontal_shake(
     let Some(first) = points.next() else {
         return false;
     };
-    let mut axis = Axis::new(first.1);
-    let threshold = monitor_width as f64 * amplitude_ratio;
+    let mut axis_x = Axis::new(first.1);
+    let mut axis_y = Axis::new(first.2);
+    let threshold = amplitude_px.max(12.0);
     for sample in points {
-        axis.push(sample.1, threshold);
+        axis_x.push(sample.1, threshold);
+        axis_y.push(sample.2, threshold);
     }
-    axis.segments >= min_reversals
+    axis_x.segments >= min_reversals && axis_x.travel > 1.8 * axis_y.travel
 }
 
 // Track local extrema so small counter-movements don't erase a sustained leg.
@@ -249,31 +251,35 @@ mod tests {
         }
     }
     #[test]
-    fn horizontal_shake_counts_horizontal_reversals_only() {
+    fn horizontal_shake_requires_physical_reversals_and_horizontal_dominance() {
         let horizontal = [
             (0, 0, 0),
-            (20, 100, 0),
-            (40, 0, 0),
-            (60, 100, 0),
-            (80, 0, 0),
+            (60, 70, 5),
+            (120, 0, 10),
+            (180, 70, 5),
+            (240, 0, 10),
         ];
-        assert!(horizontal_shake(&horizontal, 80, 340, 1000, 0.06, 4));
+        assert!(drag_horizontal_shake(&horizontal, 240, 450, 52.0, 3));
+        // 垂直晃动拒绝
         let vertical = [
             (0, 0, 0),
-            (20, 0, 100),
-            (40, 0, 0),
-            (60, 0, 100),
-            (80, 0, 0),
+            (60, 0, 70),
+            (120, 0, 0),
+            (180, 0, 70),
+            (240, 0, 0),
         ];
-        assert!(!horizontal_shake(&vertical, 80, 340, 1000, 0.06, 4));
-        let old = [
+        assert!(!drag_horizontal_shake(&vertical, 240, 450, 52.0, 3));
+        // 斜向画圈（travel_y 过大，未满足 travel_x > 1.8 * travel_y）拒绝
+        let diagonal = [
             (0, 0, 0),
-            (20, 100, 0),
-            (40, 0, 0),
-            (60, 100, 0),
-            (80, 0, 0),
+            (60, 70, 60),
+            (120, 0, 120),
+            (180, 70, 60),
+            (240, 0, 0),
         ];
-        assert!(!horizontal_shake(&old, 1000, 340, 1000, 0.06, 4));
+        assert!(!drag_horizontal_shake(&diagonal, 240, 450, 52.0, 3));
+        // 超出时间窗拒绝
+        assert!(!drag_horizontal_shake(&horizontal, 1000, 450, 52.0, 3));
     }
 
     #[test]
