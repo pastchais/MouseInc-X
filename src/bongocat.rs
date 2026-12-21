@@ -44,7 +44,6 @@ const OFFICIAL_LABEL: &str = "官方 GitHub 直连";
 #[cfg(feature = "settings-ui")]
 const UNINSTALL_ROOT: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
 #[cfg(feature = "settings-ui")]
-#[cfg(feature = "settings-ui")]
 const INSTALL_WAIT_SECS: u64 = 15;
 #[cfg(feature = "settings-ui")]
 const INSTALL_POLL_MS: u64 = 250;
@@ -1920,18 +1919,24 @@ pub(crate) fn install_local(
 
 #[cfg(feature = "settings-ui")]
 fn is_bongocat_install_dir(dir: &Path, local_app_data: Option<&Path>) -> bool {
-    if dir
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("BongoCat"))
-    {
-        return true;
-    }
-    let Some(local) = local_app_data else {
+    let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    let dir = dir.to_string_lossy().to_ascii_lowercase();
-    let local = local.to_string_lossy().to_ascii_lowercase();
-    dir.starts_with(&local)
+    if !name.eq_ignore_ascii_case("BongoCat") {
+        return false;
+    }
+    if let Some(local) = local_app_data {
+        let norm = |p: &Path| {
+            p.to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .trim_end_matches(['\\', '/'])
+                .to_ascii_lowercase()
+        };
+        if norm(dir) == norm(local) || norm(dir) == norm(&local.join("Programs")) {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(feature = "settings-ui")]
@@ -2045,15 +2050,7 @@ pub(crate) fn uninstall(cfg: &Config) -> Result<()> {
             }
         }
     }
-    if let Some(app_data) = std::env::var_os("APPDATA") {
-        let data = PathBuf::from(app_data).join("com.ayangweb.bongo-cat");
-        for _ in 0..20 {
-            if !data.is_dir() || fs::remove_dir_all(&data).is_ok() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(250));
-        }
-    }
+    // 遵循官方 ADR-0023：默认卸载仅清理产品安装文件，不擅自删除用户在 %APPDATA%\com.ayangweb.bongo-cat 的模型与配置。
     Ok(())
 }
 
@@ -2382,6 +2379,19 @@ mod tests {
             Some(local)
         ));
         assert!(is_bongocat_install_dir(
+            &local.join("BongoCat"),
+            Some(local)
+        ));
+        assert!(is_bongocat_install_dir(
+            &local.join("Programs").join("BongoCat"),
+            Some(local)
+        ));
+        assert!(!is_bongocat_install_dir(local, Some(local)));
+        assert!(!is_bongocat_install_dir(
+            &local.join("Programs"),
+            Some(local)
+        ));
+        assert!(!is_bongocat_install_dir(
             &local.join("Anything"),
             Some(local)
         ));
@@ -2541,16 +2551,19 @@ mod tests {
         let local_left = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .is_some_and(|local| local.join("BongoCat").exists());
-        let roam_left = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .is_some_and(|roam| roam.join("com.ayangweb.bongo-cat").exists());
         println!(
-            "uninstall exe_exists={} local_exists={local_left} roam_exists={roam_left}",
+            "uninstall exe_exists={} local_exists={local_left}",
             detected.exists()
         );
         assert!(!detected.exists());
         assert!(!local_left);
-        assert!(!roam_left);
+        // 测试过程产生的临时 Roaming 数据仅由测试自行清理，不放入生产卸载逻辑。
+        if let Some(roam) = std::env::var_os("APPDATA") {
+            let data = PathBuf::from(roam).join("com.ayangweb.bongo-cat");
+            if data.is_dir() {
+                let _ = fs::remove_dir_all(data);
+            }
+        }
         assert!(detect().is_err());
         assert!(owner_window().is_none());
         Ok(())

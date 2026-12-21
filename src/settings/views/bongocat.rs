@@ -486,7 +486,7 @@ impl Settings {
                         .h(px(6.))
                         .w(px((280.0 * fraction).max(2.0)))
                         .rounded(px(3.))
-                        .bg(cx.theme().accent),
+                        .bg(cx.theme().primary),
                 );
             }
             connection = connection.child(
