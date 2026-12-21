@@ -18,6 +18,7 @@ type ModuleSwitches = BTreeMap<ModuleId, bool>;
 const HISTORY_LIMIT: usize = 30;
 const AUTO_SAVE_DELAY: Duration = Duration::from_millis(180);
 const FAST_TICK: Duration = Duration::from_millis(70);
+const DOWNLOAD_TICK: Duration = Duration::from_millis(100);
 const IDLE_TICK: Duration = Duration::from_millis(1500);
 const TOAST_FADE_AT: Duration = Duration::from_millis(2550);
 const TOAST_LIFETIME: Duration = Duration::from_secs(3);
@@ -365,7 +366,7 @@ fn legacy_event(path: &std::path::Path) -> Event {
     }
 }
 
-fn update_release_available(maintenance: &maintenance::Maintenance) -> bool {
+pub(super) fn update_release_available(maintenance: &maintenance::Maintenance) -> bool {
     if !maintenance.options.installed || maintenance.options.offline {
         return false;
     }
@@ -1224,6 +1225,9 @@ impl Settings {
         if self.busy || self.bongocat_download.is_some() {
             delay = delay.min(FAST_TICK);
         }
+        if self.maintenance.is_downloading() {
+            delay = delay.min(DOWNLOAD_TICK);
+        }
         if let Some(toast) = &self.toast {
             let elapsed = toast.since.elapsed();
             if elapsed >= TOAST_FADE_AT {
@@ -1246,6 +1250,9 @@ impl Settings {
                 download.progress = progress;
                 cx.notify();
             }
+        }
+        if self.maintenance.sync_download_progress() {
+            cx.notify();
         }
         if let Some(toast) = &self.toast {
             let elapsed = toast.since.elapsed();

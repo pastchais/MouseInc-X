@@ -34,7 +34,7 @@ impl Settings {
             )
         };
         let product = card(cx)
-            .gap_3()
+            .gap_2()
             .child(
                 row()
                     .gap_3()
