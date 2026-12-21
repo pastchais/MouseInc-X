@@ -635,6 +635,10 @@ pub struct Settings {
     pub status: Status,
     pub bongocat: BongoCatSnapshot,
     pub bongocat_download: Option<BongoCatDownload>,
+    pub bongocat_failure: Option<crate::bongocat::InstallFailure>,
+    pub bongocat_details: bool,
+    pub bongocat_busy: bool,
+    pub bongocat_confirm_uninstall: bool,
     pub preview: bool,
     pub busy: bool,
     pub error: String,
@@ -779,6 +783,10 @@ impl Settings {
             status: Status::default(),
             bongocat: BongoCatSnapshot::default(),
             bongocat_download: None,
+            bongocat_failure: None,
+            bongocat_details: false,
+            bongocat_busy: false,
+            bongocat_confirm_uninstall: false,
             preview: false,
             busy: false,
             error: String::new(),
@@ -1227,7 +1235,7 @@ impl Settings {
                 .max(Duration::from_millis(1));
             delay = delay.min(until_due.min(FAST_TICK));
         }
-        if self.busy || self.bongocat_download.is_some() {
+        if self.busy || self.bongocat_busy || self.bongocat_download.is_some() {
             delay = delay.min(FAST_TICK);
         }
         if self.maintenance.is_downloading() {

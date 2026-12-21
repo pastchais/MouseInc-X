@@ -45,7 +45,7 @@ impl Settings {
                             .gap_1()
                             .child(heading("MouseInc-X").text_size(px(20.)))
                             .child(note(
-                                format!("v{} · Windows x64", env!("CARGO_PKG_VERSION")),
+                                format!("当前版本 v{} · Windows x64", env!("CARGO_PKG_VERSION")),
                                 cx,
                             )),
                     ),
@@ -55,7 +55,12 @@ impl Settings {
                     .gap_2()
                     .items_center()
                     .child(div().size(px(7.)).rounded_full().bg(core_dot))
-                    .child(note(core_text, cx)),
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(cx.theme().foreground)
+                            .child(core_text),
+                    ),
             )
             .child(
                 row()
@@ -116,7 +121,7 @@ impl Settings {
             )
             .child(note("未指定开源许可证 · 第三方依赖遵循各自许可条款", cx));
         col()
-            .gap_3()
+            .gap_4()
             .child(product)
             .child(updates)
             .child(logs)

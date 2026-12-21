@@ -9,9 +9,11 @@ use std::collections::BTreeMap;
 
 pub(super) fn thumbnail(points: &[[f32; 2]], cx: &App) -> Div {
     let mut tile = div()
-        .size(px(32.))
+        .size(px(36.))
         .flex_shrink_0()
         .rounded_md()
+        .border_1()
+        .border_color(cx.theme().border)
         .bg(cx.theme().background);
     if points.len() < 2 {
         return tile
@@ -27,13 +29,13 @@ pub(super) fn thumbnail(points: &[[f32; 2]], cx: &App) -> Div {
             hi[i] = hi[i].max(p[i]);
         }
     }
-    let scale = 21. / (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1.);
+    let scale = 23. / (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1.);
     let path: Vec<_> = points
         .iter()
         .map(|p| {
             point(
-                px(16. + (p[0] - (lo[0] + hi[0]) / 2.) * scale),
-                px(16. + (p[1] - (lo[1] + hi[1]) / 2.) * scale),
+                px(18. + (p[0] - (lo[0] + hi[0]) / 2.) * scale),
+                px(18. + (p[1] - (lo[1] + hi[1]) / 2.) * scale),
             )
         })
         .collect();
@@ -42,7 +44,7 @@ pub(super) fn thumbnail(points: &[[f32; 2]], cx: &App) -> Div {
         canvas(
             |_, _, _| (),
             move |b, _, w, _| {
-                let mut brush = PathBuilder::stroke(px(2.2));
+                let mut brush = PathBuilder::stroke(px(2.4));
                 brush.move_to(b.origin + path[0]);
                 for p in &path[1..] {
                     brush.line_to(b.origin + *p);
@@ -50,7 +52,7 @@ pub(super) fn thumbnail(points: &[[f32; 2]], cx: &App) -> Div {
                 if let Ok(trace) = brush.build() {
                     w.paint_path(trace, accent);
                 }
-                if let Some(anchor) = gesture_canvas::dot_path(b.origin + path[0], 2.4) {
+                if let Some(anchor) = gesture_canvas::dot_path(b.origin + path[0], 2.8) {
                     w.paint_path(anchor, accent);
                 }
             },
@@ -859,7 +861,7 @@ impl Settings {
         let scope_rules = edit::rules(&self.draft.gesture, selected_scope);
 
         let mut rows = col()
-            .gap_2()
+            .gap_1()
             .max_h(px(580.))
             .id(("gesture-rows", selected_scope))
             .overflow_y_scroll();
@@ -892,39 +894,35 @@ impl Settings {
                 .unwrap_or_else(|| "无动作".into());
 
             let mut meta = row().flex_wrap().gap_1().child(note(summary, cx));
+            let danger = cx.theme().danger;
+            let warning = rgb(0xe8aa42).into();
+            let primary = cx.theme().primary;
+            let badge = |label: String, color: Hsla| {
+                div()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(color.opacity(0.32))
+                    .bg(color.opacity(0.12))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color)
+                    .child(label)
+            };
             if !edit::WHEEL_SIGNS.contains(&rule.sign.as_str())
                 && self.template_points(&rule.sign).is_empty()
             {
-                meta = meta.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(cx.theme().danger)
-                        .child("缺少模板"),
-                );
+                meta = meta.child(badge("缺少模板".into(), danger));
             }
             if let Some(ov) = overridden_note {
-                meta = meta.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().primary)
-                        .child(format!("· {ov}")),
-                );
+                meta = meta.child(badge(ov, primary));
             }
             if conflict {
-                meta = meta.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().danger)
-                        .child("· 重复绑定，首条生效"),
-                );
+                meta = meta.child(badge("重复绑定 · 首条生效".into(), danger));
             }
             if has_unsupported {
-                meta = meta.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(0xe8aa42))
-                        .child("· 旧版待适配"),
-                );
+                meta = meta.child(badge("旧版待适配".into(), warning));
             }
 
             let row_border = if selected { active } else { cx.theme().border };
@@ -934,13 +932,15 @@ impl Settings {
             rows = rows.child(
                 div()
                     .id(("grule-row", index))
-                    .p_2()
+                    .px_3()
+                    .py_2()
+                    .min_h(px(48.))
                     .rounded_md()
                     .border_1()
                     .border_color(row_border)
                     .flex_shrink_0()
                     .when(selected, |d| d.bg(cx.theme().sidebar_accent))
-                    .hover(move |d| d.bg(hover_bg))
+                    .when(!selected, move |d| d.hover(move |d| d.bg(hover_bg)))
                     .on_hover(cx.listener(move |s, on, _, cx| {
                         if *on && !s.gesture_drawing && s.gesture_tab == 1 {
                             s.preview_rule(&sign, &name);
