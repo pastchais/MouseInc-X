@@ -4,6 +4,7 @@ use crate::gesture::trigger::{self, Button as GestureButton, Trigger};
 use crate::gesture::{edit, resolver};
 use crate::settings::gesture_canvas::Trial;
 use crate::settings::gif_player::Source;
+use crate::settings::schemes;
 use std::collections::BTreeMap;
 
 pub(super) fn thumbnail(points: &[[f32; 2]], cx: &App) -> Div {
@@ -229,6 +230,7 @@ impl Settings {
         if self.gesture_scope == Some(scope) {
             return;
         }
+        self.pending_global_pack = None;
         if self.gesture_tab == 0 {
             // 模板和试画属于所有应用，切组时只替换组内表单，方便用同一笔对比。
             self.gesture_scope = Some(scope);
@@ -242,7 +244,62 @@ impl Settings {
     }
     pub(in crate::settings) fn open_gesture_rule(&mut self, scope: usize, index: Option<usize>) {
         self.gesture_scope = Some(scope);
+        self.pending_global_pack = None;
         self.choose_rule(index);
+    }
+
+    fn request_global_pack(&mut self, pack: schemes::Pack) -> Result<()> {
+        self.pending_global_pack = None;
+        let options = schemes::Options {
+            source: schemes::Source::Pack(pack),
+            ..schemes::Options::default()
+        };
+        let plan = schemes::preview_global(&self.draft, &options)?;
+        ensure!(plan.draft != self.draft, "已包含该手势包的全部规则");
+        if plan.rows.iter().any(|row| row.conflict && !row.same) {
+            self.pending_global_pack = Some(pack);
+            return Ok(());
+        }
+        self.apply_global_pack(pack, false)
+    }
+
+    fn apply_global_pack(&mut self, pack: schemes::Pack, overwrite: bool) -> Result<()> {
+        let mut options = schemes::Options {
+            source: schemes::Source::Pack(pack),
+            ..schemes::Options::default()
+        };
+        if overwrite {
+            let preview = schemes::preview_global(&self.draft, &options)?;
+            for row in preview.rows.iter().filter(|row| row.conflict && !row.same) {
+                options.choices.insert(row.sign.clone(), true);
+            }
+        }
+        let plan = schemes::preview_global(&self.draft, &options)?;
+        ensure!(plan.draft != self.draft, "没有可写入的变更");
+        config::validate(&plan.draft)?;
+        let skipped = plan
+            .rows
+            .iter()
+            .filter(|row| row.conflict && !row.same && !row.selected)
+            .count();
+        let label = if skipped > 0 {
+            format!("已套用「{}」· 跳过 {} 条冲突", pack.label(), skipped)
+        } else {
+            format!(
+                "已套用「{}」· 更新 {} 条",
+                pack.label(),
+                plan.added + plan.replaced
+            )
+        };
+        let before = self.draft.clone();
+        self.pending_global_pack = None;
+        self.draft = plan.draft;
+        self.gesture_rule = None;
+        self.gesture_template = None;
+        self.gesture_preview = None;
+        self.clear_controls();
+        self.commit_replaced(before, label);
+        Ok(())
     }
     fn choose_rule(&mut self, rule: Option<usize>) {
         self.gesture_rule = rule;
@@ -513,24 +570,25 @@ impl Settings {
                     Ok(())
                 },
             ))
-            .child(button(cx, "gesture-packs", "从手势包添加", |s| {
-                let app = s
-                    .trial_app
-                    .clone()
-                    .or_else(|| {
-                        let index = s.gesture_scope?.checked_sub(1)?;
-                        s.draft
-                            .gesture
-                            .app_groups
-                            .get(index)?
-                            .match_apps
-                            .first()
-                            .cloned()
-                    })
-                    .unwrap_or_else(|| s.app.clone());
-                s.open_scheme(&app)
-            }))
             .child(practice_button(cx, practice::Kind::Gesture(selected_scope)).primary());
+        let app_pack_target = self.trial_app.clone().or_else(|| {
+            let index = selected_scope.checked_sub(1)?;
+            self.draft
+                .gesture
+                .app_groups
+                .get(index)?
+                .match_apps
+                .first()
+                .cloned()
+        });
+        if let Some(app) = app_pack_target {
+            top_bar = top_bar.child(button(
+                cx,
+                "gesture-packs",
+                "从手势包添加",
+                move |s| s.open_scheme(&app),
+            ));
+        }
         if let Some(builtin) = self.legacy.as_ref().cloned() {
             top_bar = top_bar.child(button(
                 cx,
@@ -713,6 +771,61 @@ impl Settings {
                 },
             )));
             scopes = scopes.child(gbox.w_full());
+        }
+
+        let mut global_packs = None;
+        if selected_scope == 0 {
+            let mut pack_row = row().flex_wrap().gap_1().child(note("手势包", cx));
+            for pack in schemes::Pack::ALL {
+                pack_row = pack_row.child(button(
+                    cx,
+                    format!("global-pack-{pack:?}"),
+                    pack.label(),
+                    move |s| s.request_global_pack(pack),
+                ));
+            }
+            let mut bar = card(cx).gap_2().child(pack_row);
+            if let Some(pack) = self.pending_global_pack {
+                let options = schemes::Options {
+                    source: schemes::Source::Pack(pack),
+                    ..schemes::Options::default()
+                };
+                if let Ok(plan) = schemes::preview_global(&self.draft, &options) {
+                    let conflicts = plan
+                        .rows
+                        .iter()
+                        .filter(|row| row.conflict && !row.same)
+                        .count();
+                    if conflicts > 0 {
+                        bar = bar.child(
+                            row()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(note(
+                                    format!("「{}」冲突 {} 条", pack.label(), conflicts),
+                                    cx,
+                                ))
+                                .child(button(
+                                    cx,
+                                    "global-pack-skip",
+                                    "跳过冲突套用",
+                                    move |s| s.apply_global_pack(pack, false),
+                                ))
+                                .child(button(
+                                    cx,
+                                    "global-pack-overwrite",
+                                    "覆盖并套用",
+                                    move |s| s.apply_global_pack(pack, true),
+                                ))
+                                .child(link_btn(cx, "global-pack-cancel", "取消", |s| {
+                                    s.pending_global_pack = None;
+                                    Ok(())
+                                })),
+                        );
+                    }
+                }
+            }
+            global_packs = Some(bar);
         }
 
         // Keep the rule list independently scrollable beside the preview.
@@ -1217,11 +1330,11 @@ impl Settings {
                 .border_color(cx.theme().border),
         );
 
-        let mut root = col()
-            .gap_3()
-            .child(header)
-            .child(scopes)
-            .child(row().items_start().gap_3().child(list).child(right));
+        let mut root = col().gap_3().child(header).child(scopes);
+        if let Some(bar) = global_packs {
+            root = root.child(bar);
+        }
+        root = root.child(row().items_start().gap_3().child(list).child(right));
         root = root.child(row().child(link_btn(
             cx,
             "toggle-gesture-adv",
@@ -1286,7 +1399,7 @@ impl Settings {
                                 .child(toggle(cx, "g-full", g.pause_in_fullscreen, |s, v| {
                                     s.draft.gesture.pause_in_fullscreen = v
                                 }))
-                                .child("全屏自动直通"),
+                                .child("全屏暂停"),
                         ),
                 )
                 .child(

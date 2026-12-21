@@ -656,6 +656,7 @@ pub struct Settings {
     pub gesture_drawing: bool,
     pub gesture_points: Vec<[f32; 2]>,
     pub trial_app: Option<String>,
+    pub pending_global_pack: Option<schemes::Pack>,
     pub trial_details: bool,
     pub enhance_tab: usize,
     pub enhance_item: usize,
@@ -799,6 +800,7 @@ impl Settings {
             gesture_drawing: false,
             gesture_points: vec![],
             trial_app: None,
+            pending_global_pack: None,
             trial_details: false,
             enhance_tab: 0,
             enhance_item: 0,
@@ -921,6 +923,7 @@ impl Settings {
     }
     pub fn replace(&mut self, cfg: Config) {
         self.scheme = None;
+        self.pending_global_pack = None;
         self.reviewing = false;
         self.history.clear();
         self.undo_baseline = cfg.clone();
@@ -963,6 +966,7 @@ impl Settings {
             self.refresh_bongocat_status();
         }
         self.scheme = None;
+        self.pending_global_pack = None;
         self.reviewing = false;
         if self.view == 9 || view == 9 {
             self.enhance_action = 0;
@@ -1109,6 +1113,7 @@ impl Settings {
         self.clear_controls();
         self.numbers.clear();
         self.autosave_blocked = false;
+        self.pending_global_pack = None;
         self.draft = cfg;
         self.undo_baseline = self.draft.clone();
         self.changes.take();

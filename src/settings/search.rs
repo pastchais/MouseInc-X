@@ -432,7 +432,7 @@ impl Index {
             let keywords = match id {
                 ModuleId::Hotkeys => "自定义快捷键 组合键",
                 ModuleId::WheelEdge => {
-                    "滚动 滚轮中键 音量 试听 静音 百分比浮层 前台应用音量 显示器亮度 DDC/CI 任务栏切换窗口"
+                    "滚动 滚轮中键 音量 试听 静音 显示方式 系统原生 紧凑浮层 变化提示音 前台应用音量 显示器亮度 DDC/CI 任务栏切换窗口"
                 }
                 ModuleId::HotCorner => "停留时间 dwell",
                 ModuleId::WindowEnhance => {
@@ -753,6 +753,7 @@ fn module_catalog_covers_product_groups_defaults_and_listener_boundary() -> anyh
 #[test]
 fn chinese_and_nested_search() {
     let mut c = Config::default();
+    c.gesture.global_rules.clear();
     c.gesture.global_rules.push(crate::config::GestureRule {
         sign: "UP".into(),
         name: "复制文本".into(),

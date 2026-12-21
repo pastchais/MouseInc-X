@@ -1,5 +1,5 @@
 use super::*;
-use crate::drag_tools::{Edge, Search};
+use crate::drag_tools::{DragSummonButton, Edge, Search};
 
 impl Settings {
     pub fn drag_tools(&self, id: ModuleId, cx: &Context<Self>) -> Div {
@@ -41,10 +41,56 @@ impl Settings {
                     .child(
                         row()
                             .justify_between()
+                            .child(heading("拖拽时点按唤出"))
+                            .child(toggle(
+                                cx,
+                                "drag-click-summon",
+                                options.click_summon,
+                                |s, on| s.draft.drag_tools.click_summon = on,
+                            )),
+                    )
+                    .when(options.click_summon, |card| {
+                        let mut buttons = segment_group(cx);
+                        for (title, value) in [
+                            ("右键", DragSummonButton::Right),
+                            ("中键", DragSummonButton::Middle),
+                        ] {
+                            buttons = buttons.child(segment(
+                                cx,
+                                format!("drag-click-summon-{title}"),
+                                title,
+                                options.click_summon_button == value,
+                                move |s| {
+                                    s.draft.drag_tools.click_summon_button = value;
+                                    Ok(())
+                                },
+                            ));
+                        }
+                        card.child(
+                            row()
+                                .justify_between()
+                                .child(heading("唤出按键"))
+                                .child(buttons),
+                        )
+                    })
+                    .child(
+                        row()
+                            .justify_between()
                             .child(heading("开启拖拽摇动唤出"))
                             .child(toggle(cx, "drag-shake", options.shake_summon, |s, on| {
                                 s.draft.drag_tools.shake_summon = on
                             })),
+                    )
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(heading("全屏暂停"))
+                            .child(toggle(
+                                cx,
+                                "drag-fullscreen",
+                                options.pause_in_fullscreen,
+                                |s, on| s.draft.drag_tools.pause_in_fullscreen = on,
+                            )),
                     )
                     .child(
                         row()

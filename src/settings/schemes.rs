@@ -94,6 +94,98 @@ pub fn preview(cfg: &Config, target: &str, options: &Options) -> Result<Preview>
     Ok(plan)
 }
 
+/// 将手势包直接套用到全局规则；不绑定具体应用，也不写入应用手势包归属记录。
+pub fn preview_global(cfg: &Config, options: &Options) -> Result<Preview> {
+    let Source::Pack(pack) = options.source else {
+        anyhow::bail!("仅支持向全局规则套用手势包");
+    };
+    let mut plan = Preview {
+        draft: cfg.clone(),
+        rows: Vec::new(),
+        notes: Vec::new(),
+        added: 0,
+        replaced: 0,
+    };
+    if !options.gestures {
+        return Ok(plan);
+    }
+    let defaults = GestureConfig::default();
+    let mut chosen = Vec::new();
+    for (mut rule, origin) in pack
+        .rules()
+        .into_iter()
+        .map(|rule| (rule, pack.label().to_owned()))
+    {
+        let sign = rule.sign.clone();
+        let template = defaults.templates.iter().find(|t| t.sign == sign);
+        if let Some(template) = template {
+            rule.sign = template_name(&plan.draft.gesture, template, options.renames.get(&sign))?;
+        } else if !edit::WHEEL_SIGNS.contains(&sign.as_str()) {
+            plan.notes
+                .push(format!("{sign} 缺少轨迹模板，请先修复手势包"));
+            continue;
+        }
+        let rename = (rule.sign != sign).then(|| rule.sign.clone());
+        let existing = plan
+            .draft
+            .gesture
+            .global_rules
+            .iter()
+            .position(|r| r.sign.eq_ignore_ascii_case(&rule.sign));
+        let before = existing.map(|i| plan.draft.gesture.global_rules[i].clone());
+        let same = before.as_ref().is_some_and(|r| r == &rule);
+        let conflict = !same && (before.is_some() || rename.is_some());
+        let selected = !same
+            && options
+                .choices
+                .get(&rule.sign)
+                .copied()
+                .unwrap_or(!conflict);
+        let current = match &before {
+            Some(r) if r.valid => format!("{} · 全局", r.name),
+            Some(_) => "全局 · 已停用".into(),
+            None => "未绑定".into(),
+        };
+        plan.rows.push(Row {
+            sign,
+            current,
+            proposed: rule.name.clone(),
+            origin,
+            selected,
+            conflict,
+            same,
+            inherited: false,
+            rename,
+        });
+        if !selected {
+            continue;
+        }
+        if let Some(template) = template
+            && !plan
+                .draft
+                .gesture
+                .templates
+                .iter()
+                .any(|t| t.sign.eq_ignore_ascii_case(&rule.sign))
+        {
+            edit::save_template(&mut plan.draft.gesture, None, &rule.sign, &template.points)?;
+        }
+        if before.is_some() {
+            plan.replaced += 1;
+        } else {
+            plan.added += 1;
+        }
+        chosen.push((rule, existing));
+    }
+    for (rule, existing) in chosen {
+        match existing {
+            Some(index) => plan.draft.gesture.global_rules[index] = rule,
+            None => plan.draft.gesture.global_rules.push(rule),
+        }
+    }
+    Ok(plan)
+}
+
 fn matches(group: &GestureAppGroup, app: &str) -> bool {
     group
         .match_apps

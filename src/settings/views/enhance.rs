@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     actions::hotkey_parse,
-    config::{Action, EdgeBinding, HotkeyRule, VolumeOp},
+    config::{Action, EdgeBinding, HotkeyRule, VolumeOp, VolumeOsdMode},
 };
 
 fn legacy_volume_triplet(edge: &EdgeBinding) -> bool {
@@ -309,6 +309,26 @@ impl Settings {
                 },
             ));
         }
+        let mode = volume.effective_osd_mode();
+        let mut modes = segment_group(cx);
+        for (value, label) in [
+            (VolumeOsdMode::Native, "系统原生"),
+            (VolumeOsdMode::Compact, "紧凑浮层"),
+            (VolumeOsdMode::Off, "关闭"),
+        ] {
+            modes = modes.child(segment(
+                cx,
+                format!("volume-osd-{value:?}"),
+                label,
+                mode == value,
+                move |s| {
+                    // 同步旧字段，保证回退旧版本时“关闭”语义仍然成立。
+                    s.draft.wheel_edge.volume.osd_mode = value;
+                    s.draft.wheel_edge.volume.show_osd = value != VolumeOsdMode::Off;
+                    Ok(())
+                },
+            ));
+        }
         col()
             .gap_2()
             .child(row().flex_wrap().child(heading("音量调节")))
@@ -317,19 +337,13 @@ impl Settings {
                     .flex_wrap()
                     .gap_3()
                     .child(row().child(note("每格", cx)).child(steps))
+                    .child(row().child(note("显示方式", cx)).child(modes))
                     .child(
                         row()
                             .child(toggle(cx, "vol-sound", volume.preview_sound, |s, v| {
                                 s.draft.wheel_edge.volume.preview_sound = v;
                             }))
-                            .child("启用试听"),
-                    )
-                    .child(
-                        row()
-                            .child(toggle(cx, "vol-osd", volume.show_osd, |s, v| {
-                                s.draft.wheel_edge.volume.show_osd = v;
-                            }))
-                            .child("百分比浮层"),
+                            .child("变化提示音"),
                     )
                     .child(button(cx, "volume-preview", "试听一次", |s| {
                         let percent = crate::actions::volume::preview_once()?;
@@ -570,7 +584,7 @@ impl Settings {
             right = right.child(button(
                 cx,
                 "volume-switch-edge",
-                "切换此边缘的三个动作",
+                "切换为系统音量动作",
                 move |s| {
                     let edge = match idx {
                         0 => &mut s.draft.wheel_edge.left,

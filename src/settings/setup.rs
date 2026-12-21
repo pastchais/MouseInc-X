@@ -1,7 +1,6 @@
 use super::*;
 use config::{
-    Action, DynamicMenuKind, GestureRule, RadialItem, ThemeAppearance, ThemePreset,
-    legacy_import::LegacySuite,
+    Action, DynamicMenuKind, RadialItem, ThemeAppearance, ThemePreset, legacy_import::LegacySuite,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -99,20 +98,14 @@ impl Setup {
                 };
                 next.set_enabled(id, enabled)?;
             }
-            if pack == Pack::Work
-                && next.installed(MouseGesture)
-                && next.gesture.global_rules.is_empty()
-            {
-                for (sign, name, keys) in
-                    [("LEFT", "后退", "Alt+Left"), ("RIGHT", "前进", "Alt+Right")]
-                {
-                    if next.gesture.templates.iter().any(|t| t.sign == sign) {
-                        next.gesture.global_rules.push(GestureRule {
-                            sign: sign.into(),
-                            name: name.into(),
-                            valid: true,
-                            actions: vec![Action::SendKeys { keys: keys.into() }],
-                        });
+            // 预置包与默认预载对齐：仅在用户清空全局规则时补回通用简易手势。
+            if next.gesture.global_rules.is_empty() {
+                for rule in config::common_gesture_rules() {
+                    let has_template = next.gesture.templates.iter().any(|t| t.sign == rule.sign);
+                    if has_template
+                        || crate::gesture::edit::WHEEL_SIGNS.contains(&rule.sign.as_str())
+                    {
+                        next.gesture.global_rules.push(rule);
                     }
                 }
             }
@@ -167,6 +160,15 @@ pub fn import_settings(cfg: &mut Config, suite: LegacySuite) -> Result<String> {
     let mut next = cfg.clone();
     next.gesture = suite.gesture;
     next.gesture_packs.clear();
+    let has_valid_rule = next
+        .gesture
+        .global_rules
+        .iter()
+        .chain(next.gesture.app_groups.iter().flat_map(|g| &g.rules))
+        .any(|rule| rule.valid);
+    if has_valid_rule && next.installed(ModuleId::MouseGesture) {
+        next.set_enabled(ModuleId::MouseGesture, true)?;
+    }
     next.hotkeys = suite.hotkeys;
     next.wheel_edge = suite.wheel_edge;
     next.hot_corner = suite.hot_corner;
@@ -568,7 +570,7 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, ModuleId, Pack, Result, Setup, config, immediate_trials};
+    use super::{Config, ModuleId, Pack, Result, Setup, config, immediate_trials, import_settings};
     use crate::settings::practice;
 
     #[test]
@@ -674,20 +676,65 @@ mod tests {
     #[test]
     fn switching_packs_keeps_calibration_and_custom_slots_without_reviving_modules() -> Result<()> {
         let mut cfg = Config::default();
+        cfg.gesture.global_rules.clear();
         cfg.set_installed(ModuleId::ClipboardTools, false)?;
         cfg.radial.pages[0].items[1] = config::launch("自定义", "calc.exe");
         let mut wizard = Setup::new(&cfg);
         let mut work = wizard.select(&cfg, Pack::Work, None)?;
-        assert_eq!(work.gesture.global_rules.len(), 2);
+        assert_eq!(work.gesture.global_rules.len(), 9);
+        assert_eq!(work.gesture.global_rules, config::common_gesture_rules());
         assert!(!work.needs_listener(ModuleId::ClipboardTools));
         assert!(work.radial == cfg.radial);
         work.pointer.fast_move_ratio = 0.32;
         let design = wizard.select(&work, Pack::Design, None)?;
         assert!(!design.modules[&ModuleId::MouseGesture]);
-        assert!(design.gesture.global_rules.is_empty());
+        assert_eq!(design.gesture.global_rules, config::common_gesture_rules());
         assert_eq!(design.pointer.fast_move_ratio, 0.32);
         assert!(wizard.select(&design, Pack::Import, None).is_err());
         assert!(wizard.selection == Some(Pack::Design));
+        Ok(())
+    }
+
+    #[test]
+    fn presets_never_overwrite_existing_global_rules() -> Result<()> {
+        let mut cfg = Config::default();
+        cfg.gesture.global_rules.truncate(1);
+        let expected = cfg.gesture.global_rules.clone();
+        let mut wizard = Setup::new(&cfg);
+        for pack in [Pack::Everyday, Pack::Work, Pack::Design] {
+            let next = wizard.select(&cfg, pack, None)?;
+            assert_eq!(next.gesture.global_rules, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_import_enables_mouse_gesture_only_with_valid_rules() -> Result<()> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "mx-setup-import-{}-{stamp}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            r#"{
+            "Gestures":[{"Sign":"UP","Data":[0,0,0,100]}],
+            "MatchGlobal":[{"Sign":"UP","Name":"旧版最大化","Valid":true,"Actions":[["Window","Maximize"]]}]
+        }"#
+            .as_bytes(),
+        )?;
+        let suite = config::legacy_import::import_suite(&path);
+        std::fs::remove_file(&path)?;
+        let suite = suite?;
+        assert_eq!(suite.gesture.global_rules.len(), 1);
+        assert!(suite.gesture.global_rules[0].valid);
+        let mut cfg = Config::default();
+        assert!(!cfg.modules[&ModuleId::MouseGesture]);
+        import_settings(&mut cfg, suite)?;
+        assert!(cfg.modules[&ModuleId::MouseGesture]);
+        assert_eq!(cfg.gesture.global_rules.len(), 1);
         Ok(())
     }
 }

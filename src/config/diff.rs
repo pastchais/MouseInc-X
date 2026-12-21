@@ -160,13 +160,40 @@ fn volume_changes_show_the_actual_step_and_operation() {
     assert!(
         changes
             .iter()
-            .any(|e| e.field.contains("启用试听") && e.after == "关")
+            .any(|e| e.field.contains("变化提示音") && e.after == "关")
     );
     assert!(
         changes.iter().any(|e| e.field.contains("音量操作")
             && e.before == "增大音量"
             && e.after == "减小音量")
     );
+}
+
+#[test]
+fn new_volume_drag_and_pack_labels_are_semantic() {
+    let saved = Config::default();
+    let mut draft = saved.clone();
+    draft.wheel_edge.volume.osd_mode = crate::config::VolumeOsdMode::Off;
+    draft.wheel_edge.volume.show_osd = false;
+    draft.drag_tools.click_summon = true;
+    draft.drag_tools.click_summon_button = crate::drag_tools::DragSummonButton::Middle;
+    let changes = compute_diff(&saved, &draft);
+    assert!(changes.iter().any(|e| {
+        e.field.contains("显示方式") && e.before == "系统原生" && e.after == "关闭"
+    }));
+    assert!(!changes.iter().any(|e| e.field.contains("百分比浮层")));
+    assert!(
+        changes
+            .iter()
+            .any(|e| e.field.contains("拖拽时点按唤出") && e.after == "开")
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|e| e.field.contains("唤出按键") && e.after == "中键")
+    );
+    assert_eq!(label("Common"), "通用简易");
+    assert_eq!(label("Media"), "媒体控制");
 }
 
 fn label(key: &str) -> &str {
@@ -189,6 +216,8 @@ fn label(key: &str) -> &str {
         "drag_tools" => "拖拽与划词",
         "edge" => "停靠边缘",
         "shake_summon" => "开启拖拽摇动唤出",
+        "click_summon" => "拖拽时点按唤出",
+        "click_summon_button" => "唤出按键",
         "auto_remove_on_drag_out" => "拖出后自动移出",
         "auto_hide_when_empty" => "清空后自动隐藏",
         "files" => "文件操作",
@@ -216,10 +245,12 @@ fn label(key: &str) -> &str {
         "entries" => "手势包规则",
         "installed" => "添加时规则",
         "previous" => "原规则",
+        "Common" => "通用简易",
         "Browser" => "浏览器",
         "Explorer" => "文件资源管理器",
         "Code" => "VS Code",
         "Window" => "窗口布局",
+        "Media" => "媒体控制",
         "demo_shortcuts" => "自定义快捷键",
         "live_echo" => "键鼠回显",
         "keyboard" => "键盘键帽",
@@ -276,7 +307,8 @@ fn label(key: &str) -> &str {
         "edge_width_dp" => "边缘宽度",
         "volume" => "音量调节",
         "step_percent" => "每格音量",
-        "preview_sound" => "启用试听",
+        "preview_sound" => "变化提示音",
+        "osd_mode" => "显示方式",
         "show_osd" => "百分比浮层",
         "corner_size_dp" => "角落尺寸",
         "dwell_ms" => "停留时长",
@@ -418,6 +450,13 @@ fn display(key: &str, v: &Value) -> String {
         }
         Value::String(s) if key == "edge" => if s == "Left" { "左侧" } else { "右侧" }.into(),
         Value::String(s) if key == "font" && s == "System" => "系统字体".into(),
+        Value::String(s) if key == "osd_mode" => match s.as_str() {
+            "Native" => "系统原生",
+            "Compact" => "紧凑浮层",
+            "Off" => "关闭",
+            _ => s.as_str(),
+        }
+        .into(),
         Value::String(s)
             if matches!(
                 key,
@@ -434,6 +473,7 @@ fn display(key: &str, v: &Value) -> String {
                     | "position"
                     | "font"
                     | "button"
+                    | "click_summon_button"
                     | "search"
                     | "files"
             ) =>
@@ -519,6 +559,10 @@ fn visit(out: &mut Vec<DiffEntry>, path: &str, key: &str, a: &Value, b: &Value) 
         (Value::Object(x), Value::Object(y)) => {
             for k in x.keys().chain(y.keys()).collect::<BTreeSet<_>>() {
                 if path.is_empty() && matches!(k.as_str(), "uninstalled" | "setup_pending") {
+                    continue;
+                }
+                // show_osd 仅为旧配置镜像；osd_mode 同时变化时只展示 osd_mode，避免重复差异。
+                if k == "show_osd" && x.get("osd_mode") != y.get("osd_mode") {
                     continue;
                 }
                 let name = if path == "键鼠回显" && k == "hold_ms" {

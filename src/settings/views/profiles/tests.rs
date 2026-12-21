@@ -67,7 +67,21 @@ fn commands_are_disabled_in_gestures_extensions_and_restorable_snapshots() -> Re
     let (gestures, commands) =
         Category::Gestures.import(&local, &Category::Gestures.export(&source)?)?;
     assert_eq!(commands, 3);
-    assert!(!gestures.gesture.global_rules[0].valid);
+    let command_index = gestures
+        .gesture
+        .global_rules
+        .iter()
+        .position(|rule| rule.name == "命令手势")
+        .unwrap();
+    assert!(!gestures.gesture.global_rules[command_index].valid);
+    assert!(
+        gestures
+            .gesture
+            .global_rules
+            .iter()
+            .enumerate()
+            .all(|(i, rule)| i == command_index || rule.valid)
+    );
     let entry = &gestures.gesture_packs[0].entries[0];
     assert!(!entry.installed.valid && !entry.previous.as_ref().unwrap().valid);
     assert!(gestures.extensions.is_empty());
@@ -75,7 +89,7 @@ fn commands_are_disabled_in_gestures_extensions_and_restorable_snapshots() -> Re
         Category::Extensions.import(&local, &Category::Extensions.export(&source)?)?;
     assert_eq!(commands, 1);
     assert!(!ext.extensions[0].enabled);
-    assert!(ext.gesture.global_rules.is_empty());
+    assert!(ext.gesture == local.gesture);
     Ok(())
 }
 

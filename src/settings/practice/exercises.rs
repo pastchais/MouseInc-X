@@ -8,6 +8,7 @@ use crate::{
     gesture::{
         overlay::{self, FontFile, GestureOverlay, draw_centered_text, rounded_rect},
         recognizer, resolver,
+        trigger::{self, Button as GestureButton},
     },
     pointer,
     settings::gesture_canvas::accepts_sample,
@@ -25,13 +26,66 @@ pub(super) fn run(desktop: &mut Desktop, kind: Kind, cfg: &Config) -> Result<()>
     }
 }
 
+fn button_label(button: GestureButton) -> &'static str {
+    match button {
+        GestureButton::Right => "右键",
+        GestureButton::Middle => "中键",
+        GestureButton::X1 => "侧键 1",
+        GestureButton::X2 => "侧键 2",
+    }
+}
+
+fn button_event(message: u32, wparam: usize) -> Option<(GestureButton, bool)> {
+    match message {
+        WM_RBUTTONDOWN => Some((GestureButton::Right, true)),
+        WM_RBUTTONUP => Some((GestureButton::Right, false)),
+        WM_MBUTTONDOWN => Some((GestureButton::Middle, true)),
+        WM_MBUTTONUP => Some((GestureButton::Middle, false)),
+        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let button = match (wparam >> 16) as u16 {
+                XBUTTON1 => GestureButton::X1,
+                XBUTTON2 => GestureButton::X2,
+                _ => return None,
+            };
+            Some((button, message == WM_XBUTTONDOWN))
+        }
+        _ => None,
+    }
+}
+
+fn trace_color(desktop: &Desktop, cfg: &Config, seed: u64) -> Color {
+    let settings = &cfg.gesture;
+    if settings.random_color {
+        overlay::pick_random_color(desktop.now().wrapping_add(seed))
+    } else if cfg.theme.sync_overlays {
+        let color = desktop.palette.halo;
+        Color::from_rgba8(color[0], color[1], color[2], 255)
+    } else {
+        overlay::parse_hex_color(&settings.trace_color, desktop.accent())
+    }
+}
+
 fn gesture(desktop: &mut Desktop, cfg: &Config, scope: usize) -> Result<()> {
     let trace = GestureOverlay::new()?;
     let mut stroke = Vec::<POINT>::new();
     let mut dirty = false;
     let mut last_move = 0;
+    let mut active: Option<GestureButton> = None;
+    let mut color = desktop.accent();
+    let mut color_seed = 0u64;
     let settings = &cfg.gesture;
-    let color = overlay::parse_hex_color(&settings.trace_color, desktop.accent());
+    ensure!(
+        settings.triggers.iter().any(|trigger| trigger.enabled),
+        "请先在「触发键与设置」中启用手势按键"
+    );
+    let mut buttons: Vec<&'static str> = Vec::new();
+    for trigger in settings.triggers.iter().filter(|trigger| trigger.enabled) {
+        let label = button_label(trigger.button);
+        if !buttons.contains(&label) {
+            buttons.push(label);
+        }
+    }
+    let button_text = buttons.join("/");
     let rules = resolver::resolve_scope(cfg, scope);
     let scope_name = if scope == 0 {
         "全局"
@@ -42,16 +96,55 @@ fn gesture(desktop: &mut Desktop, cfg: &Config, scope: usize) -> Result<()> {
             .context("练习的应用组已删除")?
             .name
     };
-    let prompt = format!("{scope_name} · 按住右键画手势");
+    let prompt = format!("{scope_name} · 按住{button_text}画手势");
     let scale = desktop.dpi as f32 / 96.;
     desktop.status(&prompt)?;
     while let Some(msg) = desktop.next()? {
-        match msg.message {
-            WM_RBUTTONDOWN => {
-                stroke.clear();
-                stroke.push(msg.pt);
-                dirty = false;
+        if let Some((button, down)) = button_event(msg.message, msg.wParam.0) {
+            if down {
+                if stroke.is_empty() {
+                    let modifiers = trigger::modifiers();
+                    let starts = settings.triggers.iter().any(|trigger| {
+                        trigger.enabled
+                            && trigger.button == button
+                            && trigger.modifiers == modifiers
+                    });
+                    if starts {
+                        color_seed = color_seed.wrapping_add(1);
+                        color = trace_color(desktop, cfg, color_seed);
+                        stroke.clear();
+                        stroke.push(msg.pt);
+                        dirty = false;
+                        active = Some(button);
+                    }
+                }
+                continue;
             }
+            if active != Some(button) || stroke.is_empty() {
+                continue;
+            }
+            trace.hide();
+            active = None;
+            if stroke.len() < 2 {
+                stroke.clear();
+                desktop.status(&format!("按住{}再划远一点", button_label(button)))?;
+                continue;
+            }
+            let points: Vec<_> = stroke.drain(..).map(|p| [p.x as f32, p.y as f32]).collect();
+            if let Some(hit) =
+                recognizer::best_match(&points, &settings.templates, settings.sensitive)
+            {
+                let name = match rules.get(&hit.sign) {
+                    Some(rule) => format!("{} · {}", hit.sign, rule.rule.name),
+                    None => format!("{} · 未绑定动作", hit.sign),
+                };
+                desktop.status(&name)?;
+            } else {
+                desktop.status("未匹配手势，请再试一次")?;
+            }
+            continue;
+        }
+        match msg.message {
             WM_MOUSEMOVE if !stroke.is_empty() => {
                 let last = stroke.last().unwrap();
                 let distance = ((msg.pt.x - last.x) as f32).hypot((msg.pt.y - last.y) as f32);
@@ -67,6 +160,7 @@ fn gesture(desktop: &mut Desktop, cfg: &Config, scope: usize) -> Result<()> {
                         && desktop.now() - last_move >= settings.timeout_ms.clamp(100, 10000))
                 {
                     stroke.clear();
+                    active = None;
                     trace.hide();
                     desktop.status(&prompt)?;
                 } else if dirty {
@@ -78,26 +172,6 @@ fn gesture(desktop: &mut Desktop, cfg: &Config, scope: usize) -> Result<()> {
                         desktop.dpi,
                     )?;
                     dirty = false;
-                }
-            }
-            WM_RBUTTONUP if !stroke.is_empty() => {
-                trace.hide();
-                if stroke.len() < 2 {
-                    stroke.clear();
-                    desktop.status("按住右键再划远一点")?;
-                    continue;
-                }
-                let points: Vec<_> = stroke.drain(..).map(|p| [p.x as f32, p.y as f32]).collect();
-                if let Some(hit) =
-                    recognizer::best_match(&points, &settings.templates, settings.sensitive)
-                {
-                    let name = match rules.get(&hit.sign) {
-                        Some(rule) => format!("{} · {}", hit.sign, rule.rule.name),
-                        None => format!("{} · 未绑定动作", hit.sign),
-                    };
-                    desktop.status(&name)?;
-                } else {
-                    desktop.status("未匹配手势，请再试一次")?;
                 }
             }
             _ => {}

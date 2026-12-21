@@ -33,8 +33,9 @@ fn from_chrome() -> Options {
 
 #[test]
 fn packs_install_valid_actions_without_claiming_identical_bindings() -> Result<()> {
-    for (pack, count) in Pack::ALL.into_iter().zip([6, 5, 5, 4]) {
+    for (pack, count) in Pack::ALL.into_iter().zip([9, 10, 5, 5, 4, 6]) {
         let mut cfg = Config::default();
+        cfg.gesture.global_rules.clear();
         let preexisting = pack.rules().remove(0);
         cfg.gesture
             .app_groups
@@ -60,6 +61,7 @@ fn packs_install_valid_actions_without_claiming_identical_bindings() -> Result<(
 #[test]
 fn independent_copy_splits_target_and_preserves_inheritance_and_policy() -> Result<()> {
     let mut cfg = Config::default();
+    cfg.gesture.global_rules.clear();
     cfg.gesture.global_rules.push(rule("DOWN", "全局"));
     cfg.gesture.app_groups = vec![
         group(
@@ -100,6 +102,7 @@ fn independent_copy_splits_target_and_preserves_inheritance_and_policy() -> Resu
 #[test]
 fn copy_between_linked_apps_can_split_even_if_identical() -> Result<()> {
     let mut cfg = Config::default();
+    cfg.gesture.global_rules.clear();
     cfg.gesture
         .app_groups
         .push(group("共享", &[CHROME, EDGE], vec![rule("UP", "向上")]));
@@ -114,6 +117,7 @@ fn copy_between_linked_apps_can_split_even_if_identical() -> Result<()> {
 #[test]
 fn sharing_merges_selected_conflicts_and_keeps_unrelated_apps_independent() -> Result<()> {
     let mut cfg = Config::default();
+    cfg.gesture.global_rules.clear();
     cfg.gesture.app_groups = vec![
         group(
             "浏览器",
@@ -197,6 +201,7 @@ fn shared_merge_uses_effective_target_rule_and_preserves_disabled_drafts() -> Re
 #[test]
 fn install_selected_templates_only_and_reuse_renamed_shapes() -> Result<()> {
     let mut cfg = Config::default();
+    cfg.gesture.global_rules.clear();
     cfg.gesture
         .templates
         .retain(|t| !matches!(t.sign.as_str(), "UP-RIGHT" | "DOWN-UP"));
@@ -232,6 +237,7 @@ fn install_selected_templates_only_and_reuse_renamed_shapes() -> Result<()> {
 #[test]
 fn manage_restores_previous_rule_and_preserves_edits() -> Result<()> {
     let mut cfg = Config::default();
+    cfg.gesture.global_rules.clear();
     let before = rule("UP", "用户规则");
     cfg.gesture
         .app_groups
@@ -240,11 +246,11 @@ fn manage_restores_previous_rule_and_preserves_edits() -> Result<()> {
     options.choices.insert("UP".into(), true);
     let mut next = preview(&cfg, CHROME, &options)?.draft;
     next.gesture.app_groups[0].rules[1].name = "用户修改".into();
-    assert_eq!(manage(&mut next, CHROME, Pack::Browser, Some(false))?, 5);
+    assert_eq!(manage(&mut next, CHROME, Pack::Browser, Some(false))?, 9);
     assert_eq!(resolver::configured(&next, CHROME).len(), 1);
     assert_eq!(installed(&next, CHROME), [(Pack::Browser, false)]);
-    assert_eq!(manage(&mut next, CHROME, Pack::Browser, Some(true))?, 5);
-    assert_eq!(manage(&mut next, CHROME, Pack::Browser, None)?, 5);
+    assert_eq!(manage(&mut next, CHROME, Pack::Browser, Some(true))?, 9);
+    assert_eq!(manage(&mut next, CHROME, Pack::Browser, None)?, 9);
     assert_eq!(next.gesture.app_groups[0].rules[0], before);
     assert_eq!(next.gesture.app_groups[0].rules[1].name, "用户修改");
     assert!(installed(&next, CHROME).is_empty());
@@ -254,9 +260,10 @@ fn manage_restores_previous_rule_and_preserves_edits() -> Result<()> {
 #[test]
 fn removing_pack_cleans_only_unmodified_unreferenced_templates_and_empty_groups() -> Result<()> {
     let mut cfg = Config::default();
+    cfg.gesture.global_rules.clear();
     cfg.gesture.templates.clear();
     let mut next = preview(&cfg, CHROME, &Options::default())?.draft;
-    assert_eq!(next.gesture.templates.len(), 6);
+    assert_eq!(next.gesture.templates.len(), 8);
     let mut with_references = next.clone();
     manage(&mut next, CHROME, Pack::Browser, None)?;
     assert!(next == cfg);
@@ -321,4 +328,83 @@ fn global_radial_sharing_is_scoped_to_the_two_apps() -> Result<()> {
     assert!(next.radial.pages == cfg.radial.pages);
     assert!(preview(&next, EDGE, &options)?.draft == next);
     Ok(())
+}
+
+#[test]
+fn global_pack_apply_skips_conflicts_and_can_overwrite() -> Result<()> {
+    let mut cfg = Config::default();
+    cfg.gesture.global_rules = vec![rule("LEFT", "自定义左")];
+    let options = Options {
+        source: Source::Pack(Pack::Common),
+        ..Options::default()
+    };
+    let plan = preview_global(&cfg, &options)?;
+    assert_eq!(plan.rows.len(), 9);
+    assert_eq!((plan.added, plan.replaced), (8, 0));
+    assert!(
+        plan.rows
+            .iter()
+            .any(|r| r.sign == "LEFT" && r.conflict && !r.selected)
+    );
+    assert_eq!(plan.draft.gesture.global_rules.len(), 9);
+    assert!(
+        plan.draft
+            .gesture
+            .global_rules
+            .iter()
+            .any(|r| r.name == "自定义左")
+    );
+    config::validate(&plan.draft)?;
+
+    let mut overwrite = options.clone();
+    overwrite.choices.insert("LEFT".into(), true);
+    let plan = preview_global(&cfg, &overwrite)?;
+    assert_eq!((plan.added, plan.replaced), (8, 1));
+    assert_eq!(
+        plan.draft
+            .gesture
+            .global_rules
+            .iter()
+            .find(|r| r.sign == "LEFT")
+            .unwrap()
+            .name,
+        "后退"
+    );
+    config::validate(&plan.draft)?;
+
+    let defaults = Config::default();
+    let same = preview_global(
+        &defaults,
+        &Options {
+            source: Source::Pack(Pack::Common),
+            ..Options::default()
+        },
+    )?;
+    assert!(same.rows.iter().all(|r| r.same));
+    assert!(same.draft == defaults);
+    Ok(())
+}
+
+#[test]
+fn global_pack_restores_templates_after_cleanup() -> Result<()> {
+    let mut cfg = Config::default();
+    cfg.gesture.global_rules.clear();
+    cfg.gesture.templates.clear();
+    let plan = preview_global(
+        &cfg,
+        &Options {
+            source: Source::Pack(Pack::Common),
+            ..Options::default()
+        },
+    )?;
+    assert_eq!((plan.added, plan.replaced), (9, 0));
+    assert_eq!(plan.draft.gesture.templates.len(), 7);
+    assert!(
+        plan.draft
+            .gesture
+            .global_rules
+            .iter()
+            .any(|r| r.sign == "WheelSwitchUp")
+    );
+    config::validate(&plan.draft)
 }

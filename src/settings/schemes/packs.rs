@@ -1,16 +1,28 @@
 use super::{Pack, dedicated_group, groups};
-use crate::config::{Action, Config, GesturePackEntry, GesturePackInstall, GestureRule, WindowOp};
+use crate::config::{
+    Action, Config, GesturePackEntry, GesturePackInstall, GestureRule, VolumeOp, WindowOp,
+    common_gesture_rules,
+};
 use anyhow::{Context, Result};
 
 impl Pack {
-    pub const ALL: [Self; 4] = [Self::Browser, Self::Explorer, Self::Code, Self::Window];
+    pub const ALL: [Self; 6] = [
+        Self::Common,
+        Self::Browser,
+        Self::Explorer,
+        Self::Code,
+        Self::Window,
+        Self::Media,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Common => "通用简易",
             Self::Browser => "浏览器",
             Self::Explorer => "文件资源管理器",
             Self::Code => "VS Code",
             Self::Window => "窗口布局",
+            Self::Media => "媒体控制",
         }
     }
 
@@ -24,7 +36,9 @@ impl Pack {
         let keys =
             |sign, name, keys: &str| rule(sign, name, Action::SendKeys { keys: keys.into() });
         let window = |sign, name, op| rule(sign, name, Action::WindowOp { op });
+        let volume = |sign, name, op| rule(sign, name, Action::SystemVolume { op });
         match self {
+            Self::Common => common_gesture_rules(),
             Self::Browser => vec![
                 keys("LEFT", "后退", "Alt+Left"),
                 keys("RIGHT", "前进", "Alt+Right"),
@@ -32,6 +46,10 @@ impl Pack {
                 keys("DOWN-UP", "刷新网页", "Ctrl+R"),
                 keys("UP-DOWN", "新建标签页", "Ctrl+T"),
                 keys("UP-RIGHT", "恢复刚关闭的标签页", "Ctrl+Shift+T"),
+                keys("DOWN-RIGHT", "关闭标签", "Ctrl+W"),
+                keys("DOWN", "回到页底", "Ctrl+End"),
+                keys("WheelSwitchUp", "上一标签页", "Ctrl+PgUp"),
+                keys("WheelSwitchDown", "下一标签页", "Ctrl+PgDn"),
             ],
             Self::Explorer => vec![
                 keys("LEFT", "后退", "Alt+Left"),
@@ -52,6 +70,14 @@ impl Pack {
                 window("/ UP", "右半屏", WindowOp::RightHalf),
                 window("/ DOWN", "居中", WindowOp::Center),
                 window("\\ DOWN", "恢复上次布局", WindowOp::RestoreLayout),
+            ],
+            Self::Media => vec![
+                volume("UP", "增大音量", VolumeOp::Up),
+                volume("DOWN", "减小音量", VolumeOp::Down),
+                keys("LEFT", "上一曲", "MediaPrevTrack"),
+                keys("RIGHT", "下一曲", "MediaNextTrack"),
+                keys("DOWN-UP", "播放/暂停", "MediaPlayPause"),
+                volume("DOWN-LEFT", "静音切换", VolumeOp::ToggleMute),
             ],
         }
     }

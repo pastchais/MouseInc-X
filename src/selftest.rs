@@ -73,6 +73,38 @@ pub fn run() -> Result<()> {
     let mut mouse_hook = MouseHook::default();
     mouse_hook.sync(false)?;
     ensure!(!mouse_hook.hooked(), "关闭态安装了共享鼠标钩子");
+    ensure!(
+        cfg.gesture.global_rules.len() == 9
+            && cfg
+                .gesture
+                .global_rules
+                .iter()
+                .all(|rule| rule.valid && !rule.actions.is_empty()),
+        "默认通用手势预载异常"
+    );
+    ensure!(
+        cfg.gesture
+            .templates
+            .iter()
+            .any(|template| template.sign == "LEFT-UP")
+            && cfg
+                .gesture
+                .templates
+                .iter()
+                .any(|template| template.sign == "C")
+            && cfg
+                .gesture
+                .templates
+                .iter()
+                .any(|template| template.sign == "Z"),
+        "默认手势模板预载异常"
+    );
+    ensure!(
+        cfg.app_profiles.get("msedge.exe").is_some_and(|policy| {
+            policy.profile_id.as_deref() == Some("browser") && policy.modules.is_empty()
+        }),
+        "Edge 默认应用策略异常"
+    );
     let candidates = recognizer::recognize(&[[0., 100.], [0., 0.]], &cfg.gesture.templates);
     ensure!(
         candidates

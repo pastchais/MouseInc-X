@@ -572,10 +572,33 @@ impl Default for GestureConfig {
             pause_in_fullscreen: true,
             excluded_apps: vec![],
             templates: default_gesture_templates(),
-            global_rules: vec![],
+            global_rules: common_gesture_rules(),
             app_groups: vec![],
         }
     }
+}
+
+/// 默认「通用简易手势」，同时作为「通用简易」手势包与重置时的单一数据源。
+pub fn common_gesture_rules() -> Vec<GestureRule> {
+    let rule = |sign: &str, name: &str, action| GestureRule {
+        sign: sign.into(),
+        name: name.into(),
+        valid: true,
+        actions: vec![action],
+    };
+    let keys = |sign, name, keys: &str| rule(sign, name, Action::SendKeys { keys: keys.into() });
+    let window = |sign, name, op| rule(sign, name, Action::WindowOp { op });
+    vec![
+        keys("LEFT", "后退", "Alt+Left"),
+        keys("RIGHT", "前进", "Alt+Right"),
+        window("UP", "最大化/还原", WindowOp::ToggleMaximize),
+        window("DOWN", "最小化", WindowOp::Minimize),
+        keys("DOWN-RIGHT", "关闭标签/窗口", "Ctrl+W"),
+        keys("UP-RIGHT", "恢复关闭标签", "Ctrl+Shift+T"),
+        keys("DOWN-UP", "刷新", "Ctrl+R"),
+        keys("WheelSwitchUp", "上一标签页", "Ctrl+PgUp"),
+        keys("WheelSwitchDown", "下一标签页", "Ctrl+PgDn"),
+    ]
 }
 
 fn default_gesture_templates() -> Vec<GestureTemplate> {
@@ -596,6 +619,27 @@ fn default_gesture_templates() -> Vec<GestureTemplate> {
         ("DOWN-LEFT", &[[100., 0.], [100., 100.], [0., 100.]]),
         ("UP-RIGHT", &[[0., 100.], [0., 0.], [100., 0.]]),
         ("UP-LEFT", &[[100., 100.], [100., 0.], [0., 0.]]),
+        ("LEFT-UP", &[[100., 100.], [0., 100.], [0., 0.]]),
+        ("LEFT-DOWN", &[[100., 0.], [0., 0.], [0., 100.]]),
+        ("RIGHT-UP", &[[0., 100.], [100., 100.], [100., 0.]]),
+        ("RIGHT-DOWN", &[[0., 0.], [100., 0.], [100., 100.]]),
+        (
+            "C",
+            &[
+                [50., 0.],
+                [30., 4.],
+                [16., 13.],
+                [6., 25.],
+                [2., 34.],
+                [0., 50.],
+                [2., 66.],
+                [6., 75.],
+                [16., 87.],
+                [30., 96.],
+                [55., 100.],
+            ],
+        ),
+        ("Z", &[[0., 0.], [70., 0.], [0., 100.], [75., 100.]]),
     ];
     presets
         .iter()
@@ -630,10 +674,12 @@ pub struct GestureAppGroup {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GesturePack {
+    Common,
     Browser,
     Explorer,
     Code,
     Window,
+    Media,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -1195,7 +1241,7 @@ impl Default for Config {
                 "msedge.exe".into(),
                 AppPolicy {
                     profile_id: Some("browser".into()),
-                    modules: BTreeMap::from([(ModuleId::MouseGesture, false)]),
+                    modules: BTreeMap::new(),
                 },
             )]),
         }

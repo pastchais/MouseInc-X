@@ -173,6 +173,7 @@ mod tests {
     #[test]
     fn app_override_ignore_global_conflict_and_exclusion() {
         let mut c = Config::default();
+        c.gesture.global_rules.clear();
         c.gesture.global_rules.push(GestureRule {
             sign: "UP".into(),
             name: "复制".into(),
@@ -259,6 +260,7 @@ mod tests {
     #[test]
     fn resolver_unifies_sign_case_across_overrides_and_conflicts() {
         let mut c = Config::default();
+        c.gesture.global_rules.clear();
         c.modules.insert(ModuleId::MouseGesture, true);
         c.gesture.global_rules.push(GestureRule {
             sign: "up".into(),

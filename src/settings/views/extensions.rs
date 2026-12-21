@@ -1,4 +1,70 @@
 use super::*;
+use crate::config::{Action, VolumeOp, WindowOp};
+
+#[derive(Clone, Copy)]
+enum CommonTemplate {
+    CenterTopMost,
+    Mute,
+    Screenshot,
+    Terminal,
+}
+
+impl CommonTemplate {
+    const ALL: [Self; 4] = [
+        Self::CenterTopMost,
+        Self::Mute,
+        Self::Screenshot,
+        Self::Terminal,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::CenterTopMost => "窗口居中并置顶",
+            Self::Mute => "静音切换",
+            Self::Screenshot => "系统截图",
+            Self::Terminal => "打开终端",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::CenterTopMost => "center-topmost",
+            Self::Mute => "toggle-mute",
+            Self::Screenshot => "screenshot",
+            Self::Terminal => "terminal",
+        }
+    }
+
+    fn action(self) -> Action {
+        match self {
+            Self::CenterTopMost => Action::Sequence {
+                steps: vec![
+                    Action::WindowOp {
+                        op: WindowOp::Center,
+                    },
+                    Action::WindowOp {
+                        op: WindowOp::ToggleTopMost,
+                    },
+                ],
+            },
+            Self::Mute => Action::SystemVolume {
+                op: VolumeOp::ToggleMute,
+            },
+            Self::Screenshot => Action::SendKeys {
+                keys: "Win+Shift+S".into(),
+            },
+            Self::Terminal => Action::LaunchOrSwitch {
+                path: "wt.exe".into(),
+                args: String::new(),
+                working_dir: String::new(),
+                admin: false,
+                switch_if_running: true,
+                toggle_minimize: true,
+                process_name: Some("WindowsTerminal.exe".into()),
+            },
+        }
+    }
+}
 
 impl Settings {
     pub fn select_extension(&mut self, index: usize) {
@@ -80,6 +146,21 @@ impl Settings {
             );
         }
         let i = self.extension;
+        let mut templates = row().flex_wrap().gap_1().child(note("常用模板", cx));
+        for template in CommonTemplate::ALL {
+            templates = templates.child(button(
+                cx,
+                format!("ext-template-{}", template.id()),
+                template.label(),
+                move |s| {
+                    let actions = &mut s.draft.extensions[i].actions;
+                    actions.push(template.action());
+                    s.enhance_action = actions.len() - 1;
+                    s.clear_controls();
+                    Ok(())
+                },
+            ));
+        }
         let edit = card(cx)
             .flex_1()
             .child(
@@ -103,11 +184,50 @@ impl Settings {
                 win,
                 cx,
                 move |s, value| s.draft.extensions[i].name = value,
-            ));
+            ))
+            .child(templates);
         let editor = self.append_action_list_editor(edit, current.actions, win, cx, move |s| {
             &mut s.draft.extensions[i].actions
         });
         body = body.child(row().gap_4().items_start().child(list).child(editor));
         body
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn common_templates_map_to_expected_actions() {
+        assert_eq!(
+            CommonTemplate::CenterTopMost.action(),
+            Action::Sequence {
+                steps: vec![
+                    Action::WindowOp {
+                        op: WindowOp::Center
+                    },
+                    Action::WindowOp {
+                        op: WindowOp::ToggleTopMost
+                    }
+                ]
+            }
+        );
+        assert_eq!(
+            CommonTemplate::Mute.action(),
+            Action::SystemVolume {
+                op: VolumeOp::ToggleMute
+            }
+        );
+        assert_eq!(
+            CommonTemplate::Screenshot.action(),
+            Action::SendKeys {
+                keys: "Win+Shift+S".into()
+            }
+        );
+        assert!(matches!(
+            CommonTemplate::Terminal.action(),
+            Action::LaunchOrSwitch { path, .. } if path == "wt.exe"
+        ));
     }
 }

@@ -24,7 +24,7 @@ fn detail(cfg: &Config, id: ModuleId) -> String {
                     .map(|g| g.rules.len())
                     .sum::<usize>();
             if count == 0 {
-                "按住右键划动".into()
+                "按住触发键划动".into()
             } else {
                 format!("{count} 条规则")
             }
@@ -564,7 +564,7 @@ impl Settings {
         for (kind, hint) in [
             (Pointer, "按平常速度移动，再快速甩动两次"),
             (Radial, "使用当前快捷键练习松键和点击选择"),
-            (Gesture(0), "按住右键试画全局手势"),
+            (Gesture(0), "按触发键试画全局手势"),
             (WheelEdge, "将指针移至屏幕边缘滚动滚轮"),
             (HotCorner, "将指针移到屏幕角落并停留"),
             (Window, "在练习窗口尝试拖动与缩放"),

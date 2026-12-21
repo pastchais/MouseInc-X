@@ -1292,6 +1292,7 @@ mod tests {
     #[test]
     fn empty_auto_scope_keeps_native_right_button() {
         let mut cfg = Config::default();
+        cfg.gesture.global_rules.clear();
         cfg.modules.insert(ModuleId::MouseGesture, true);
         let mut engine = GestureEngine::default();
         assert_eq!(
