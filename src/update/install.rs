@@ -16,6 +16,27 @@ pub fn backup_available() -> bool {
     })
 }
 
+fn cleanup_helper_at(exe: &Path) {
+    if exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(HELPER))
+    {
+        return;
+    }
+    let helper = sibling(exe, HELPER);
+    if helper.is_file() {
+        let _ = fs::remove_file(helper);
+    }
+}
+
+/// Removes a helper left behind when the previous update exited without cleanup.
+pub fn cleanup_helper() {
+    if let Ok(exe) = env::current_exe() {
+        cleanup_helper_at(&exe);
+    }
+}
+
 fn stage(source: &Path, destination: &Path) -> Result<TempPath> {
     let mut file = NamedTempFile::new_in(destination.parent().context("缺少程序目录")?)?;
     io::copy(&mut fs::File::open(source)?, file.as_file_mut())?;
@@ -226,6 +247,22 @@ mod tests {
         replace(&exe, &next, &hash, || Ok(()))?;
         assert_eq!(fs::read(&exe)?, b"new");
         assert_eq!(fs::read(sibling(&exe, ".previous"))?, b"old");
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_helper_removes_only_the_sibling_of_a_regular_executable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("MouseInc-X.exe");
+        let helper = sibling(&exe, HELPER);
+        fs::write(&exe, b"core")?;
+        fs::write(&helper, b"helper")?;
+        cleanup_helper_at(&helper);
+        assert!(helper.is_file(), "助手不得删除自身");
+        cleanup_helper_at(&exe);
+        assert!(!helper.exists());
+        assert_eq!(fs::read(&exe)?, b"core");
+        cleanup_helper_at(&exe);
         Ok(())
     }
 }

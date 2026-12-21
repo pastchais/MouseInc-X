@@ -64,7 +64,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           exe="MouseInc-X-${GITHUB_REF_NAME}-windows-x86_64.exe"
+          test -s latest-manifest.json
           sha256sum --check "$exe.sha256"
-          gh release create "$GITHUB_REF_NAME" "$exe" "$exe.sha256" \
+          gh release create "$GITHUB_REF_NAME" "$exe" "$exe.sha256" latest-manifest.json \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "MouseInc-X $GITHUB_REF_NAME" --notes-file release-notes.md
