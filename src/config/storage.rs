@@ -1,5 +1,9 @@
-use super::{NAME, backup, check_path, read_validated};
-use anyhow::{Context, Result, bail, ensure};
+use super::{NAME, check_path};
+#[cfg(any(feature = "settings-ui", test))]
+use super::{backup, read_validated};
+#[cfg(any(feature = "settings-ui", test))]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
@@ -7,12 +11,13 @@ use std::{
     path::{Component, Path, PathBuf, Prefix},
     sync::RwLock,
 };
+#[cfg(any(feature = "settings-ui", test))]
 use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::HSTRING};
 
 const LOCATOR_FILE: &str = "storage.json";
-#[cfg_attr(not(any(feature = "settings-ui", test)), allow(dead_code))]
+#[cfg(any(feature = "settings-ui", test))]
 const MIN_FREE_MARGIN_BYTES: u64 = 16 * 1024 * 1024;
-#[cfg_attr(not(any(feature = "settings-ui", test)), allow(dead_code))]
+#[cfg(any(feature = "settings-ui", test))]
 const STATE_FILES: [&str; 4] = ["updates.json", "logging.json", "check.json", "install.json"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +35,7 @@ pub enum StorageMode {
 }
 
 impl StorageMode {
-    #[allow(dead_code)]
+    #[cfg(feature = "settings-ui")]
     pub fn label(self) -> &'static str {
         match self {
             Self::Custom => "自定义目录",
@@ -40,15 +45,15 @@ impl StorageMode {
     }
 }
 
+#[cfg(any(feature = "settings-ui", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum StorageSwitchMode {
     MigrateExisting,
     UseExisting,
 }
 
+#[cfg(feature = "settings-ui")]
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct StorageInfo {
     pub current_root: PathBuf,
     pub config_path: PathBuf,
@@ -58,8 +63,8 @@ pub struct StorageInfo {
     pub custom_root: Option<PathBuf>,
 }
 
+#[cfg(any(feature = "settings-ui", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct MigrationReport {
     pub old_root: PathBuf,
     pub new_root: PathBuf,
@@ -98,7 +103,7 @@ fn read_locator_at(path: &Path) -> Result<StorageLocator> {
         .with_context(|| format!("存储定位文件格式无效：{}", path.display()))
 }
 
-#[allow(dead_code)]
+#[cfg(any(feature = "settings-ui", test))]
 fn write_locator_at(path: &Path, locator: &StorageLocator) -> Result<()> {
     let parent = path.parent().context("存储定位路径无效")?;
     fs::create_dir_all(parent)?;
@@ -163,13 +168,6 @@ pub fn active_data_root() -> Result<PathBuf> {
     default_root()
 }
 
-#[allow(dead_code)]
-pub fn resources_dir() -> Result<PathBuf> {
-    let dir = active_data_root()?.join("resources");
-    fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
-
 #[cfg(feature = "settings-ui")]
 pub fn updates_cache_dir() -> Result<PathBuf> {
     let dir = active_data_root()?.join("updates");
@@ -177,7 +175,7 @@ pub fn updates_cache_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-#[allow(dead_code)]
+#[cfg(feature = "settings-ui")]
 pub fn has_existing_config(dir: &Path) -> bool {
     dir.join(NAME).is_file()
 }
@@ -192,7 +190,7 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-#[allow(dead_code)]
+#[cfg(any(feature = "settings-ui", test))]
 fn is_descendant(parent: &Path, candidate: &Path) -> bool {
     let norm = |p: &Path| {
         p.to_string_lossy()
@@ -262,7 +260,7 @@ fn ensure_writable(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
+#[cfg(any(feature = "settings-ui", test))]
 fn available_bytes(dir: &Path) -> Result<u64> {
     let mut free_for_caller = 0u64;
     let wide = HSTRING::from(dir.as_os_str());
@@ -273,7 +271,7 @@ fn available_bytes(dir: &Path) -> Result<u64> {
     Ok(free_for_caller)
 }
 
-#[allow(dead_code)]
+#[cfg(any(feature = "settings-ui", test))]
 fn dir_size(path: &Path) -> u64 {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
@@ -293,7 +291,7 @@ fn dir_size(path: &Path) -> u64 {
     entries.flatten().map(|entry| dir_size(&entry.path())).sum()
 }
 
-#[allow(dead_code)]
+#[cfg(any(feature = "settings-ui", test))]
 fn estimate_migration_bytes(config_dir: &Path, state_dir: &Path) -> u64 {
     let mut total = fs::metadata(config_dir.join(NAME))
         .map(|m| m.len())
@@ -308,20 +306,94 @@ fn estimate_migration_bytes(config_dir: &Path, state_dir: &Path) -> u64 {
     total
 }
 
-#[allow(dead_code)]
-fn copy_file_verified(src: &Path, dst: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
+#[cfg(any(feature = "settings-ui", test))]
+struct CopyTransaction {
+    created: Vec<PathBuf>,
+    replaced: Vec<(PathBuf, PathBuf)>,
+    seq: u64,
+}
+
+#[cfg(any(feature = "settings-ui", test))]
+impl CopyTransaction {
+    fn new() -> Self {
+        Self {
+            created: Vec::new(),
+            replaced: Vec::new(),
+            seq: 0,
+        }
+    }
+
+    /// 覆盖前把已有普通文件改名为同目录临时备份，失败时可原子还原。
+    fn stage(&mut self, dst: &Path) -> Result<()> {
+        match fs::symlink_metadata(dst) {
+            Ok(meta) => {
+                ensure!(
+                    !meta.file_type().is_symlink() && meta.is_file(),
+                    "目标路径已存在且不是普通文件：{}",
+                    dst.display()
+                );
+                let backup = self.next_backup_path(dst)?;
+                fs::rename(dst, &backup)
+                    .with_context(|| format!("暂存目标文件失败：{}", dst.display()))?;
+                self.replaced.push((dst.to_path_buf(), backup));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("无法检查目标路径：{}", dst.display()));
+            }
+        }
+        // 先登记新建目标：复制或校验中途失败时也能删除半成品。
+        self.created.push(dst.to_path_buf());
+        Ok(())
+    }
+
+    fn next_backup_path(&mut self, dst: &Path) -> Result<PathBuf> {
+        let parent = dst.parent().context("无效目标文件路径")?;
+        let name = dst.file_name().context("无效目标文件名")?;
+        loop {
+            self.seq += 1;
+            let mut backup_name = std::ffi::OsString::from(".");
+            backup_name.push(name);
+            backup_name.push(format!(
+                ".mouseinc-rollback-{}-{}.bak",
+                std::process::id(),
+                self.seq
+            ));
+            let candidate = parent.join(backup_name);
+            if !candidate.try_exists()? {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    fn rollback(&mut self) {
+        for path in self.created.drain(..).rev() {
+            let _ = fs::remove_file(path);
+        }
+        for (dst, backup) in self.replaced.drain(..).rev() {
+            let _ = fs::rename(backup, dst);
+        }
+    }
+
+    fn commit(&mut self) {
+        self.created.clear();
+        for (_, backup) in self.replaced.drain(..) {
+            let _ = fs::remove_file(backup);
+        }
+    }
+}
+
+#[cfg(any(feature = "settings-ui", test))]
+fn copy_file_verified(src: &Path, dst: &Path, tx: &mut CopyTransaction) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
     let expected = fs::metadata(src)
         .with_context(|| format!("无法读取源文件：{}", src.display()))?
         .len();
-    let existed = dst.try_exists()?;
+    tx.stage(dst)?;
     fs::copy(src, dst)
         .with_context(|| format!("复制文件失败：{} -> {}", src.display(), dst.display()))?;
-    if !existed {
-        created.push(dst.to_path_buf());
-    }
     let actual = fs::metadata(dst)
         .with_context(|| format!("无法校验目标文件：{}", dst.display()))?
         .len();
@@ -333,15 +405,22 @@ fn copy_file_verified(src: &Path, dst: &Path, created: &mut Vec<PathBuf>) -> Res
     Ok(())
 }
 
-#[allow(dead_code)]
+#[cfg(any(feature = "settings-ui", test))]
 fn copy_tree_verified(
     src_dir: &Path,
     dst_dir: &Path,
-    created: &mut Vec<PathBuf>,
+    tx: &mut CopyTransaction,
     copied: &mut usize,
 ) -> Result<()> {
     if !src_dir.try_exists()? || !src_dir.is_dir() {
         return Ok(());
+    }
+    if let Ok(meta) = fs::symlink_metadata(dst_dir) {
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            "目标路径已存在且不是普通目录：{}",
+            dst_dir.display()
+        );
     }
     fs::create_dir_all(dst_dir)?;
     for entry in fs::read_dir(src_dir)? {
@@ -357,20 +436,13 @@ fn copy_tree_verified(
         }
         let dst = dst_dir.join(&name);
         if meta.is_dir() {
-            copy_tree_verified(&src, &dst, created, copied)?;
+            copy_tree_verified(&src, &dst, tx, copied)?;
         } else if meta.is_file() {
-            copy_file_verified(&src, &dst, created)?;
+            copy_file_verified(&src, &dst, tx)?;
             *copied += 1;
         }
     }
     Ok(())
-}
-
-#[allow(dead_code)]
-fn rollback_created(paths: &[PathBuf]) {
-    for path in paths.iter().rev() {
-        let _ = fs::remove_file(path);
-    }
 }
 
 fn resolve_default_config(
@@ -457,7 +529,7 @@ pub fn resolve_config_path(cli_path: Option<PathBuf>) -> Result<PathBuf> {
     Ok(path)
 }
 
-#[allow(dead_code)]
+#[cfg(feature = "settings-ui")]
 pub fn inspect_storage(current_config: &Path) -> Result<StorageInfo> {
     let default = default_root()?;
     let locator = read_locator_at(&locator_path_in(&default))?;
@@ -491,7 +563,7 @@ pub fn inspect_storage(current_config: &Path) -> Result<StorageInfo> {
     })
 }
 
-#[allow(dead_code)]
+#[cfg(any(feature = "settings-ui", test))]
 fn cache_size_in(state_root: &Path) -> u64 {
     let mut bytes = 0u64;
     let updates = state_root.join("updates");
@@ -523,7 +595,7 @@ fn cache_size_in(state_root: &Path) -> u64 {
     bytes
 }
 
-#[allow(dead_code)]
+#[cfg(any(feature = "settings-ui", test))]
 fn clear_cache_in(state_root: &Path) -> Result<u64> {
     let mut freed = 0u64;
     for (dir, exts) in [
@@ -554,7 +626,7 @@ fn clear_cache_in(state_root: &Path) -> Result<u64> {
     Ok(freed)
 }
 
-#[allow(dead_code)]
+#[cfg(feature = "settings-ui")]
 pub fn clear_cache(current_config: &Path) -> Result<u64> {
     let info = inspect_storage(current_config)?;
     let state_root = if info.mode == StorageMode::Custom {
@@ -565,7 +637,7 @@ pub fn clear_cache(current_config: &Path) -> Result<u64> {
     clear_cache_in(&state_root)
 }
 
-#[allow(dead_code)]
+#[cfg(any(feature = "settings-ui", test))]
 #[allow(clippy::too_many_arguments)]
 fn switch_storage_in(
     current_config: &Path,
@@ -601,7 +673,7 @@ fn switch_storage_in(
 
     let mut copied_files = 0usize;
     let mut backup_created = false;
-    let mut created_files = Vec::new();
+    let mut transaction = CopyTransaction::new();
 
     match mode {
         StorageSwitchMode::UseExisting => {
@@ -635,25 +707,25 @@ fn switch_storage_in(
 
             let copy_result = (|| -> Result<()> {
                 if abs_current_config.try_exists()? {
-                    copy_file_verified(&abs_current_config, &new_config_path, &mut created_files)?;
+                    copy_file_verified(&abs_current_config, &new_config_path, &mut transaction)?;
                     copied_files += 1;
                 }
                 copy_tree_verified(
                     &old_root.join(".backups"),
                     &new_root.join(".backups"),
-                    &mut created_files,
+                    &mut transaction,
                     &mut copied_files,
                 )?;
                 copy_tree_verified(
                     &current_state_dir.join("resources"),
                     &new_root.join("resources"),
-                    &mut created_files,
+                    &mut transaction,
                     &mut copied_files,
                 )?;
                 for name in STATE_FILES {
                     let src = current_state_dir.join(name);
                     if src.is_file() {
-                        copy_file_verified(&src, &new_root.join(name), &mut created_files)?;
+                        copy_file_verified(&src, &new_root.join(name), &mut transaction)?;
                         copied_files += 1;
                     }
                 }
@@ -664,7 +736,7 @@ fn switch_storage_in(
             })();
 
             if let Err(err) = copy_result {
-                rollback_created(&created_files);
+                transaction.rollback();
                 return Err(err);
             }
         }
@@ -676,18 +748,22 @@ fn switch_storage_in(
         custom_root: store_custom_locator.then(|| new_root.clone()),
     };
     if let Err(err) = write_locator_at(&locator_file, &next_locator) {
-        rollback_created(&created_files);
+        transaction.rollback();
         return Err(err).context("写入存储位置定位文件失败，已保留原目录");
     }
 
     // 切换后立即按新配置重新验证读取，异常时自动回滚定位文件。
-    if new_config_path.try_exists()?
-        && let Err(err) = read_validated(&new_config_path)
-    {
+    let validation: Result<()> = match new_config_path.try_exists() {
+        Ok(true) => read_validated(&new_config_path).map(|_| ()),
+        Ok(false) => Ok(()),
+        Err(err) => Err(err.into()),
+    };
+    if let Err(err) = validation {
         let _ = write_locator_at(&locator_file, &old_locator);
-        rollback_created(&created_files);
+        transaction.rollback();
         bail!("切换到新目录后加载校验失败，已恢复原目录：{err:#}");
     }
+    transaction.commit();
 
     if update_active {
         if store_custom_locator {
@@ -706,7 +782,7 @@ fn switch_storage_in(
     })
 }
 
-#[allow(dead_code)]
+#[cfg(feature = "settings-ui")]
 pub fn migrate_storage(
     current_config: &Path,
     target_dir: &Path,
@@ -729,7 +805,7 @@ pub fn migrate_storage(
     )
 }
 
-#[allow(dead_code)]
+#[cfg(feature = "settings-ui")]
 pub fn reset_storage_to_default(
     current_config: &Path,
     mode: StorageSwitchMode,
@@ -957,6 +1033,121 @@ mod tests {
         assert_eq!(clear_cache_in(&old_dir)?, 2560);
         assert_eq!(cache_size_in(&old_dir), 0);
         assert!(old_dir.join(NAME).is_file());
+        Ok(())
+    }
+
+    fn rollback_leftovers(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let Ok(entries) = fs::read_dir(dir) else {
+            return found;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                found.extend(rollback_leftovers(&path));
+            } else if path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(".mouseinc-rollback-"))
+            {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn failed_migration_restores_overwritten_target_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let locator_root = root.path().join("locator");
+        let old_dir = root.path().join("old");
+        let new_dir = root.path().join("new");
+        fs::create_dir_all(old_dir.join("resources"))?;
+        fs::create_dir_all(new_dir.join("resources"))?;
+
+        let old_config = old_dir.join(NAME);
+        let mut old_cfg = Config::default();
+        old_cfg.pointer.max_scale = 3.6;
+        save(&old_config, &old_cfg)?;
+        fs::write(old_dir.join("updates.json"), r#"{"hours":24}"#)?;
+        fs::write(old_dir.join("resources").join("ping.wav"), b"NEW")?;
+        fs::write(old_dir.join("resources").join("extra.wav"), b"EXTRA")?;
+
+        let new_config = new_dir.join(NAME);
+        let mut new_cfg = Config::default();
+        new_cfg.pointer.max_scale = 1.7;
+        save(&new_config, &new_cfg)?;
+        let original_config_bytes = fs::read(&new_config)?;
+        fs::write(new_dir.join("resources").join("ping.wav"), b"OLD")?;
+        // 目标状态文件是目录，触发 STATE_FILES 阶段失败，验证已覆盖文件全部还原。
+        fs::create_dir_all(new_dir.join("updates.json"))?;
+
+        let err = switch_storage_in(
+            &old_config,
+            &old_dir,
+            &new_dir,
+            &locator_root,
+            true,
+            StorageSwitchMode::MigrateExisting,
+            false,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("不是普通文件"));
+        assert_eq!(fs::read(&new_config)?, original_config_bytes);
+        assert_eq!(read_validated(&new_config)?.pointer.max_scale, 1.7);
+        assert_eq!(
+            fs::read(new_dir.join("resources").join("ping.wav"))?,
+            b"OLD"
+        );
+        assert!(!new_dir.join("resources").join("extra.wav").exists());
+        assert!(new_dir.join("updates.json").is_dir());
+        assert!(
+            read_locator_at(&locator_path_in(&locator_root))?
+                .custom_root
+                .is_none()
+        );
+        assert!(rollback_leftovers(&new_dir).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn migration_overwrites_target_files_and_cleans_staging_backups() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let locator_root = root.path().join("locator");
+        let old_dir = root.path().join("old");
+        let new_dir = root.path().join("new");
+        fs::create_dir_all(old_dir.join("resources"))?;
+        fs::create_dir_all(new_dir.join("resources"))?;
+
+        let old_config = old_dir.join(NAME);
+        let mut old_cfg = Config::default();
+        old_cfg.pointer.max_scale = 3.6;
+        save(&old_config, &old_cfg)?;
+        fs::write(old_dir.join("resources").join("ping.wav"), b"NEW")?;
+
+        let new_config = new_dir.join(NAME);
+        let mut new_cfg = Config::default();
+        new_cfg.pointer.max_scale = 1.7;
+        save(&new_config, &new_cfg)?;
+        fs::write(new_dir.join("resources").join("ping.wav"), b"OLD")?;
+
+        let report = switch_storage_in(
+            &old_config,
+            &old_dir,
+            &new_dir,
+            &locator_root,
+            true,
+            StorageSwitchMode::MigrateExisting,
+            false,
+        )?;
+        assert_eq!(
+            read_validated(&report.new_config_path)?.pointer.max_scale,
+            3.6
+        );
+        assert_eq!(
+            fs::read(new_dir.join("resources").join("ping.wav"))?,
+            b"NEW"
+        );
+        assert!(rollback_leftovers(&new_dir).is_empty());
         Ok(())
     }
 }

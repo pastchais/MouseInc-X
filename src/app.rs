@@ -43,6 +43,11 @@ const TASKBAR: u32 = WM_APP + 14;
 const SHUTDOWN: u32 = WM_APP + 15;
 const NOTIFY: u32 = WM_APP + 16;
 const FULLSCREEN_CHECK: u32 = WM_APP + 26;
+const BONGOCAT_PROCESS: &str = "bongocat-app.exe";
+
+fn is_bongocat_process(name: &str) -> bool {
+    name.eq_ignore_ascii_case(BONGOCAT_PROCESS)
+}
 thread_local! {
     static RESTART: u32 = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     static FULLSCREEN_OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
@@ -119,7 +124,7 @@ unsafe extern "system" fn collect_bongocat_windows(hwnd: HWND, lparam: LPARAM) -
         if !IsWindowVisible(hwnd).as_bool() {
             return TRUE;
         }
-        if context::process_name(hwnd).eq_ignore_ascii_case("bongocat-app.exe") {
+        if is_bongocat_process(&context::process_name(hwnd)) {
             let list = &mut *(lparam.0 as *mut Vec<HWND>);
             list.push(hwnd);
         }
@@ -228,8 +233,11 @@ impl App {
     }
     fn restore_bongocat_windows(&mut self) {
         for hwnd in self.hidden_bongocat.drain(..) {
+            // 句柄可能已被系统复用给其他窗口，恢复前确认仍是 BongoCat 进程。
             unsafe {
-                if IsWindow(Some(hwnd)).as_bool() {
+                if IsWindow(Some(hwnd)).as_bool()
+                    && is_bongocat_process(&context::process_name(hwnd))
+                {
                     let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
                 }
             }
@@ -240,6 +248,9 @@ impl App {
             && self.cfg.fullscreen_pause.hide_bongocat
             && self.pause.fullscreen;
         if should_hide {
+            self.hidden_bongocat.retain(|&hwnd| unsafe {
+                IsWindow(Some(hwnd)).as_bool() && is_bongocat_process(&context::process_name(hwnd))
+            });
             for hwnd in visible_bongocat_windows() {
                 if !self.hidden_bongocat.contains(&hwnd) {
                     unsafe {
@@ -289,8 +300,7 @@ impl App {
         } else if was_fullscreen != self.pause.fullscreen {
             self.sync_bongocat_visibility();
             self.sync_fullscreen_timer();
-            self.tray
-                .update_tooltip(self.pause.manual, self.pause.fullscreen);
+            self.tray.update_tooltip(self.pause.tray_pause_label());
         }
         Ok(())
     }
@@ -396,8 +406,7 @@ impl App {
             .sync(&self.cfg, self.modules[&ModuleId::LiveEcho].running)?;
         self.sync_bongocat_visibility();
         self.sync_fullscreen_timer();
-        self.tray
-            .update_tooltip(self.pause.manual, self.pause.fullscreen);
+        self.tray.update_tooltip(self.pause.tray_pause_label());
         Ok(())
     }
     fn configure(&mut self, new: Config, persist: bool) -> Result<()> {
@@ -746,7 +755,11 @@ impl App {
                     FULLSCREEN_QUEUED.set(false);
                     self.refresh_fullscreen()?;
                 }
-                WM_TIMER if w == FULLSCREEN_TIMER => self.refresh_fullscreen()?,
+                WM_TIMER if w == FULLSCREEN_TIMER => {
+                    self.refresh_fullscreen()?;
+                    // 全屏期间新启动的 BongoCat 不会改变暂停态，需要定时补扫才能隐藏。
+                    self.sync_bongocat_visibility();
+                }
                 WM_HOTKEY if self.pause.practice_owner.is_none() && w == radial::ID as usize => {
                     self.refresh_fullscreen()?;
                     if !self.pause.interactive_paused() {
@@ -1021,6 +1034,14 @@ impl App {
         Ok(Reply::Ok)
     }
     fn pump(&mut self) -> Result<()> {
+        // 启动时前台可能已经全屏（重启/开机自启），先完成一次判定再同步模块。
+        let (fg_raw, is_fs) = self.current_fullscreen_window();
+        self.pause.update_fullscreen(
+            self.cfg.fullscreen_pause.enabled,
+            self.cfg.fullscreen_pause.auto_resume,
+            fg_raw,
+            is_fs,
+        );
         self.sync()?;
         let calls = server::start(&self.path, self.hwnd)?;
         crate::diagnostics::record(crate::diagnostics::Event::CoreStarted);
@@ -1179,4 +1200,17 @@ fn has_volume_feedback(actions: &[Action], cfg: &Config) -> bool {
             Action::Sequence { steps } => has_volume_feedback(steps, cfg),
             _ => false,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_bongocat_process;
+
+    #[test]
+    fn bongocat_process_identity_is_case_insensitive() {
+        assert!(is_bongocat_process("bongocat-app.exe"));
+        assert!(is_bongocat_process("BongoCat-App.EXE"));
+        assert!(!is_bongocat_process("notepad.exe"));
+        assert!(!is_bongocat_process(""));
+    }
 }

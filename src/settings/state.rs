@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::storage::{self, MigrationReport, StorageInfo, StorageSwitchMode};
 use crate::update;
 use component::select::SelectState;
 use ipc::client::Client;
@@ -214,6 +215,15 @@ pub enum Job {
     ClearClipboard,
     RefreshLegacy,
     DetectBongoCat(Box<Config>, BongoCatSnapshot),
+    InspectStorage,
+    MigrateStorage {
+        target: PathBuf,
+        mode: StorageSwitchMode,
+    },
+    ResetStorage {
+        mode: StorageSwitchMode,
+    },
+    ClearCache,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BongoCatStatus {
@@ -252,6 +262,16 @@ impl Status {
     pub(super) fn ready(&self) -> bool {
         self.online && self.compatibility_error.is_none()
     }
+    /// 区分手动暂停、全屏自动暂停与锁存暂停；锁存/练习态在界面归入手动暂停提示。
+    pub fn pause_label(&self) -> Option<&'static str> {
+        self.paused.then_some({
+            if self.fullscreen_paused && !self.manual_paused {
+                "全屏自动暂停"
+            } else {
+                "已暂停"
+            }
+        })
+    }
 }
 enum Event {
     Status(Status),
@@ -267,6 +287,14 @@ enum Event {
     Practiced(Option<f64>),
     Saved(Box<Config>),
     Loaded(Box<Config>),
+    Storage(StorageInfo),
+    StorageFailed(String),
+    StorageMigrated {
+        report: MigrationReport,
+        config: Box<Config>,
+        core_error: Option<String>,
+    },
+    CacheCleared(u64),
     Cancelled,
     Error(String),
 }
@@ -390,7 +418,63 @@ fn merge_switches(baseline: &ModuleSwitches, draft: &mut Config, latest: &Module
     }
 }
 
-fn execute(job: Job, client: Option<&mut Client>, path: &std::path::Path) -> Result<Event> {
+fn is_storage_job(job: &Job) -> bool {
+    matches!(
+        job,
+        Job::InspectStorage
+            | Job::MigrateStorage { .. }
+            | Job::ResetStorage { .. }
+            | Job::ClearCache
+    )
+}
+
+fn finish_relocation(
+    report: MigrationReport,
+    client: Option<&mut Client>,
+    path: &mut PathBuf,
+) -> Result<Event> {
+    *path = report.new_config_path.clone();
+    let config = config::load(&report.new_config_path)?;
+    let mut core_error = None;
+    if let Some(pipe) = client
+        && let Err(e) = send(
+            pipe,
+            Request::RelocateConfig(report.new_config_path.clone()),
+        )
+    {
+        core_error = Some(format!("常驻核心重新加载配置失败：{e:#}"));
+    }
+    Ok(Event::StorageMigrated {
+        report,
+        config: Box::new(config),
+        core_error,
+    })
+}
+
+fn execute(job: Job, client: Option<&mut Client>, path: &mut PathBuf) -> Result<Event> {
+    match job {
+        Job::InspectStorage => {
+            return storage::inspect_storage(path)
+                .map(Event::Storage)
+                .map_err(|e| anyhow::anyhow!("{e:#}"));
+        }
+        Job::ClearCache => {
+            return storage::clear_cache(path)
+                .map(Event::CacheCleared)
+                .map_err(|e| anyhow::anyhow!("{e:#}"));
+        }
+        Job::MigrateStorage { target, mode } => {
+            let report = storage::migrate_storage(path, &target, mode)
+                .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            return finish_relocation(report, client, path);
+        }
+        Job::ResetStorage { mode } => {
+            let report = storage::reset_storage_to_default(path, mode)
+                .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            return finish_relocation(report, client, path);
+        }
+        _ => {}
+    }
     if let Job::DetectBongoCat(cfg, current) = job {
         let snapshot = detect_bongocat_snapshot(&cfg);
         return Ok(if snapshot == current {
@@ -466,7 +550,11 @@ fn execute(job: Job, client: Option<&mut Client>, path: &std::path::Path) -> Res
         | Job::Reload
         | Job::Practice(..)
         | Job::RefreshLegacy
-        | Job::DetectBongoCat(..) => unreachable!(),
+        | Job::DetectBongoCat(..)
+        | Job::InspectStorage
+        | Job::MigrateStorage { .. }
+        | Job::ResetStorage { .. }
+        | Job::ClearCache => unreachable!(),
     }
     read_status(pipe).map(Event::Status)
 }
@@ -540,7 +628,7 @@ impl<F: Future<Output = ()>> Future for WaitTick<F> {
     }
 }
 fn worker(
-    path: PathBuf,
+    mut path: PathBuf,
     name: String,
     rx: Receiver<(Job, ModuleSwitches)>,
     tx: Sender<Event>,
@@ -555,7 +643,12 @@ fn worker(
     }
     while let Ok((mut job, baseline)) = rx.recv() {
         if conn.is_none() {
-            match Client::open(&name) {
+            // 迁移后核心可能仍服务旧管道（当前进程）或重启后改绑新路径管道，两者都尝试。
+            let opened = Client::open(&name).or_else(|first| match ipc::pipe_name(&path) {
+                Ok(current) if current != name => Client::open(&current),
+                _ => Err(first),
+            });
+            match opened {
                 Ok(c) => {
                     conn = Some(c);
                     compatible = false;
@@ -572,9 +665,21 @@ fn worker(
             }
         }
         let background = matches!(job, Job::Poll | Job::FetchClipboard);
+        let storage = is_storage_job(&job);
         let result = (|| -> Result<Event> {
             if matches!(job, Job::RefreshLegacy | Job::DetectBongoCat(..)) {
-                return execute(job, None, &path);
+                return execute(job, None, &mut path);
+            }
+            if is_storage_job(&job) {
+                if let Some(pipe) = conn.as_mut()
+                    && !compatible
+                {
+                    let status = read_status(pipe)?;
+                    compatible = status.ready();
+                    events.send(Event::Status(status))?;
+                }
+                let pipe = conn.as_mut().filter(|_| compatible);
+                return execute(job, pipe, &mut path);
             }
             // 首次连接只发旧核心也支持的状态查询。写入前再核对一次，覆盖两次轮询之间的托盘操作。
             if let Some(pipe) = conn.as_mut()
@@ -590,7 +695,7 @@ fn worker(
                 }
                 events.send(Event::Status(status))?;
             }
-            execute(job, conn.as_mut(), &path)
+            execute(job, conn.as_mut(), &mut path)
         })();
         let event = match result {
             Ok(event) => event,
@@ -602,7 +707,11 @@ fn worker(
                         continue;
                     }
                 }
-                Event::Error(format!("{e:#}"))
+                if storage {
+                    Event::StorageFailed(format!("{e:#}"))
+                } else {
+                    Event::Error(format!("{e:#}"))
+                }
             }
         };
         if !events.send_or_exit(event) {
@@ -712,6 +821,11 @@ pub struct Settings {
     pub numbers: HashMap<&'static str, String>,
     pub backups: Vec<config::backup::Backup>,
     pub backup_error: Option<String>,
+    pub storage: Option<StorageInfo>,
+    pub storage_error: Option<String>,
+    pub storage_target: Option<PathBuf>,
+    pub storage_reset: bool,
+    pub storage_busy: bool,
     pub update_available: bool,
     changes: std::cell::OnceCell<Vec<config::diff::DiffEntry>>,
     tx: Sender<(Job, ModuleSwitches)>,
@@ -854,6 +968,11 @@ impl Settings {
             numbers: HashMap::new(),
             backups: vec![],
             backup_error: None,
+            storage: None,
+            storage_error: None,
+            storage_target: None,
+            storage_reset: false,
+            storage_busy: false,
             update_available,
             changes: Default::default(),
             tx,
@@ -883,10 +1002,26 @@ impl Settings {
         });
     }
     pub fn submit(&mut self, job: Job) {
+        if (self.storage_busy
+            && matches!(
+                job,
+                Job::MigrateStorage { .. } | Job::ResetStorage { .. } | Job::ClearCache
+            ))
+            || (self.storage_target.is_none() && matches!(job, Job::MigrateStorage { .. }))
+            || (!self.storage_reset && matches!(job, Job::ResetStorage { .. }))
+        {
+            return;
+        }
         if let Some(message) = &self.status.compatibility_error
             && !matches!(
                 job,
-                Job::Poll | Job::RefreshLegacy | Job::DetectBongoCat(..)
+                Job::Poll
+                    | Job::RefreshLegacy
+                    | Job::DetectBongoCat(..)
+                    | Job::InspectStorage
+                    | Job::MigrateStorage { .. }
+                    | Job::ResetStorage { .. }
+                    | Job::ClearCache
             )
         {
             if matches!(job, Job::Cancel) {
@@ -903,6 +1038,14 @@ impl Settings {
             self.busy = true;
             self.due = None;
         }
+        if matches!(
+            job,
+            Job::MigrateStorage { .. } | Job::ResetStorage { .. } | Job::ClearCache
+        ) {
+            self.storage_busy = true;
+            self.storage_error = None;
+            self.due = None;
+        }
         let baseline = if matches!(job, Job::Save(_) | Job::Preview(..)) {
             self.saved.modules.clone()
         } else {
@@ -910,6 +1053,7 @@ impl Settings {
         };
         if self.tx.send((job, baseline)).is_err() {
             self.busy = false;
+            self.storage_busy = false;
             self.error = "设置通信线程已退出".into()
         }
     }
@@ -964,6 +1108,8 @@ impl Settings {
         self.recording_preview = false;
         self.draft = cfg;
         self.reset = false;
+        self.storage_target = None;
+        self.storage_reset = false;
         self.preview = false;
         self.creating = false;
         self.removing = None;
@@ -988,7 +1134,9 @@ impl Settings {
         self.view = view;
         if view == 6 {
             self.refresh_backups();
+            self.storage_error = None;
             self.submit(Job::RefreshLegacy);
+            self.submit(Job::InspectStorage);
         }
         if view == search::ABOUT {
             self.maintenance.refresh();
@@ -1005,6 +1153,8 @@ impl Settings {
         self.gesture_drawing = false;
         self.clear_controls();
         self.reset = false;
+        self.storage_target = None;
+        self.storage_reset = false;
     }
     pub fn refresh_bongocat_status(&mut self) {
         let current = self.bongocat.clone();
@@ -1241,7 +1391,8 @@ impl Settings {
                 .max(Duration::from_millis(1));
             delay = delay.min(until_due.min(FAST_TICK));
         }
-        if self.busy || self.bongocat_busy || self.bongocat_download.is_some() {
+        if self.busy || self.storage_busy || self.bongocat_busy || self.bongocat_download.is_some()
+        {
             delay = delay.min(FAST_TICK);
         }
         if self.maintenance.is_downloading() {
@@ -1425,6 +1576,47 @@ impl Settings {
                     self.error.clear();
                     redraw = true;
                 }
+                Event::Storage(info) => {
+                    if self.storage.as_ref() != Some(&info) {
+                        self.storage = Some(info);
+                        redraw = true;
+                    }
+                }
+                Event::StorageFailed(message) => {
+                    self.storage_busy = false;
+                    self.storage_error = Some(message);
+                    redraw = true;
+                }
+                Event::StorageMigrated {
+                    report,
+                    config,
+                    core_error,
+                } => {
+                    let root = report.new_root.clone();
+                    self.path = report.new_config_path;
+                    self.saved = *config;
+                    self.replace(self.saved.clone());
+                    self.refresh_backups();
+                    self.storage = None;
+                    self.storage_busy = false;
+                    self.storage_error = core_error;
+                    self.maintenance.reload();
+                    self.update_available = update_release_available(&self.maintenance);
+                    self.submit(Job::InspectStorage);
+                    self.toast(format!("已切换数据目录至 {}", root.display()));
+                    redraw = true;
+                }
+                Event::CacheCleared(freed) => {
+                    self.storage_busy = false;
+                    self.storage_error = None;
+                    self.submit(Job::InspectStorage);
+                    self.toast(if freed == 0 {
+                        "缓存已为空".to_string()
+                    } else {
+                        format!("已清理缓存 · {}", maintenance::format_bytes(freed))
+                    });
+                    redraw = true;
+                }
                 Event::Cancelled => {
                     self.setup_completion_pending = false;
                     self.show_setup_completion = false;
@@ -1443,6 +1635,7 @@ impl Settings {
                 Event::Error(e) => {
                     crate::diagnostics::record(crate::diagnostics::Event::SettingsFailed);
                     self.busy = false;
+                    self.storage_busy = false;
                     self.error = e;
                     self.preview = false;
                     redraw = true;

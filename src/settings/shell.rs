@@ -848,8 +848,8 @@ impl Settings {
             (rgb(pal.muted), "核心需更新", None)
         } else if !self.status.online {
             (rgb(pal.muted), "未启动", Some(CoreAction::Start))
-        } else if self.status.paused {
-            (rgb(0xe8aa42), "已暂停", Some(CoreAction::Resume))
+        } else if let Some(label) = self.status.pause_label() {
+            (rgb(0xe8aa42), label, Some(CoreAction::Resume))
         } else {
             (rgb(pal.ok), "运行中", Some(CoreAction::Pause))
         };

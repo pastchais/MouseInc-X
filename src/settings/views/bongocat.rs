@@ -60,7 +60,7 @@ fn bongocat_progress_label(progress: &bongocat::Progress) -> String {
     }
 }
 
-fn choose_file(filter: PCWSTR) -> Result<Option<PathBuf>> {
+pub(super) fn choose_file(filter: PCWSTR) -> Result<Option<PathBuf>> {
     let mut path = vec![0u16; 32_768];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,

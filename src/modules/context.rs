@@ -292,10 +292,12 @@ pub fn process_excluded(process: &str, excluded_apps: &[String]) -> bool {
     if process.is_empty() {
         return false;
     }
-    let stem = process
-        .strip_suffix(".exe")
-        .or_else(|| process.strip_suffix(".EXE"))
-        .unwrap_or(process);
+    let bytes = process.as_bytes();
+    let stem = if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &process[..process.len() - 4]
+    } else {
+        process
+    };
     excluded_apps.iter().any(|entry| {
         let trimmed = entry.trim();
         !trimmed.is_empty()
@@ -392,7 +394,9 @@ mod tests {
     fn fullscreen_exception_matching_is_case_and_extension_tolerant() {
         let excluded = vec!["mpv.exe".into(), "Code".into()];
         assert!(process_excluded("MPV.EXE", &excluded));
+        assert!(process_excluded("MPV.Exe", &excluded));
         assert!(process_excluded("code.exe", &excluded));
+        assert!(process_excluded("Code.Exe", &excluded));
         assert!(!process_excluded("chrome.exe", &excluded));
         assert!(!process_excluded("", &excluded));
     }

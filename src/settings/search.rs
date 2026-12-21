@@ -342,6 +342,16 @@ impl Index {
             Page(6),
             "自动备份与恢复 恢复默认 配置差异 导入 MouseInc 配置",
         );
+        index.add(
+            "全屏自动暂停",
+            Page(6),
+            "运行行为 全屏例外 全屏例外应用 退出全屏后自动恢复 全屏时隐藏桌宠",
+        );
+        index.add(
+            "数据与存储",
+            Page(6),
+            "更改位置 自定义目录 便携目录 默认目录 清理缓存 恢复默认位置 打开目录",
+        );
         index.add("JSON 预览", Json, "预览 JSON");
         for (preset, alias) in [
             (ThemePreset::Graphite, "曜石青 石墨精密 graphite"),
@@ -432,7 +442,7 @@ impl Index {
             let keywords = match id {
                 ModuleId::Hotkeys => "自定义快捷键 组合键",
                 ModuleId::WheelEdge => {
-                    "滚动 滚轮中键 音量 试听 静音 显示方式 系统原生 紧凑浮层 变化提示音 前台应用音量 显示器亮度 DDC/CI 任务栏切换窗口"
+                    "滚动 滚轮中键 音量 试听 静音 显示方式 系统原生 紧凑浮层 变化提示音 泡泡 清脆 系统默认 自定义提示音 WAV 静音时播放提示音 前台应用音量 显示器亮度 DDC/CI 任务栏切换窗口"
                 }
                 ModuleId::HotCorner => "停留时间 dwell",
                 ModuleId::WindowEnhance => {
@@ -848,5 +858,22 @@ fn chinese_and_nested_search() {
     assert_eq!(search(&c, "工业机械")[0].title, "主题预设 › 素陶暖");
     assert_eq!(search(&c, "霜雾银")[0].title, "主题预设 › 霜雾银");
     assert!(search(&c, "GIF").iter().any(|h| h.target.view() == 4));
+    for query in [
+        "全屏自动暂停",
+        "全屏例外",
+        "数据与存储",
+        "更改位置",
+        "清理缓存",
+    ] {
+        assert_eq!(search(&c, query)[0].target, Target::Page(6), "{query}");
+    }
+    for query in ["泡泡", "清脆", "系统默认", "自定义提示音"] {
+        assert!(
+            search(&c, query)
+                .iter()
+                .any(|hit| { hit.target == Target::Enhancement { tab: 1, item: 0 } }),
+            "{query}"
+        );
+    }
     assert!(search(&c, "不存在的扇区").is_empty());
 }

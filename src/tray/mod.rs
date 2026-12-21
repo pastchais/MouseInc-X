@@ -68,6 +68,13 @@ fn copy(buf: &mut [u16], text: &str) {
     *buf.last_mut().unwrap() = 0;
 }
 
+fn tooltip_text(pause_label: Option<&str>) -> String {
+    match pause_label {
+        Some(label) => format!("MouseInc-X（{label}）"),
+        None => "MouseInc-X".to_string(),
+    }
+}
+
 pub struct Tray {
     data: NOTIFYICONDATAW,
 }
@@ -94,15 +101,9 @@ impl Tray {
         }
     }
 
-    pub fn update_tooltip(&mut self, manual_paused: bool, fullscreen_paused: bool) {
-        let tip = if manual_paused {
-            "MouseInc-X（已暂停）"
-        } else if fullscreen_paused {
-            "MouseInc-X（全屏自动暂停）"
-        } else {
-            "MouseInc-X"
-        };
-        copy(&mut self.data.szTip, tip);
+    pub fn update_tooltip(&mut self, pause_label: Option<&str>) {
+        let tip = tooltip_text(pause_label);
+        copy(&mut self.data.szTip, &tip);
         let mut next = self.data;
         next.uFlags = NIF_TIP;
         unsafe {
@@ -266,5 +267,15 @@ mod tests {
         assert_eq!(cfg.tray_pins, [TrayPin::OpenRadial]);
         assert_eq!(items(&cfg, false).len(), 5);
         Ok(())
+    }
+
+    #[test]
+    fn tooltip_reflects_each_pause_reason() {
+        assert_eq!(tooltip_text(None), "MouseInc-X");
+        assert_eq!(tooltip_text(Some("已暂停")), "MouseInc-X（已暂停）");
+        assert_eq!(
+            tooltip_text(Some("全屏自动暂停")),
+            "MouseInc-X（全屏自动暂停）"
+        );
     }
 }

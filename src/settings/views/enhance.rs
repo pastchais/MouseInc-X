@@ -1,8 +1,23 @@
-use super::*;
+use super::{bongocat::choose_file, *};
 use crate::{
     actions::hotkey_parse,
-    config::{Action, EdgeBinding, HotkeyRule, VolumeOp, VolumeOsdMode},
+    config::{Action, EdgeBinding, HotkeyRule, VolumeOp, VolumeOsdMode, VolumeSoundStyle},
 };
+use windows::core::w;
+
+fn truncated_file_name(path: &std::path::Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let mut chars = name.chars();
+    let head: String = chars.by_ref().take(24).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
 
 fn legacy_volume_triplet(edge: &EdgeBinding) -> bool {
     [
@@ -317,7 +332,20 @@ impl Settings {
                 },
             ));
         }
-        col()
+        let mut styles = segment_group(cx);
+        for style in VolumeSoundStyle::ALL {
+            styles = styles.child(segment(
+                cx,
+                format!("volume-sound-{style:?}"),
+                style.label(),
+                volume.sound_style == style,
+                move |s| {
+                    s.draft.wheel_edge.volume.sound_style = style;
+                    Ok(())
+                },
+            ));
+        }
+        let mut body = col()
             .gap_2()
             .child(row().flex_wrap().child(heading("音量调节")))
             .child(
@@ -339,7 +367,51 @@ impl Settings {
                         s.toast(format!("默认输出音量 {percent}%"));
                         Ok(())
                     })),
-            )
+            );
+        if volume.preview_sound {
+            body = body
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(note("提示音类型", cx))
+                        .child(styles),
+                )
+                .when(volume.sound_style == VolumeSoundStyle::Custom, |body| {
+                    let label = volume
+                        .custom_sound_path
+                        .as_deref()
+                        .map(truncated_file_name)
+                        .unwrap_or_else(|| "未选择".into());
+                    body.child(row().gap_2().child(note(label, cx)).child(button(
+                        cx,
+                        "volume-wav",
+                        "选择 WAV…",
+                        |s| {
+                            let Some(path) = choose_file(w!("WAV 音频\0*.wav\0\0"))? else {
+                                return Ok(());
+                            };
+                            ensure!(
+                                path.extension()
+                                    .and_then(|ext| ext.to_str())
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("wav")),
+                                "请选择 WAV 音频文件"
+                            );
+                            s.draft.wheel_edge.volume.custom_sound_path = Some(path);
+                            s.draft.wheel_edge.volume.sound_style = VolumeSoundStyle::Custom;
+                            Ok(())
+                        },
+                    )))
+                })
+                .child(
+                    row()
+                        .child(toggle(cx, "vol-mute-sound", volume.mute_sound, |s, v| {
+                            s.draft.wheel_edge.volume.mute_sound = v;
+                        }))
+                        .child("静音时播放提示音"),
+                );
+        }
+        body
     }
 
     fn tab_wheel_edge(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {

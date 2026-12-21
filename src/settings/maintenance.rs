@@ -80,7 +80,7 @@ fn parse_mirrors(input: &str) -> Vec<String> {
     mirrors
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub(super) fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     let value = bytes as f64;
@@ -204,6 +204,17 @@ impl Maintenance {
         self.check = Check::load(&self.options)?;
         self.last_install = diagnostics::load("install.json")?;
         Ok(())
+    }
+
+    pub fn reload(&mut self) {
+        if self.working {
+            return;
+        }
+        self.package = None;
+        self.probes = None;
+        if let Err(e) = self.load() {
+            self.message = format!("维护设置读取失败 · {e:#}");
+        }
     }
 
     pub fn refresh(&mut self) -> bool {

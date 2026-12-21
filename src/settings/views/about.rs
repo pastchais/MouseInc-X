@@ -25,7 +25,11 @@ impl Settings {
         } else if self.status.paused {
             (
                 rgb(0xe8aa42),
-                format!("常驻核心 v{} · 已暂停", self.status.version),
+                format!(
+                    "常驻核心 v{} · {}",
+                    self.status.version,
+                    self.status.pause_label().unwrap_or("已暂停")
+                ),
             )
         } else {
             (

@@ -27,6 +27,18 @@ impl PauseState {
         self.manual
     }
 
+    /// 托盘悬浮提示文案分类：仅全屏自动暂停单独标注，手动/锁存/练习统一显示「已暂停」。
+    pub fn tray_pause_label(&self) -> Option<&'static str> {
+        if !self.interactive_paused() {
+            return None;
+        }
+        if self.fullscreen && !self.manual && self.practice_owner.is_none() {
+            Some("全屏自动暂停")
+        } else {
+            Some("已暂停")
+        }
+    }
+
     /// 更新当前前台窗口的全屏状态。返回是否引起了有效暂停态变化。
     pub fn update_fullscreen(
         &mut self,
@@ -160,5 +172,33 @@ mod tests {
         // 禁用全局全屏暂停开关后立刻恢复。
         state.update_fullscreen(false, true, 200, true);
         assert!(!state.interactive_paused());
+    }
+
+    #[test]
+    fn tray_label_distinguishes_fullscreen_from_other_pause_reasons() {
+        let normal = PauseState::default();
+        assert_eq!(normal.tray_pause_label(), None);
+
+        let mut fullscreen = PauseState::default();
+        fullscreen.update_fullscreen(true, true, 10, true);
+        assert_eq!(fullscreen.tray_pause_label(), Some("全屏自动暂停"));
+
+        let mut manual_and_fullscreen = fullscreen;
+        manual_and_fullscreen.set_manual(true, None);
+        assert_eq!(manual_and_fullscreen.tray_pause_label(), Some("已暂停"));
+
+        let mut latched = PauseState::default();
+        latched.update_fullscreen(true, false, 10, true);
+        latched.update_fullscreen(true, false, 20, false);
+        assert!(latched.fullscreen_latched);
+        assert_eq!(latched.tray_pause_label(), Some("已暂停"));
+
+        let mut practice = PauseState::default();
+        practice.set_practice(Some(42));
+        assert_eq!(practice.tray_pause_label(), Some("已暂停"));
+
+        let mut practice_fullscreen = fullscreen;
+        practice_fullscreen.set_practice(Some(42));
+        assert_eq!(practice_fullscreen.tray_pause_label(), Some("已暂停"));
     }
 }

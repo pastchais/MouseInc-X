@@ -95,7 +95,7 @@ fn module_exception(
         return None;
     }
     if status.online && status.paused {
-        return Some(("已暂停", false));
+        return Some((status.pause_label().unwrap_or("已暂停"), false));
     }
     if !status.online {
         return None;
@@ -115,7 +115,7 @@ fn module_exception(
 fn status_badge(label: &'static str, issue: bool, cx: &App) -> Div {
     let color = if issue {
         cx.theme().danger
-    } else if matches!(label, "仅按应用" | "已暂停") {
+    } else if matches!(label, "仅按应用" | "已暂停" | "全屏自动暂停") {
         cx.theme().warning
     } else {
         cx.theme().muted_foreground
@@ -162,7 +162,14 @@ impl Settings {
         } else if !self.status.online {
             Some(("常驻核心未启动，设置仅保存在本机", cx.theme().warning))
         } else if self.status.paused {
-            Some(("常驻核心已暂停，恢复后功能生效", cx.theme().warning))
+            Some((
+                if self.status.fullscreen_paused && !self.status.manual_paused {
+                    "全屏自动暂停中，退出全屏后恢复"
+                } else {
+                    "常驻核心已暂停，恢复后功能生效"
+                },
+                cx.theme().warning,
+            ))
         } else {
             None
         };
@@ -656,6 +663,18 @@ mod tests {
             module_exception(&cfg, &runtime, false, BongoCatStatus::Pending, id),
             Some(("已暂停", false))
         );
+        runtime.fullscreen_paused = true;
+        assert_eq!(
+            module_exception(&cfg, &runtime, false, BongoCatStatus::Pending, id),
+            Some(("全屏自动暂停", false))
+        );
+        runtime.manual_paused = true;
+        assert_eq!(
+            module_exception(&cfg, &runtime, false, BongoCatStatus::Pending, id),
+            Some(("已暂停", false))
+        );
+        runtime.manual_paused = false;
+        runtime.fullscreen_paused = false;
         runtime.paused = false;
 
         runtime.compatibility_error = Some("需更新".into());
