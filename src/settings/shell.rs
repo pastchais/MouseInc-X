@@ -277,8 +277,8 @@ pub fn segment_item(
     let r = (f32::from(cx.theme().radius) - 2.0).max(4.0);
     div()
         .id(id.into())
-        .h(px(26.))
-        .px(px(10.))
+        .h(px(28.))
+        .px(px(12.))
         .flex()
         .items_center()
         .justify_center()
@@ -290,7 +290,7 @@ pub fn segment_item(
             Hsla::transparent_black()
         })
         .cursor_pointer()
-        .text_size(px(12.5))
+        .text_size(px(13.))
         .text_color(if active { active_fg } else { muted })
         .when(active, |d| {
             d.bg(active_bg).font_weight(FontWeight::SEMIBOLD)
@@ -354,7 +354,7 @@ pub fn pill_chip(
         .border_color(if active { primary } else { border })
         .bg(if active { active_bg } else { card_bg })
         .cursor_pointer()
-        .text_size(px(12.5))
+        .text_size(px(13.))
         .text_color(if active { primary } else { muted })
         .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
         .when(!active, move |d| {
@@ -393,8 +393,8 @@ pub fn link_btn(
     let r = (f32::from(cx.theme().radius) - 2.0).max(4.0);
     div()
         .id(id.into())
-        .h(px(26.))
-        .px(px(9.))
+        .h(px(28.))
+        .px(px(10.))
         .flex()
         .items_center()
         .justify_center()
@@ -402,7 +402,7 @@ pub fn link_btn(
         .border_1()
         .border_color(Hsla::transparent_black())
         .cursor_pointer()
-        .text_size(px(12.5))
+        .text_size(px(13.))
         .text_color(muted)
         .hover(move |s| s.bg(hover_bg).border_color(border).text_color(primary))
         .child(label.into())
@@ -435,8 +435,8 @@ pub fn tag_remove(
     let r = (f32::from(cx.theme().radius) - 2.0).max(4.0);
     div()
         .id(id.into())
-        .h(px(26.))
-        .px(px(9.))
+        .h(px(28.))
+        .px(px(10.))
         .flex()
         .items_center()
         .justify_center()
@@ -445,7 +445,7 @@ pub fn tag_remove(
         .border_color(border)
         .bg(bg)
         .cursor_pointer()
-        .text_size(px(12.))
+        .text_size(px(12.5))
         .text_color(fg)
         .hover(move |s| {
             s.bg(danger_bg)
@@ -480,8 +480,8 @@ pub fn danger_btn(
     let r = (f32::from(cx.theme().radius) - 2.0).max(4.0);
     div()
         .id(id.into())
-        .h(px(26.))
-        .px(px(8.))
+        .h(px(28.))
+        .px(px(10.))
         .flex()
         .items_center()
         .justify_center()
@@ -489,7 +489,7 @@ pub fn danger_btn(
         .border_1()
         .border_color(Hsla::transparent_black())
         .cursor_pointer()
-        .text_size(px(12.5))
+        .text_size(px(13.))
         .text_color(muted)
         .hover(move |s| {
             s.bg(danger_bg)
@@ -770,9 +770,9 @@ impl Settings {
             .flex()
             .flex_shrink_0()
             .items_center()
-            .gap(px(9.))
+            .gap(px(10.))
             .px(px(10.))
-            .py(px(7.))
+            .py(px(8.))
             .rounded(px((pal.radius - 2.0).max(4.0)))
             .cursor_pointer()
             .text_size(px(14.))
@@ -785,14 +785,14 @@ impl Settings {
                 d.bg(rgb(pal.nav_active_bg))
                     .font_weight(FontWeight::SEMIBOLD)
             })
-            .hover(move |d| d.bg(hover_bg))
+            .when(!active, move |d| d.hover(move |d| d.bg(hover_bg)))
             .when(active, |d| {
                 d.child(
                     div()
                         .absolute()
                         .left_0()
-                        .top(px(7.))
-                        .bottom(px(7.))
+                        .top(px(8.))
+                        .bottom(px(8.))
                         .w(px(3.))
                         .rounded(px(2.))
                         .bg(rgb(pal.accent)),
@@ -801,7 +801,7 @@ impl Settings {
             .child(
                 Icon::empty()
                     .data(icon)
-                    .size(px(17.))
+                    .size(px(18.))
                     .text_color(icon_color),
             )
             .child(div().flex_1().min_w_0().truncate().child(label.into()))
@@ -854,25 +854,36 @@ impl Settings {
             (rgb(pal.ok), "运行中", Some(CoreAction::Pause))
         };
         let hover_bg = rgb(pal.hover);
+        let border = if self.status.compatibility_error.is_none() && self.status.online {
+            cx.theme().primary.opacity(0.45)
+        } else {
+            cx.theme().border
+        };
+        let text_color = if self.status.compatibility_error.is_some() || self.status.paused {
+            cx.theme().muted_foreground
+        } else {
+            cx.theme().foreground
+        };
         let mut capsule = div()
             .id("core-status")
             .flex()
             .items_center()
-            .gap(px(6.))
-            .px(px(10.))
-            .py(px(5.))
+            .gap(px(7.))
+            .px(px(12.))
+            .py(px(6.))
             .rounded_full()
             .border_1()
-            .border_color(cx.theme().border)
+            .border_color(border)
             .bg(cx.theme().popover)
-            .text_size(px(12.5))
-            .text_color(cx.theme().foreground)
-            .child(div().size(px(6.5)).rounded_full().bg(dot))
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(text_color)
+            .child(div().size(px(7.)).rounded_full().bg(dot))
             .child(label);
         if let Some(action) = action {
             capsule = capsule
                 .cursor_pointer()
-                .hover(move |d| d.bg(hover_bg))
+                .hover(move |d| d.bg(hover_bg).border_color(rgb(pal.accent).opacity(0.6)))
                 .on_click(cx.listener(move |s, _, _, cx| {
                     match action {
                         CoreAction::Start => match spawn_core(&s.path) {
@@ -986,14 +997,17 @@ impl Render for Settings {
             .flex()
             .items_center()
             .justify_between()
+            .h(px(32.))
             .px(px(10.))
-            .py(px(6.))
             .rounded(px((pal.radius - 2.0).max(4.0)))
             .border_1()
             .border_color(cx.theme().border)
             .bg(rgb(pal.input))
             .cursor_pointer()
-            .hover(move |d| d.bg(rgb(pal.hover)))
+            .hover(move |d| {
+                d.bg(rgb(pal.hover))
+                    .border_color(rgb(pal.accent).opacity(0.5))
+            })
             .child(
                 row()
                     .gap_2()
@@ -1032,10 +1046,10 @@ impl Render for Settings {
                     .items_center()
                     .justify_between()
                     .px(px(10.))
-                    .py(px(5.))
+                    .py(px(6.))
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .text_size(px(12.))
+                    .text_size(px(12.5))
                     .text_color(cx.theme().muted_foreground)
                     .hover(move |d| d.bg(rgb(pal.hover)))
                     .child("扩展与集成")
@@ -1143,7 +1157,7 @@ impl Render for Settings {
             ));
         let nav = col()
             .gap_0()
-            .w(px(196.))
+            .w(px(204.))
             .flex_shrink_0()
             .bg(cx.theme().sidebar)
             .border_r_1()
@@ -1153,7 +1167,7 @@ impl Render for Settings {
                     .flex_shrink_0()
                     .px_3()
                     .pt_3()
-                    .pb_2()
+                    .pb(px(8.))
                     .child(search_trigger),
             )
             .child(nav_list)
@@ -1220,14 +1234,54 @@ impl Render for Settings {
             .or(self.status.compatibility_error.clone())
             .or(self.status.hotkey_error.clone());
         if let Some(error) = error {
+            let danger = cx.theme().danger;
+            let can_dismiss = invalid.is_none() && !self.error.is_empty();
+            let mut banner = row()
+                .items_start()
+                .gap_2()
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(cx.theme().radius)
+                .border_1()
+                .border_color(danger.opacity(0.35))
+                .bg(danger.opacity(0.10))
+                .text_size(px(13.))
+                .text_color(cx.theme().foreground)
+                .child(
+                    div()
+                        .mt(px(6.))
+                        .size(px(6.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(danger),
+                )
+                .child(div().flex_1().min_w_0().child(error));
+            if can_dismiss {
+                banner = banner.child(
+                    div()
+                        .id("error-dismiss")
+                        .flex_shrink_0()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_size(px(12.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .hover(move |d| d.bg(danger.opacity(0.16)).text_color(danger))
+                        .child("关闭")
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.error.clear();
+                            cx.notify();
+                        })),
+                );
+            }
             main = main.child(
                 div()
+                    .flex_shrink_0()
                     .px_6()
-                    .py_1()
-                    .text_size(px(12.5))
-                    .text_color(cx.theme().danger)
-                    .child(error),
-            )
+                    .pt_3()
+                    .child(div().max_w(px(960.)).mx_auto().child(banner)),
+            );
         }
         let toast_el = self.toast.as_ref().map(|toast| {
             let ms = toast.since.elapsed().as_millis() as f32;

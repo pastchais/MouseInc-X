@@ -212,15 +212,15 @@ impl Settings {
                         row()
                             .id(("result", i))
                             .h(px(ROW_HEIGHT))
-                            .px_3()
+                            .px(px(12.))
                             .gap_3()
-                            .rounded(px(6.))
+                            .rounded(px(7.))
                             .cursor_pointer()
                             .text_size(px(13.5))
                             .text_color(cx.theme().foreground)
                             .when(selected, |d| d.bg(cx.theme().sidebar_accent))
                             .when(!selected, |d| d.hover(move |d| d.bg(hover)))
-                            .child(Icon::empty().data(nav_svg(view)).size(px(17.)).text_color(
+                            .child(Icon::empty().data(nav_svg(view)).size(px(18.)).text_color(
                                 if selected {
                                     primary
                                 } else {
@@ -250,9 +250,9 @@ impl Settings {
         .h(px(count.min(8) as f32 * ROW_HEIGHT))
         .w_full();
         let dialog = card(cx)
-            .w(px(568.))
-            .p_3()
-            .gap_2()
+            .w(px(580.))
+            .p_4()
+            .gap_3()
             .bg(cx.theme().popover)
             .border_color(cx.theme().border)
             .on_mouse_down_out(cx.listener(|s, _, w, c| s.close_search(w, c)))
@@ -294,7 +294,7 @@ impl Settings {
             .absolute()
             .inset_0()
             .occlude()
-            .bg(rgba(0x090e164d))
+            .bg(rgba(0x070b1266))
             .flex()
             .justify_center()
             .items_start()

@@ -43,7 +43,7 @@ fn detail(cfg: &Config, id: ModuleId) -> String {
 
 fn list_row(cx: &App) -> Div {
     row()
-        .min_h(px(54.))
+        .min_h(px(50.))
         .px_4()
         .py_2()
         .gap_3()
@@ -126,11 +126,12 @@ fn status_badge(label: &'static str, issue: bool, cx: &App) -> Div {
         .items_center()
         .px_2()
         .py(px(3.))
-        .rounded(px(5.))
+        .rounded(px(6.))
         .border_1()
-        .border_color(color.opacity(0.24))
-        .bg(color.opacity(0.1))
-        .text_size(px(11.))
+        .border_color(color.opacity(0.32))
+        .bg(color.opacity(0.12))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(color)
         .child(label)
 }
@@ -155,7 +156,7 @@ impl Settings {
             .into_iter()
             .filter(|&id| module_enabled(&self.draft, id))
             .count();
-        let mut body = col().w_full().gap_3();
+        let mut body = col().w_full().gap_4();
         let alert = if self.status.compatibility_error.is_some() {
             Some(("核心版本不兼容，请更新常驻核心", cx.theme().danger))
         } else if !self.status.online {
@@ -170,14 +171,17 @@ impl Settings {
                 div()
                     .flex()
                     .items_center()
-                    .h(px(34.))
-                    .px_3()
+                    .gap_2()
+                    .h(px(38.))
+                    .px_4()
                     .rounded(cx.theme().radius)
                     .border_1()
-                    .border_color(color.opacity(0.35))
-                    .bg(color.opacity(0.08))
-                    .text_size(px(12.5))
+                    .border_color(color.opacity(0.38))
+                    .bg(color.opacity(0.10))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(color)
+                    .child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(color))
                     .child(text),
             );
         }
@@ -436,6 +440,8 @@ impl Settings {
                 } else {
                     if let Some((label, issue)) = self.module_exception(id) {
                         line = line.child(status_badge(label, issue, cx));
+                    } else if id == ModuleId::BongoCat && self.bongocat_failure.is_some() {
+                        line = line.child(status_badge("安装失败", true, cx));
                     }
                     line = line.child(module_switch(cx, id, on));
                     let settings = Button::new(SharedString::from(format!("edit-{id:?}")))

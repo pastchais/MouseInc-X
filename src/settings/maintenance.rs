@@ -160,6 +160,7 @@ pub struct Maintenance {
     downloading: bool,
     advanced: bool,
     restore: bool,
+    failed: bool,
     message: String,
     last_install: String,
     bundle: Option<Bundle>,
@@ -231,6 +232,7 @@ impl Maintenance {
         self.options = next;
         self.package = None;
         self.restore = false;
+        self.failed = false;
         self.message.clear();
         self.probes = None;
         self.check = Check::load(&self.options)?;
@@ -479,6 +481,7 @@ impl Settings {
                 let options = state.options.clone();
                 let release = state.check.release.clone();
                 state.working = true;
+                state.failed = false;
                 state.package = None;
                 state.message = if download {
                     String::new()
@@ -512,6 +515,7 @@ impl Settings {
                         let state = &mut s.maintenance;
                         state.working = false;
                         state.downloading = false;
+                        state.failed = false;
                         state.message.clear();
                         match result {
                             Ok((check, package)) => {
@@ -531,6 +535,7 @@ impl Settings {
                                     state.message = "已取消下载".into();
                                 } else {
                                     diagnostics::record(diagnostics::Event::UpdateFailed);
+                                    state.failed = true;
                                     state.message = format!("{e:#}");
                                 }
                             }
@@ -564,14 +569,15 @@ impl Settings {
     }
 
     pub fn update_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let danger_color = cx.theme().danger;
+        let border = cx.theme().border;
         let state = &self.maintenance;
         let opt = &state.options;
         let mut bar = row()
             .flex_wrap()
-            .child(heading(format!(
-                "软件更新 · v{}",
-                env!("CARGO_PKG_VERSION")
-            )))
+            .gap_2()
+            .child(heading("软件更新"))
+            .child(note(format!("当前 v{}", env!("CARGO_PKG_VERSION")), cx))
             .child(div().flex_1());
         if !state.working && !opt.offline {
             bar = bar.child(self.update_task(false, cx));
@@ -589,36 +595,196 @@ impl Settings {
                 Ok(())
             },
         ));
-        let mut panel = card(cx).gap_2().child(bar);
+        let mut panel = card(cx).gap_3().child(bar);
         if opt.offline {
             panel = panel.child(note("离线模式，所有更新检查已暂停", cx));
         }
-        for text in [&state.last_install, &state.message] {
-            if !text.is_empty() {
-                panel = panel.child(note(text.clone(), cx));
-            }
+        if !state.last_install.is_empty() {
+            panel = panel.child(note(state.last_install.clone(), cx));
+        }
+        if state.failed && !state.message.is_empty() {
+            let retry_download = state
+                .check
+                .release
+                .as_ref()
+                .and_then(|release| release.newer().ok())
+                .unwrap_or(false);
+            panel = panel.child(
+                row()
+                    .items_start()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(danger_color.opacity(0.35))
+                    .bg(danger_color.opacity(0.10))
+                    .child(
+                        div()
+                            .mt(px(6.))
+                            .size(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(danger_color),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(danger_color)
+                                    .child(if retry_download {
+                                        "下载失败"
+                                    } else {
+                                        "检查更新失败"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(cx.theme().foreground)
+                                    .child(state.message.clone()),
+                            ),
+                    )
+                    .child(self.update_task(retry_download, cx)),
+            );
+        } else if !state.message.is_empty() {
+            panel = panel.child(note(state.message.clone(), cx));
         }
         if let Some(error) = &state.check.error {
-            panel = panel.child(note(error.clone(), cx).text_color(cx.theme().danger));
+            panel = panel.child(
+                row()
+                    .items_start()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(danger_color.opacity(0.35))
+                    .bg(danger_color.opacity(0.10))
+                    .child(
+                        div()
+                            .mt(px(6.))
+                            .size(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(danger_color),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(danger_color)
+                                    .child("检查更新失败"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(cx.theme().foreground)
+                                    .child(error.clone()),
+                            ),
+                    )
+                    .when(!state.working && !opt.offline, |d| {
+                        d.child(self.update_task(false, cx))
+                    }),
+            );
         }
         if let Some(release) = &state.check.release {
             match release.newer() {
                 Ok(newer) => {
-                    let label = if newer {
-                        "发现新版本"
-                    } else {
-                        "已是最新版本"
-                    };
-                    panel = panel.child(format!(
-                        "{label} · {} · {}",
-                        release.tag_name,
-                        release.published_at.as_deref().unwrap_or("日期未知")
-                    ));
-                    if let Some(notes) = &release.body {
-                        panel = panel.child(note(notes.chars().take(3000).collect::<String>(), cx));
-                    }
+                    let accent = cx.theme().primary;
+                    let muted = cx.theme().muted_foreground;
+                    let tag_color = if newer { accent } else { muted };
+                    panel = panel.child(
+                        col()
+                            .gap_2()
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(heading(format!("最新版本 {}", release.tag_name)))
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(3.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(tag_color.opacity(0.32))
+                                            .bg(tag_color.opacity(0.12))
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(tag_color)
+                                            .child(if newer {
+                                                "可更新"
+                                            } else {
+                                                "已是最新"
+                                            }),
+                                    )
+                                    .child(note(
+                                        release
+                                            .published_at
+                                            .as_deref()
+                                            .unwrap_or("日期未知")
+                                            .to_owned(),
+                                        cx,
+                                    )),
+                            )
+                            .when_some(release.body.as_ref(), |d, notes| {
+                                let notes: String = notes.chars().take(3000).collect();
+                                let mut box_el = div()
+                                    .id("release-notes")
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .p_3()
+                                    .rounded(px(8.))
+                                    .bg(cx.theme().background)
+                                    .border_1()
+                                    .border_color(border)
+                                    .max_h(px(220.))
+                                    .overflow_y_scroll()
+                                    .text_size(px(13.))
+                                    .text_color(cx.theme().muted_foreground);
+                                for line in notes.lines() {
+                                    let trimmed = line.trim_end();
+                                    if trimmed.is_empty() {
+                                        box_el = box_el.child(div().h(px(4.)));
+                                        continue;
+                                    }
+                                    let heading = trimmed.starts_with('#');
+                                    let text = if let Some(rest) = trimmed.strip_prefix('#') {
+                                        rest.trim_start_matches('#').trim().to_owned()
+                                    } else if let Some(rest) = trimmed
+                                        .strip_prefix("- ")
+                                        .or_else(|| trimmed.strip_prefix("* "))
+                                    {
+                                        format!("· {rest}")
+                                    } else {
+                                        trimmed.to_owned()
+                                    };
+                                    let text = text.replace("**", "");
+                                    let line_el = if heading {
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().foreground)
+                                            .child(text)
+                                    } else {
+                                        div().child(text)
+                                    };
+                                    box_el = box_el.child(line_el);
+                                }
+                                d.child(box_el)
+                            }),
+                    );
                     if newer && !state.working && !opt.offline && state.package.is_none() {
-                        panel = panel.child(row().child(self.update_task(true, cx)));
+                        panel = panel.child(row().child(self.update_task(true, cx).primary()));
                     }
                 }
                 Err(e) => panel = panel.child(note(format!("版本格式错误 · {e}"), cx)),
@@ -632,9 +798,9 @@ impl Settings {
                 (progress.downloaded as f32 / progress.total as f32).clamp(0.0, 1.0)
             };
             let mut track = div()
-                .h(px(6.))
+                .h(px(8.))
                 .w_full()
-                .rounded(px(3.))
+                .rounded_full()
                 .bg(cx.theme().border)
                 .overflow_hidden();
             if fraction > 0.0 {
@@ -642,7 +808,7 @@ impl Settings {
                     div()
                         .h_full()
                         .w(relative(fraction.max(0.01)))
-                        .rounded(px(3.))
+                        .rounded_full()
                         .bg(cx.theme().primary),
                 );
             }
@@ -651,18 +817,38 @@ impl Settings {
                 detail.push_str(" · ");
                 detail.push_str(&progress.route_label);
             }
-            panel = panel.child(track).child(
-                row()
-                    .flex_wrap()
+            panel = panel.child(
+                col()
                     .gap_2()
-                    .child(detail)
-                    .child(div().flex_1())
-                    .child(note(progress_summary(progress), cx))
-                    .child(button(cx, "cancel-download", "取消", |s| {
-                        s.maintenance.cancel.store(true, Ordering::Relaxed);
-                        s.maintenance.message = "正在取消下载…".into();
-                        Ok(())
-                    })),
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(border)
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(detail),
+                            )
+                            .child(div().flex_1())
+                            .child(note(progress_summary(progress), cx)),
+                    )
+                    .child(track)
+                    .child(row().justify_end().child(button(
+                        cx,
+                        "cancel-download",
+                        "取消下载",
+                        |s| {
+                            s.maintenance.cancel.store(true, Ordering::Relaxed);
+                            s.maintenance.message = "正在取消下载…".into();
+                            Ok(())
+                        },
+                    ))),
             );
         }
         if let Some(package) = &state.package {
@@ -677,6 +863,7 @@ impl Settings {
                 ))
                 .child(
                     row()
+                        .gap_2()
                         .child(
                             button(cx, "apply-update", "确认安装并重启", |s| {
                                 s.confirm_update(false)
@@ -691,6 +878,7 @@ impl Settings {
         } else if install::backup_available() {
             panel = panel.child(
                 row()
+                    .gap_2()
                     .child(button(
                         cx,
                         "restore-update",
@@ -718,6 +906,9 @@ impl Settings {
         if !state.advanced {
             return panel;
         }
+        panel = panel
+            .child(div().h(px(1.)).bg(border))
+            .child(heading("更新选项"));
         let route_mode = opt.route_mode;
         let probing = state.probing;
         let probes = state.probes.clone();
