@@ -4,50 +4,50 @@ use config::{MAX_TRAY_PINS, TrayPin};
 fn detail(cfg: &Config, id: ModuleId) -> String {
     match id {
         ModuleId::PointerLocator => {
-            let p = &cfg.pointer;
-            match (p.fast_move_enabled, p.shake_enabled) {
-                (true, true) => "快甩或摇动定位".into(),
-                (true, false) => format!("快甩 {:.0}% 屏宽", p.fast_move_ratio * 100.),
-                (false, true) => "来回摇动定位".into(),
+            let pointer = &cfg.pointer;
+            match (pointer.fast_move_enabled, pointer.shake_enabled) {
+                (true, true) => "快甩或摇动".into(),
+                (true, false) => format!("快甩 {:.0}% 屏宽", pointer.fast_move_ratio * 100.),
+                (false, true) => "来回摇动".into(),
                 _ => "未配置触发方式".into(),
             }
         }
-        ModuleId::RadialMenu => {
-            format!("{} 呼出 · {} 页", cfg.radial.hotkey, cfg.radial.pages.len())
-        }
-        ModuleId::MouseGesture => {
-            let count = cfg.gesture.global_rules.len()
-                + cfg
-                    .gesture
-                    .app_groups
-                    .iter()
-                    .map(|g| g.rules.len())
-                    .sum::<usize>();
-            if count == 0 {
-                "按住触发键划动".into()
-            } else {
-                format!("{count} 条规则")
-            }
-        }
+        ModuleId::RadialMenu => cfg.radial.hotkey.clone(),
+        ModuleId::MouseGesture => gesture::trigger_label(&cfg.gesture),
         ModuleId::Hotkeys => format!("{} 条快捷键", cfg.hotkeys.rules.len()),
-        ModuleId::WheelEdge => "屏幕边缘滚动".into(),
-        ModuleId::HotCorner => format!("角落停留 {} 毫秒", cfg.hot_corner.dwell_ms),
-        ModuleId::WindowEnhance => "窗口拖动与缩放".into(),
-        ModuleId::ClipboardTools => format!("保留最近 {} 条", cfg.clipboard.max_items),
-        ModuleId::BongoCat => "官方桌面版集成".into(),
-        ModuleId::LiveEcho => "浮动键帽与鼠标提示".into(),
-        ModuleId::SuperDrag => "拖拽暂存文件、链接与文字".into(),
-        ModuleId::SelectionBar => "选中后复制或搜索".into(),
+        ModuleId::WheelEdge => {
+            let edges = &cfg.wheel_edge;
+            let count = [&edges.left, &edges.right, &edges.top, &edges.bottom]
+                .into_iter()
+                .filter(|edge| edge.valid)
+                .count();
+            format!("{count} 个边缘")
+        }
+        ModuleId::HotCorner => format!("停留 {} 毫秒", cfg.hot_corner.dwell_ms),
+        ModuleId::WindowEnhance => {
+            let options = &cfg.window_enhance;
+            let count = [
+                options.alt_drag,
+                options.alt_resize,
+                options.wheel_through,
+                options.wheel_natural,
+                options.snap.enabled,
+            ]
+            .into_iter()
+            .filter(|enabled| *enabled)
+            .count();
+            format!("{count} 项已启用")
+        }
+        ModuleId::ClipboardTools => format!("最近 {} 条", cfg.clipboard.max_items),
+        ModuleId::BongoCat => String::new(),
+        ModuleId::LiveEcho => format!("停留 {} 毫秒", cfg.live_echo.hold_ms),
+        ModuleId::SuperDrag => match cfg.drag_tools.edge {
+            crate::drag_tools::Edge::Left => "左侧停靠".into(),
+            crate::drag_tools::Edge::Right => "右侧停靠".into(),
+        },
+        ModuleId::SelectionBar if cfg.drag_tools.local_only => "仅复制".into(),
+        ModuleId::SelectionBar => "复制与搜索".into(),
     }
-}
-
-fn list_row(cx: &App) -> Div {
-    row()
-        .min_h(px(50.))
-        .px_4()
-        .py_2()
-        .gap_3()
-        .border_color(cx.theme().border)
 }
 
 fn module_enabled(cfg: &Config, id: ModuleId) -> bool {
@@ -57,8 +57,6 @@ fn module_enabled(cfg: &Config, id: ModuleId) -> bool {
     cfg.needs_listener(id)
 }
 
-// 首页只保留例外状态：常规的开启/关闭/离线由顶栏状态胶囊和首页顶部提示条统一表达，
-// 每行不再重复“已停用/全局/运行中”等冗余文字。
 fn module_exception(
     cfg: &Config,
     status: &Status,
@@ -83,11 +81,7 @@ fn module_exception(
         return (cfg.needs_listener(id) || cfg.modules.get(&id).copied().unwrap_or(false))
             .then_some(("核心需更新", true));
     }
-    let app_only = !cfg.modules[&id]
-        && cfg
-            .app_profiles
-            .values()
-            .any(|policy| policy.modules.get(&id) == Some(&true));
+    let app_only = !cfg.modules[&id] && cfg.needs_listener(id);
     if app_only {
         return Some(("仅按应用", false));
     }
@@ -147,87 +141,25 @@ impl Settings {
         )
     }
 
-    pub fn overview(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub fn overview_count(&self) -> String {
         let installed = ModuleId::AVAILABLE
             .into_iter()
             .filter(|&id| self.draft.installed(id))
             .count();
+        if self.managing {
+            return format!("已安装 {installed} / {}", ModuleId::AVAILABLE.len());
+        }
         let configured = ModuleId::AVAILABLE
             .into_iter()
             .filter(|&id| module_enabled(&self.draft, id))
             .count();
-        let mut body = col().w_full().gap_4();
-        let alert = if self.status.compatibility_error.is_some() {
-            Some(("核心版本不兼容，请更新常驻核心", cx.theme().danger))
-        } else if !self.status.online {
-            Some(("常驻核心未启动，设置仅保存在本机", cx.theme().warning))
-        } else if self.status.paused {
-            Some((
-                if self.status.fullscreen_paused && !self.status.manual_paused {
-                    "全屏自动暂停中，退出全屏后恢复"
-                } else {
-                    "常驻核心已暂停，恢复后功能生效"
-                },
-                cx.theme().warning,
-            ))
-        } else {
-            None
-        };
-        if let Some((text, color)) = alert {
-            body = body.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(38.))
-                    .px_4()
-                    .rounded(cx.theme().radius)
-                    .border_1()
-                    .border_color(color.opacity(0.38))
-                    .bg(color.opacity(0.10))
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color)
-                    .child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(color))
-                    .child(text),
-            );
-        }
-        let mut bar = row().gap_2();
-        if self.managing {
-            bar = bar.child(div().flex_1());
-        } else {
-            let mut filter = segment_group(cx);
-            for (only, title) in [
-                (false, format!("全部 {installed}")),
-                (true, format!("已配置 {configured}")),
-            ] {
-                filter = filter.child(
-                    segment_item(
-                        format!("filter-{only}"),
-                        title,
-                        self.enabled_only == only,
-                        cx,
-                    )
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.enabled_only = only;
-                        cx.notify();
-                    })),
-                );
-            }
-            bar = bar
-                .child(filter)
-                .child(div().flex_1())
-                .child(button(cx, "open-practice", "桌面练习", |s| {
-                    s.go(8);
-                    Ok(())
-                }))
-                .child(button(cx, "setup", "起始配置", |s| {
-                    s.open_setup()?;
-                    s.submit(Job::RefreshLegacy);
-                    Ok(())
-                }));
-        }
-        bar = bar.child(button(
+        format!("已启用 {configured} / {installed}")
+    }
+
+    pub fn overview(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let mut body = col().w_full().gap_5();
+        let mut bar = row().flex_wrap().gap_2();
+        let manage = button(
             cx,
             "manage",
             if self.managing {
@@ -235,14 +167,16 @@ impl Settings {
             } else {
                 "管理模块"
             },
-            |s| {
-                s.managing = !s.managing;
-                s.enabled_only = false;
-                s.removing = None;
+            |settings| {
+                settings.managing = !settings.managing;
+                settings.enabled_only = false;
+                settings.removing = None;
                 Ok(())
             },
-        ));
-        body = body.child(bar);
+        );
+        if !self.status.online && self.status.compatibility_error.is_none() {
+            body = body.child(note("常驻核心未启动，设置仅保存在本机", cx));
+        }
         if self.show_setup_completion && !self.managing {
             let mut completion = card(cx).child(heading("起始配置已保存"));
             let trials = crate::settings::setup::immediate_trials(&self.draft);
@@ -277,218 +211,269 @@ impl Settings {
             ));
             body = body.child(completion);
         }
-        if self.managing {
-            body = body.child(self.tray_pins(w, cx));
-        }
-        if self.enabled_only && configured == 0 {
-            return body.child(note("没有已配置的模块", cx));
-        }
-        let groups = [
-            (crate::modules::ProductGroup::MouseCore, "鼠标核心"),
-            (
-                crate::modules::ProductGroup::FeedbackIntegration,
-                "反馈集成",
-            ),
-            (crate::modules::ProductGroup::DesktopInteraction, "桌面交互"),
-            (crate::modules::ProductGroup::OptionalExtension, "可选扩展"),
-        ];
-        let mut list = col().w_full().gap_3();
-        for (product_group, label) in groups {
-            let ids: Vec<_> = ModuleId::AVAILABLE
-                .into_iter()
-                .filter(|&id| id.metadata().group == product_group)
-                .filter(|&id| self.managing || self.draft.installed(id) || id == ModuleId::BongoCat)
-                .filter(|&id| !self.enabled_only || module_enabled(&self.draft, id))
-                .collect();
-            if ids.is_empty() {
-                continue;
+        let visible = |id: &ModuleId| {
+            if self.enabled_only {
+                return module_enabled(&self.draft, *id);
             }
-            let mut group = card(cx).p_0().gap_0().overflow_hidden().child(
+            self.managing || self.draft.installed(*id) || *id == ModuleId::BongoCat
+        };
+        let (core, enhancements): (Vec<_>, Vec<_>) = ModuleId::AVAILABLE
+            .into_iter()
+            .filter(|id| !search::EXTENSION_NAV.contains(id))
+            .filter(visible)
+            .partition(|&id| {
+                self.managing || matches!(search::module_target(id), search::Target::Page(_))
+            });
+        let extensions: Vec<_> = search::EXTENSION_NAV.into_iter().filter(visible).collect();
+        let has_core = !core.is_empty() || !enhancements.is_empty();
+        if has_core {
+            bar = bar.child(heading("核心功能"));
+        }
+        if self.managing {
+            body = body
+                .child(row().justify_end().child(manage))
+                .child(self.tray_pins(w, cx));
+        } else {
+            let mut filter = segment_group(cx);
+            for (only, title) in [(false, "全部"), (true, "已启用")] {
+                filter = filter.child(
+                    segment_item(
+                        format!("filter-{only}"),
+                        title,
+                        self.enabled_only == only,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |settings, _, _, cx| {
+                        settings.enabled_only = only;
+                        cx.notify();
+                    })),
+                );
+            }
+            bar = bar
+                .child(filter)
+                .child(div().flex_1())
+                .child(link_btn(cx, "open-practice", "桌面练习", |settings| {
+                    settings.go(8);
+                    Ok(())
+                }))
+                .child(link_btn(cx, "setup", "起始配置", |settings| {
+                    settings.open_setup()?;
+                    settings.submit(Job::RefreshLegacy);
+                    Ok(())
+                }))
+                .child(manage);
+        }
+        if has_core {
+            let mut group = self.module_list(&core, cx);
+            if !enhancements.is_empty() {
+                group = group.child(self.enhancement_summary(&enhancements, !core.is_empty(), cx));
+            }
+            body = body.child(col().child(bar).child(group));
+        } else {
+            body = body.child(bar);
+            if extensions.is_empty() {
+                return body.child(note("没有已启用的模块", cx));
+            }
+        }
+        if !extensions.is_empty() {
+            let title =
                 row()
                     .justify_between()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(heading(label))
-                    .child(note(format!("{} 项", ids.len()), cx)),
-            );
-            for (position, id) in ids.into_iter().enumerate() {
-                let present = self.draft.installed(id);
-                let on = self.draft.modules[&id];
-                let description = if self.removing != Some(id) {
-                    detail(&self.draft, id)
-                } else if id == ModuleId::BongoCat {
-                    "确认移除本机集成？".into()
-                } else {
-                    "确认移除？参数会保留".into()
-                };
-                let name = row()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_3()
-                    .child(
-                        Icon::empty()
-                            .data(module_icon(id))
-                            .size(px(20.))
-                            .flex_shrink_0()
-                            .text_color(if module_enabled(&self.draft, id) {
-                                cx.theme().primary
-                            } else {
-                                cx.theme().muted_foreground
-                            }),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0()
-                            .child(heading(id.label()).text_size(px(14.)).truncate())
-                            .child(note(description, cx).truncate()),
-                    );
-                let mut line = list_row(cx).when(position > 0, |d| d.border_t_1());
-                if self.managing {
-                    line = line.child(name);
-                } else {
-                    let hover = cx.theme().primary;
-                    line = line.child(
-                        name.id(SharedString::from(format!("open-{id:?}")))
-                            .cursor_pointer()
-                            .hover(move |d| d.text_color(hover))
-                            .on_click(cx.listener(move |s, _, w, c| {
-                                s.jump(search::module_target(id), w, c)
-                            })),
-                    );
-                }
-                if self.removing == Some(id) {
-                    let confirm_label = if id == ModuleId::BongoCat {
-                        "确认移除 BongoCat 集成".to_owned()
-                    } else {
-                        format!("确认移除 {}", id.label())
-                    };
-                    line = line
-                        .child(button(
+                    .child(heading("扩展功能"))
+                    .when(!self.managing, |header| {
+                        header.child(link_btn(
                             cx,
-                            "cancel-remove",
-                            format!("取消移除 {}", id.label()),
-                            |s| {
-                                s.removing = None;
+                            "manage-extensions",
+                            "管理扩展",
+                            |settings| {
+                                settings.go(9);
                                 Ok(())
                             },
                         ))
-                        .child(danger_btn(cx, "remove-confirm", confirm_label, move |s| {
-                            s.draft.set_installed(id, false)?;
-                            if id == ModuleId::BongoCat {
-                                s.refresh_bongocat_status();
-                            }
-                            s.removing = None;
-                            if id == ModuleId::ClipboardTools {
-                                s.clipboard_items.clear();
-                            }
-                            s.clear_controls();
-                            Ok(())
-                        }));
-                } else if self.managing {
-                    line = if present {
-                        line.child(
-                            button(
-                                cx,
-                                format!("remove-{id:?}"),
-                                if id == ModuleId::BongoCat {
-                                    "移除集成"
-                                } else {
-                                    "移除"
-                                },
-                                move |s| {
-                                    s.removing = Some(id);
-                                    Ok(())
-                                },
-                            )
-                            .accessibility_label(format!("移除 {}", id.label())),
-                        )
-                    } else {
-                        line.child(
-                            button(
-                                cx,
-                                format!("install-{id:?}"),
-                                if id == ModuleId::BongoCat {
-                                    "添加集成"
-                                } else {
-                                    "添加"
-                                },
-                                move |s| {
-                                    s.draft.set_installed(id, true)?;
-                                    if id == ModuleId::BongoCat {
-                                        s.refresh_bongocat_status();
-                                    }
-                                    s.clear_controls();
-                                    if id == ModuleId::BongoCat {
-                                        s.toast("已添加 BongoCat 集成");
-                                    } else {
-                                        s.toast(format!("已添加 {}", id.label()));
-                                    }
-                                    Ok(())
-                                },
-                            )
-                            .accessibility_label(format!("添加 {}", id.label())),
-                        )
-                    };
-                } else if id == ModuleId::BongoCat && !present {
-                    line = line.child(
-                        button(cx, "add-bongocat-overview", "添加集成", |s| {
-                            s.draft.set_installed(ModuleId::BongoCat, true)?;
-                            s.refresh_bongocat_status();
-                            s.clear_controls();
-                            s.toast("已添加 BongoCat 集成");
-                            Ok(())
-                        })
-                        .accessibility_label("添加 BongoCat 桌宠集成"),
-                    );
-                } else {
-                    if let Some((label, issue)) = self.module_exception(id) {
-                        line = line.child(status_badge(label, issue, cx));
-                    } else if id == ModuleId::BongoCat && self.bongocat_failure.is_some() {
-                        line = line.child(status_badge("安装失败", true, cx));
-                    }
-                    line = line.child(module_switch(cx, id, on));
-                    let settings = Button::new(SharedString::from(format!("edit-{id:?}")))
-                        .compact()
-                        .ghost()
-                        .label("设置 ›")
-                        .accessibility_label(format!("打开 {} 设置", id.label()))
-                        .on_click(
-                            cx.listener(move |s, _, w, c| s.jump(search::module_target(id), w, c)),
-                        );
-                    let practice = match id {
-                        ModuleId::PointerLocator => Some((practice::Kind::Pointer, "全屏快甩校准")),
-                        ModuleId::RadialMenu => Some((practice::Kind::Radial, "全屏试手感")),
-                        ModuleId::WheelEdge => Some((practice::Kind::WheelEdge, "全屏边角实测")),
-                        ModuleId::HotCorner => Some((practice::Kind::HotCorner, "全屏边角实测")),
-                        ModuleId::WindowEnhance => Some((practice::Kind::Window, "练习拖动")),
-                        _ => None,
-                    };
-                    if let Some((kind, title)) = practice {
-                        line = line.child(link_btn(cx, format!("try-{id:?}"), title, move |s| {
-                            s.start_practice(kind)
-                        }));
-                    } else if id == ModuleId::MouseGesture {
-                        line = line.child(link_btn(cx, "try-gesture", "试画手势", |s| {
-                            s.go(4);
-                            s.choose_template(None);
-                            Ok(())
-                        }));
-                    }
-                    line = line.child(settings);
-                }
-                group = group.child(line);
-            }
-            list = list.child(group);
+                    });
+            body = body.child(col().child(title).child(self.module_list(&extensions, cx)));
         }
-        body = body.child(list);
         if self.managing {
             body = body.child(self.maintenance_modules(cx));
         }
         body
+    }
+
+    fn enhancement_summary(&self, modules: &[ModuleId], divider: bool, cx: &Context<Self>) -> Div {
+        let enabled = modules
+            .iter()
+            .filter(|&&id| module_enabled(&self.draft, id))
+            .count();
+        let problem = modules
+            .iter()
+            .filter_map(|&id| self.module_exception(id))
+            .find(|(_, issue)| *issue);
+        let hover = cx.theme().primary;
+        settings_row(cx)
+            .when(divider, |line| line.border_t_1())
+            .gap_4()
+            .child(
+                row()
+                    .id("overview-enhancements")
+                    .flex_1()
+                    .h(px(36.))
+                    .gap_3()
+                    .cursor_pointer()
+                    .hover(move |style| style.text_color(hover))
+                    .child(
+                        Icon::empty()
+                            .data(nav_svg(5))
+                            .size(px(19.))
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(PAGES[5])
+                    .child(div().flex_1())
+                    .child(note(format!("{enabled} 项已启用"), cx))
+                    .when_some(problem, |line, (label, issue)| {
+                        line.child(status_badge(label, issue, cx))
+                    })
+                    .on_click(cx.listener(|settings, _, window, cx| {
+                        settings.jump(search::Target::Page(5), window, cx)
+                    })),
+            )
+            .child(
+                Button::new("open-enhancements")
+                    .compact()
+                    .ghost()
+                    .icon(Icon::empty().data(icon!("M9 5l7 7-7 7")))
+                    .accessibility_label("打开效率增强设置")
+                    .on_click(cx.listener(|settings, _, window, cx| {
+                        settings.jump(search::Target::Page(5), window, cx)
+                    })),
+            )
+    }
+
+    pub(super) fn module_list(&self, ids: &[ModuleId], cx: &Context<Self>) -> Div {
+        let mut group = settings_group(cx);
+        for (position, &id) in ids.iter().enumerate() {
+            let present = self.draft.installed(id);
+            let removing = self.removing == Some(id);
+            let name = row()
+                .flex_1()
+                .min_w_0()
+                .gap_3()
+                .child(
+                    Icon::empty()
+                        .data(module_icon(id))
+                        .size(px(19.))
+                        .flex_shrink_0()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(div().flex_shrink_0().child(id.label()))
+                .child(div().flex_1())
+                .when(!removing && present, |name| {
+                    name.child(note(detail(&self.draft, id), cx).min_w_0().truncate())
+                });
+            let mut line = settings_row(cx)
+                .gap_4()
+                .when(position > 0, |line| line.border_t_1());
+            if !present || self.managing || removing {
+                line = line.child(name);
+            } else {
+                let hover = cx.theme().primary;
+                line = line.child(
+                    name.id(SharedString::from(format!("open-{id:?}")))
+                        .h(px(36.))
+                        .cursor_pointer()
+                        .hover(move |style| style.text_color(hover))
+                        .on_click(cx.listener(move |settings, _, window, cx| {
+                            settings.jump(search::module_target(id), window, cx)
+                        })),
+                );
+            }
+            if removing {
+                let prompt = if id == ModuleId::BongoCat {
+                    "确认移除本机集成？"
+                } else {
+                    "确认移除？参数会保留"
+                };
+                line = line
+                    .child(note(prompt, cx))
+                    .child(button(cx, "cancel-remove", "取消", |settings| {
+                        settings.removing = None;
+                        Ok(())
+                    }))
+                    .child(danger_btn(
+                        cx,
+                        "remove-confirm",
+                        "确认移除",
+                        move |settings| settings.set_module_installed(id, false),
+                    ));
+            } else if !present {
+                line = line.child(
+                    button(
+                        cx,
+                        format!("install-{id:?}"),
+                        if id == ModuleId::BongoCat {
+                            "添加集成"
+                        } else {
+                            "添加"
+                        },
+                        move |settings| settings.set_module_installed(id, true),
+                    )
+                    .accessibility_label(format!("添加 {}", id.label())),
+                );
+            } else {
+                if !self.managing {
+                    if let Some((label, issue)) = self.module_exception(id)
+                        && self.status.pause_label() != Some(label)
+                        && self.status.compatibility_error.is_none()
+                    {
+                        line = line.child(status_badge(label, issue, cx));
+                    } else if id == ModuleId::BongoCat && self.bongocat_failure.is_some() {
+                        line = line.child(status_badge("安装失败", true, cx));
+                    }
+                    let mut open = Button::new(SharedString::from(format!("edit-{id:?}")))
+                        .compact()
+                        .ghost()
+                        .accessibility_label(format!("打开 {} 设置", id.label()))
+                        .on_click(cx.listener(move |settings, _, window, cx| {
+                            settings.jump(search::module_target(id), window, cx)
+                        }));
+                    if self.view == 9 {
+                        open = open.label("设置");
+                    } else {
+                        open = open.icon(Icon::empty().data(icon!("M9 5l7 7-7 7")));
+                    }
+                    line = line
+                        .child(module_switch(cx, id, self.draft.modules[&id]))
+                        .child(open);
+                }
+                if self.managing || self.view == 9 {
+                    line = line.child(
+                        button(cx, format!("remove-{id:?}"), "移除", move |settings| {
+                            settings.removing = Some(id);
+                            Ok(())
+                        })
+                        .ghost()
+                        .accessibility_label(format!("移除 {}", id.label())),
+                    );
+                }
+            }
+            group = group.child(line);
+        }
+        group
+    }
+
+    fn set_module_installed(&mut self, id: ModuleId, installed: bool) -> Result<()> {
+        self.draft.set_installed(id, installed)?;
+        self.removing = None;
+        self.clear_controls();
+        if id == ModuleId::BongoCat {
+            self.refresh_bongocat_status();
+        }
+        if !installed && id == ModuleId::ClipboardTools {
+            self.clipboard_items.clear();
+        }
+        if installed {
+            self.toast(format!("已添加 {}", id.label()));
+        }
+        Ok(())
     }
 
     fn tray_pins(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -572,7 +557,7 @@ impl Settings {
 
     pub fn practice_page(&self, cx: &Context<Self>) -> Div {
         use practice::Kind::*;
-        let mut list = col().gap_0();
+        let mut list = settings_group(cx);
         let mut count = 0;
         for (kind, hint) in [
             (Pointer, "按平常速度移动，再快速甩动两次"),
@@ -588,7 +573,8 @@ impl Settings {
             }
             count += 1;
             list = list.child(
-                list_row(cx)
+                settings_row(cx)
+                    .when(count > 1, |line| line.border_t_1())
                     .child(
                         Icon::empty()
                             .data(module_icon(id))
@@ -603,6 +589,14 @@ impl Settings {
                             .child(heading(id.label()))
                             .child(note(hint, cx).truncate()),
                     )
+                    .when(id == ModuleId::MouseGesture, |line| {
+                        line.child(link_btn(cx, "try-gesture", "试画手势", |settings| {
+                            settings.go(4);
+                            settings.trial_app = None;
+                            settings.choose_template(None);
+                            Ok(())
+                        }))
+                    })
                     .child(practice_button(cx, kind)),
             );
         }

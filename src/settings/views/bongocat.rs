@@ -324,14 +324,8 @@ impl Settings {
         let busy = self.bongocat_busy();
         let status = bongocat_status_label(enabled, &self.bongocat);
 
-        let mut connection = card(cx)
-            .child(
-                row()
-                    .justify_between()
-                    .child(heading("BongoCat 官方桌面版"))
-                    .child(module_switch(cx, ModuleId::BongoCat, enabled)),
-            )
-            .child(note(status, cx));
+        let mut connection =
+            settings_group(cx).child(settings_row(cx).child("官方桌面版").child(note(status, cx)));
         if let Some(path) = path {
             connection = connection.child(
                 note(
@@ -341,11 +335,13 @@ impl Settings {
                     cx,
                 )
                 .min_w_0()
+                .px(px(18.))
+                .pb_3()
                 .truncate(),
             );
         }
 
-        connection = connection.child(
+        connection = col().gap_4().child(connection).child(
             row()
                 .flex_wrap()
                 .when(bongocat_can_open(enabled, path.is_some()), |d| {

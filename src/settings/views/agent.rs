@@ -7,42 +7,38 @@ impl Settings {
         let snippet = crate::mcp::mcp_config_snippet(&exe, &self.path);
         let snippet_copy = snippet.clone();
 
-        let status_card = card(cx)
-            .gap_3()
+        let status_card = settings_group(cx)
+            .child(settings_row(cx).child("MCP 服务器").child(toggle(
+                cx,
+                "agent-mcp",
+                ag.mcp_enabled,
+                |s, on| {
+                    s.draft.agent.mcp_enabled = on;
+                },
+            )))
             .child(
-                row()
-                    .items_center()
-                    .gap_2()
-                    .child(heading("MCP 服务器"))
-                    .child(kbd("严格后台保护", cx))
-                    .child(div().flex_1())
-                    .child(toggle(cx, "agent-mcp", ag.mcp_enabled, |s, on| {
-                        s.draft.agent.mcp_enabled = on;
-                    })),
-            )
-            .child(
-                row()
-                    .justify_between()
+                settings_row(cx)
+                    .border_t_1()
                     .child("后台调整窗口位置、大小、置顶与透明度")
                     .child(toggle(cx, "agent-win", ag.allow_window_control, |s, on| {
                         s.draft.agent.allow_window_control = on
                     })),
             )
             .child(
-                row()
-                    .justify_between()
+                settings_row(cx)
+                    .border_t_1()
                     .child("后台静默启动程序与命令")
                     .child(toggle(cx, "agent-launch", ag.allow_app_launch, |s, on| {
                         s.draft.agent.allow_app_launch = on;
                     })),
             );
 
-        let setup_card = card(cx)
-            .gap_2()
+        let setup_card = col()
             .child(
                 row()
                     .justify_between()
-                    .child(heading("一键接入 MCP 客户端与 Agent Skill"))
+                    .flex_wrap()
+                    .child(heading("客户端接入"))
                     .child(
                         row()
                             .child(
@@ -58,23 +54,18 @@ impl Settings {
                                         cx.notify();
                                     })),
                             )
-                            .child(button(
-                                cx,
-                                "export-skill",
-                                "导出 Agent Skill (SKILL.md)",
-                                |s| {
-                                    let out = crate::mcp::export_skill_file(&s.path)?;
-                                    s.toast(format!("已导出 Agent Skill · {}", out.display()));
-                                    let arg = format!("/select,\"{}\"", out.display());
-                                    let _ = crate::actions::launcher::shell(
-                                        "explorer.exe",
-                                        &arg,
-                                        "",
-                                        false,
-                                    );
-                                    Ok(())
-                                },
-                            )),
+                            .child(button(cx, "export-skill", "导出 Agent Skill", |s| {
+                                let out = crate::mcp::export_skill_file(&s.path)?;
+                                s.toast(format!("已导出 Agent Skill · {}", out.display()));
+                                let arg = format!("/select,\"{}\"", out.display());
+                                let _ = crate::actions::launcher::shell(
+                                    "explorer.exe",
+                                    &arg,
+                                    "",
+                                    false,
+                                );
+                                Ok(())
+                            })),
                     ),
             )
             .child(
@@ -86,7 +77,7 @@ impl Settings {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
+                    .bg(cx.theme().sidebar)
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_size(px(12.))
                     .child(snippet),
@@ -115,21 +106,20 @@ impl Settings {
             ),
             ("mouseinc_launch_background", "后台启动程序"),
         ];
-        let mut tool_card = card(cx).gap_2().child(heading("MCP 工具"));
-        for (name, desc) in tools {
+        let mut tool_card = settings_group(cx);
+        for (index, (name, desc)) in tools.into_iter().enumerate() {
             tool_card = tool_card.child(
-                row()
-                    .justify_between()
-                    .gap_3()
-                    .child(kbd(name, cx))
-                    .child(note(desc, cx)),
+                settings_row(cx)
+                    .when(index > 0, |line| line.border_t_1())
+                    .child(desc)
+                    .child(note(name, cx).font_family(cx.theme().mono_font_family.clone())),
             );
         }
 
         col()
-            .gap_3()
+            .gap(px(24.))
             .child(status_card)
             .child(setup_card)
-            .child(tool_card)
+            .child(section("MCP 工具", tool_card))
     }
 }

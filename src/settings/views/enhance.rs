@@ -49,54 +49,43 @@ fn volume_migration_keeps_custom_bindings() {
 
 impl Settings {
     pub fn enhance(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
-        if !search::page_available(&self.draft, 5, Some(self.enhance_tab)) {
-            let Some(first) = search::enhancement_modules().position(|id| self.draft.installed(id))
-            else {
-                return self.overview(win, cx);
-            };
-            self.select_enhancement(first);
+        if !search::page_available(&self.draft, 5, self.enhance_tab) {
+            self.go(5);
         }
-        let mut bar = row()
-            .flex_wrap()
-            .gap_4()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .pb_1();
-        for (i, id) in search::enhancement_modules().enumerate() {
-            if !self.draft.installed(id) {
-                continue;
-            }
-            let title = id.label();
-            let active = self.enhance_tab == i;
-            let primary = cx.theme().primary;
-            bar = bar.child(
-                div()
-                    .id(("etab", i))
-                    .pb_2()
-                    .px_1()
-                    .cursor_pointer()
-                    .text_size(px(13.5))
-                    .border_b_2()
-                    .border_color(if active {
-                        primary
-                    } else {
-                        Hsla::transparent_black()
-                    })
-                    .text_color(if active {
-                        cx.theme().foreground
-                    } else {
-                        cx.theme().muted_foreground
-                    })
-                    .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .child(title)
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.select_enhancement(i);
-                        cx.notify();
-                    })),
-            );
+        if let Some(tab) = self.enhance_tab {
+            return match tab {
+                0 => self.tab_hotkeys(win, cx),
+                1 => self.tab_wheel_edge(win, cx),
+                2 => self.tab_hot_corner(win, cx),
+                3 => self.tab_window_enhance(win, cx),
+                _ => self.tab_clipboard(win, cx),
+            };
+        }
+        let mut body = col().gap(px(24.));
+        let installed = |id: &ModuleId| self.draft.installed(*id);
+        let edges: Vec<_> = [ModuleId::WheelEdge, ModuleId::HotCorner]
+            .into_iter()
+            .filter(installed)
+            .collect();
+        let others: Vec<_> = [
+            ModuleId::WindowEnhance,
+            ModuleId::Hotkeys,
+            ModuleId::ClipboardTools,
+        ]
+        .into_iter()
+        .filter(installed)
+        .collect();
+        if !edges.is_empty() {
+            body = body.child(section("滚轮与屏幕边缘", self.module_list(&edges, cx)));
+        }
+        if self.draft.installed(ModuleId::WheelEdge) {
+            body = body.child(self.volume_controls(cx));
+        }
+        if !others.is_empty() {
+            body = body.child(section("窗口与快捷操作", self.module_list(&others, cx)));
         }
         if let Some(builtin) = self.legacy.clone() {
-            bar = bar.child(div().flex_1()).child(button(
+            body = body.child(row().child(button(
                 cx,
                 "import-enhance-legacy",
                 "导入旧版增强设置",
@@ -106,7 +95,7 @@ impl Settings {
                     s.draft.wheel_edge = suite.wheel_edge;
                     s.draft.hot_corner = suite.hot_corner;
                     s.draft.window_enhance = suite.window_enhance;
-                    s.clear_controls();
+                    s.open_review();
                     let mut summary = format!("已导入增强设置 · {} 条热键", suite.report.hotkeys);
                     if suite.report.unsupported_enhancements > 0 {
                         summary.push_str(&format!(
@@ -123,30 +112,15 @@ impl Settings {
                     s.toast(summary);
                     Ok(())
                 },
-            ));
+            )));
         }
-
-        let content = match self.enhance_tab {
-            0 => self.tab_hotkeys(win, cx),
-            1 => self.tab_wheel_edge(win, cx),
-            2 => self.tab_hot_corner(win, cx),
-            3 => self.tab_window_enhance(win, cx),
-            _ => self.tab_clipboard(win, cx),
-        };
-        col().gap_3().child(bar).child(content)
+        body
     }
 
     fn tab_hotkeys(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
-        let on = self.draft.modules[&ModuleId::Hotkeys];
-        let mut head = card(cx).gap_2().child(
-            row().justify_between().child(
-                row()
-                    .child(module_switch(cx, ModuleId::Hotkeys, on))
-                    .child(heading("全局热键")),
-            ),
-        );
+        let mut body = col().gap_3();
         if !self.status.hotkey_conflicts.is_empty() {
-            head = head.child(
+            body = body.child(
                 div()
                     .text_size(px(12.))
                     .text_color(cx.theme().danger)
@@ -162,6 +136,7 @@ impl Settings {
             self.enhance_item = rules.len() - 1;
         }
         let active = cx.theme().primary;
+        let hover = cx.theme().accent;
         let mut left = card(cx).flex_1().min_w_0().gap_2().child(
             row()
                 .justify_between()
@@ -195,9 +170,9 @@ impl Settings {
                 div()
                     .id(("hk-row", i))
                     .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(if sel { active } else { cx.theme().border })
+                    .rounded(px(7.))
+                    .when(sel, |line| line.bg(cx.theme().sidebar_accent))
+                    .when(!sel, |line| line.hover(move |style| style.bg(hover)))
                     .child(
                         row()
                             .justify_between()
@@ -291,10 +266,7 @@ impl Settings {
             right = right.child(note("点击左侧「+ 新增热键」开始配置", cx));
         }
 
-        col()
-            .gap_3()
-            .child(head)
-            .child(row().items_start().gap_3().child(left).child(right))
+        body.child(row().items_start().gap_3().child(left).child(right))
     }
 
     pub(super) fn volume_controls(&self, cx: &Context<Self>) -> Div {
@@ -332,7 +304,7 @@ impl Settings {
                 },
             ));
         }
-        let mut styles = segment_group(cx);
+        let mut styles = segment_group(cx).flex_wrap().min_w_0();
         for style in VolumeSoundStyle::ALL {
             styles = styles.child(segment(
                 cx,
@@ -345,49 +317,56 @@ impl Settings {
                 },
             ));
         }
-        let mut body = col()
-            .gap_2()
-            .child(row().flex_wrap().child(heading("音量调节")))
+        let mut group = settings_group(cx)
+            .child(settings_row(cx).flex_wrap().child("每格音量").child(steps))
             .child(
-                row()
+                settings_row(cx)
+                    .border_t_1()
                     .flex_wrap()
-                    .gap_3()
-                    .child(row().child(note("每格", cx)).child(steps))
-                    .child(row().child(note("显示方式", cx)).child(modes))
-                    .child(
-                        row()
-                            .child(toggle(cx, "vol-sound", volume.preview_sound, |s, v| {
-                                s.draft.wheel_edge.volume.preview_sound = v;
-                            }))
-                            .child("变化提示音"),
-                    )
-                    .child(button(cx, "volume-preview", "试听一次", |s| {
-                        let percent =
-                            crate::actions::volume::preview_once(&s.draft.wheel_edge.volume)?;
-                        s.toast(format!("默认输出音量 {percent}%"));
-                        Ok(())
-                    })),
+                    .child("显示方式")
+                    .child(modes),
+            )
+            .child(
+                settings_row(cx)
+                    .border_t_1()
+                    .child("音量提示音")
+                    .child(toggle(
+                        cx,
+                        "vol-sound",
+                        volume.preview_sound,
+                        |settings, enabled| {
+                            settings.draft.wheel_edge.volume.preview_sound = enabled;
+                        },
+                    )),
             );
         if volume.preview_sound {
-            body = body
-                .child(
-                    row()
+            let preview = button(cx, "volume-preview", "试听", |settings| {
+                let percent =
+                    crate::actions::volume::preview_once(&settings.draft.wheel_edge.volume)?;
+                settings.toast(format!("默认输出音量 {percent}%"));
+                Ok(())
+            })
+            .ghost()
+            .icon(Icon::empty().data(icon!("M6 4l13 8-13 8z")));
+            group = group.child(
+                settings_row(cx)
+                    .border_t_1()
+                    .flex_wrap()
+                    .child("提示音")
+                    .child(row().flex_wrap().min_w_0().child(preview).child(styles)),
+            );
+            if volume.sound_style == VolumeSoundStyle::Custom {
+                let label = volume
+                    .custom_sound_path
+                    .as_deref()
+                    .map(truncated_file_name)
+                    .unwrap_or_else(|| "未选择".into());
+                group = group.child(
+                    settings_row(cx)
+                        .border_t_1()
                         .flex_wrap()
-                        .gap_3()
-                        .child(note("提示音类型", cx))
-                        .child(styles),
-                )
-                .when(volume.sound_style == VolumeSoundStyle::Custom, |body| {
-                    let label = volume
-                        .custom_sound_path
-                        .as_deref()
-                        .map(truncated_file_name)
-                        .unwrap_or_else(|| "未选择".into());
-                    body.child(row().gap_2().child(note(label, cx)).child(button(
-                        cx,
-                        "volume-wav",
-                        "选择 WAV…",
-                        |s| {
+                        .child(note(label, cx).min_w_0().truncate())
+                        .child(button(cx, "volume-wav", "选择 WAV…", |settings| {
                             let Some(path) = choose_file(w!("WAV 音频\0*.wav\0\0"))? else {
                                 return Ok(());
                             };
@@ -397,36 +376,34 @@ impl Settings {
                                     .is_some_and(|ext| ext.eq_ignore_ascii_case("wav")),
                                 "请选择 WAV 音频文件"
                             );
-                            s.draft.wheel_edge.volume.custom_sound_path = Some(path);
-                            s.draft.wheel_edge.volume.sound_style = VolumeSoundStyle::Custom;
+                            settings.draft.wheel_edge.volume.custom_sound_path = Some(path);
                             Ok(())
-                        },
-                    )))
-                })
-                .child(
-                    row()
-                        .child(toggle(cx, "vol-mute-sound", volume.mute_sound, |s, v| {
-                            s.draft.wheel_edge.volume.mute_sound = v;
-                        }))
-                        .child("静音时播放提示音"),
+                        })),
                 );
+            }
+            group = group.child(
+                settings_row(cx)
+                    .border_t_1()
+                    .child("静音时提示")
+                    .child(toggle(
+                        cx,
+                        "vol-mute-sound",
+                        volume.mute_sound,
+                        |settings, enabled| {
+                            settings.draft.wheel_edge.volume.mute_sound = enabled;
+                        },
+                    )),
+            );
         }
-        body
+        section("音量反馈", group)
     }
 
     fn tab_wheel_edge(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
-        let on = self.draft.modules[&ModuleId::WheelEdge];
         let we = self.draft.wheel_edge.clone();
-        let head = card(cx).gap_2().child(
-            row()
+        let head = settings_group(cx).child(
+            settings_row(cx)
                 .flex_wrap()
-                .justify_between()
-                .child(
-                    row()
-                        .child(module_switch(cx, ModuleId::WheelEdge, on))
-                        .child(heading("屏幕边缘滚轮"))
-                        .child(practice_button(cx, practice::Kind::WheelEdge)),
-                )
+                .child(practice_button(cx, practice::Kind::WheelEdge))
                 .child(
                     row()
                         .child(note("边缘宽度 dp", cx))
@@ -447,37 +424,46 @@ impl Settings {
                 ),
         );
 
-        let head = head.child(self.volume_controls(cx)).child(
-            row()
-                .flex_wrap()
-                .gap_3()
-                .child(
-                    row()
-                        .child(toggle(cx, "we-app-volume", we.app_volume, |s, v| {
-                            s.draft.wheel_edge.app_volume = v;
-                        }))
-                        .child("Ctrl + 边缘滚轮调前台应用音量"),
-                )
-                .child(
-                    row()
-                        .child(toggle(
-                            cx,
-                            "we-brightness",
-                            we.monitor_brightness,
-                            |s, v| {
-                                s.draft.wheel_edge.monitor_brightness = v;
-                            },
-                        ))
-                        .child("Shift + 边缘滚轮调亮度"),
-                )
-                .child(
-                    row()
-                        .child(toggle(cx, "we-taskbar", we.taskbar_switch, |s, v| {
-                            s.draft.wheel_edge.taskbar_switch = v;
-                        }))
-                        .child("任务栏滚轮切换窗口"),
-                ),
-        );
+        let head = head
+            .child(
+                settings_row(cx)
+                    .border_t_1()
+                    .child("Ctrl + 边缘滚轮调前台应用音量")
+                    .child(toggle(
+                        cx,
+                        "we-app-volume",
+                        we.app_volume,
+                        |settings, enabled| {
+                            settings.draft.wheel_edge.app_volume = enabled;
+                        },
+                    )),
+            )
+            .child(
+                settings_row(cx)
+                    .border_t_1()
+                    .child("Shift + 边缘滚轮调亮度")
+                    .child(toggle(
+                        cx,
+                        "we-brightness",
+                        we.monitor_brightness,
+                        |settings, enabled| {
+                            settings.draft.wheel_edge.monitor_brightness = enabled;
+                        },
+                    )),
+            )
+            .child(
+                settings_row(cx)
+                    .border_t_1()
+                    .child("任务栏滚轮切换窗口")
+                    .child(toggle(
+                        cx,
+                        "we-taskbar",
+                        we.taskbar_switch,
+                        |settings, enabled| {
+                            settings.draft.wheel_edge.taskbar_switch = enabled;
+                        },
+                    )),
+            );
         let edges: [(&str, EdgeBinding); 4] = [
             ("左边缘", we.left),
             ("右边缘", we.right),
@@ -679,24 +665,18 @@ impl Settings {
         });
 
         col()
-            .gap_3()
+            .gap_5()
             .child(head)
             .child(row().items_start().gap_3().child(left).child(right))
+            .child(self.volume_controls(cx))
     }
 
     fn tab_hot_corner(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
-        let on = self.draft.modules[&ModuleId::HotCorner];
         let hc = self.draft.hot_corner.clone();
-        let head = card(cx).gap_2().child(
-            row()
+        let head = settings_group(cx).child(
+            settings_row(cx)
                 .flex_wrap()
-                .justify_between()
-                .child(
-                    row()
-                        .child(module_switch(cx, ModuleId::HotCorner, on))
-                        .child(heading("屏幕触发角"))
-                        .child(practice_button(cx, practice::Kind::HotCorner)),
-                )
+                .child(practice_button(cx, practice::Kind::HotCorner))
                 .child(
                     row()
                         .gap_2()
@@ -903,7 +883,6 @@ impl Settings {
     }
 
     fn tab_window_enhance(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
-        let on = self.draft.modules[&ModuleId::WindowEnhance];
         let we = self.draft.window_enhance.clone();
         let (excl_in, excl_val) = self.new_name("排除窗口增强进程，如 game.exe", win, cx);
         let mut excl_card =
@@ -946,51 +925,60 @@ impl Settings {
         }
 
         col()
-            .gap_3()
+            .gap_4()
+            .child(row().child(practice_button(cx, practice::Kind::Window)))
             .child(
-                card(cx).gap_3().child(
-                    row().justify_between().child(
-                        row()
-                            .child(module_switch(cx, ModuleId::WindowEnhance, on))
-                            .child(heading("窗口与滚轮增强"))
-                            .child(practice_button(cx, practice::Kind::Window)),
-                    ),
-                ),
-            )
-            .child(
-                card(cx)
-                    .gap_3()
+                settings_group(cx)
                     .child(
-                        row()
-                            .justify_between()
-                            .child(col().gap_0().child("Alt + 左键任意处拖动窗口"))
-                            .child(toggle(cx, "winenh-drag", we.alt_drag, |s, v| {
-                                s.draft.window_enhance.alt_drag = v;
-                            })),
+                        settings_row(cx)
+                            .child("Alt + 左键任意处拖动窗口")
+                            .child(toggle(
+                                cx,
+                                "winenh-drag",
+                                we.alt_drag,
+                                |settings, enabled| {
+                                    settings.draft.window_enhance.alt_drag = enabled
+                                },
+                            )),
                     )
                     .child(
-                        row()
-                            .justify_between()
-                            .child(col().gap_0().child("Alt + 右键任意处调整窗口大小"))
-                            .child(toggle(cx, "winenh-resize", we.alt_resize, |s, v| {
-                                s.draft.window_enhance.alt_resize = v;
-                            })),
+                        settings_row(cx)
+                            .border_t_1()
+                            .child("Alt + 右键任意处调整窗口大小")
+                            .child(toggle(
+                                cx,
+                                "winenh-resize",
+                                we.alt_resize,
+                                |settings, enabled| {
+                                    settings.draft.window_enhance.alt_resize = enabled
+                                },
+                            )),
                     )
                     .child(
-                        row()
-                            .justify_between()
-                            .child(col().gap_0().child("非激活窗口滚轮穿透"))
-                            .child(toggle(cx, "winenh-through", we.wheel_through, |s, v| {
-                                s.draft.window_enhance.wheel_through = v;
-                            })),
+                        settings_row(cx)
+                            .border_t_1()
+                            .child("非激活窗口滚轮穿透")
+                            .child(toggle(
+                                cx,
+                                "winenh-through",
+                                we.wheel_through,
+                                |settings, enabled| {
+                                    settings.draft.window_enhance.wheel_through = enabled
+                                },
+                            )),
                     )
                     .child(
-                        row()
-                            .justify_between()
-                            .child(col().gap_0().child("自然滚动方向（反转滚轮）"))
-                            .child(toggle(cx, "winenh-nat", we.wheel_natural, |s, v| {
-                                s.draft.window_enhance.wheel_natural = v;
-                            })),
+                        settings_row(cx)
+                            .border_t_1()
+                            .child("自然滚动方向（反转滚轮）")
+                            .child(toggle(
+                                cx,
+                                "winenh-nat",
+                                we.wheel_natural,
+                                |settings, enabled| {
+                                    settings.draft.window_enhance.wheel_natural = enabled
+                                },
+                            )),
                     ),
             )
             .child(self.snap_settings(win, cx))
@@ -998,40 +986,24 @@ impl Settings {
     }
 
     fn tab_clipboard(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
-        let on = self.draft.modules[&ModuleId::ClipboardTools];
         let running = self.status.online && self.status.running.contains(&ModuleId::ClipboardTools);
         let cb = self.draft.clipboard.clone();
         let (excl_in, excl_val) = self.new_name("隐私排除进程，如 KeePass.exe", win, cx);
 
-        let head = card(cx).gap_2().child(
-            row()
-                .flex_wrap()
-                .justify_between()
-                .child(
-                    row()
-                        .child(module_switch(cx, ModuleId::ClipboardTools, on))
-                        .child(heading("剪贴板历史"))
-                        .when(running, |d| {
-                            d.child(note(
-                                format!("监听中 · {} 条", self.clipboard_items.len()),
-                                cx,
-                            ))
-                        }),
-                )
-                .child(
-                    row()
-                        .child(button(cx, "clip-refresh", "刷新历史", |s| {
-                            ensure!(s.status.online, "常驻核心未运行");
-                            s.submit(Job::FetchClipboard);
-                            Ok(())
-                        }))
-                        .child(button(cx, "clip-clear", "清空历史", |s| {
-                            ensure!(s.status.online, "常驻核心未运行");
-                            s.submit(Job::ClearClipboard);
-                            Ok(())
-                        })),
-                ),
-        );
+        let head = row()
+            .flex_wrap()
+            .when(running, |line| line.child(note("监听中", cx)))
+            .child(div().flex_1())
+            .child(button(cx, "clip-refresh", "刷新历史", |s| {
+                ensure!(s.status.online, "常驻核心未运行");
+                s.submit(Job::FetchClipboard);
+                Ok(())
+            }))
+            .child(button(cx, "clip-clear", "清空历史", |s| {
+                ensure!(s.status.online, "常驻核心未运行");
+                s.submit(Job::ClearClipboard);
+                Ok(())
+            }));
         let mut settings_card = card(cx).gap_2().child(
             row()
                 .flex_wrap()

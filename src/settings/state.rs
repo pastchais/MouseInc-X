@@ -249,6 +249,7 @@ pub struct BongoCatDownload {
 pub struct Status {
     pub online: bool,
     pub version: String,
+    supports_custom_colors: bool,
     pub compatibility_error: Option<String>,
     module_switches: ModuleSwitches,
     pub paused: bool,
@@ -363,6 +364,7 @@ fn detect_bongocat_snapshot(cfg: &Config) -> BongoCatSnapshot {
 fn read_status(pipe: &mut Client) -> Result<Status> {
     let Reply::Status {
         version,
+        supports_custom_colors,
         paused,
         manual_paused,
         fullscreen_paused,
@@ -379,6 +381,7 @@ fn read_status(pipe: &mut Client) -> Result<Status> {
     Ok(Status {
         online: true,
         version,
+        supports_custom_colors,
         compatibility_error,
         module_switches,
         paused,
@@ -691,6 +694,10 @@ fn worker(
                     return Ok(Event::Status(status));
                 }
                 if let Job::Save(cfg) | Job::Preview(_, cfg, _) = &mut job {
+                    ensure!(
+                        status.supports_custom_colors || !cfg.has_custom_colors(),
+                        "旧版常驻核心不支持自定义颜色，请从托盘退出后启动新版 MouseInc-X"
+                    );
                     merge_switches(&baseline, cfg, &status.module_switches);
                 }
                 events.send(Event::Status(status))?;
@@ -732,6 +739,7 @@ pub struct RunningApp {
 }
 #[derive(Default)]
 pub struct Controls {
+    pub confirm_extension_delete: bool,
     pub template_names: HashMap<String, Entity<InputState>>,
     pub scan_apps: Option<Task<()>>,
     pub inputs: HashMap<&'static str, Entity<InputState>>,
@@ -772,16 +780,20 @@ pub struct Settings {
     pub gesture_template: Option<usize>,
     pub gesture_action: usize,
     pub gesture_tab: usize,
+    pub gesture_groups_open: bool,
+    pub gesture_triggers_open: bool,
+    pub radial_options_open: bool,
     pub gesture_drawing: bool,
     pub gesture_points: Vec<[f32; 2]>,
     pub trial_app: Option<String>,
     pub pending_global_pack: Option<schemes::Pack>,
     pub trial_details: bool,
-    pub enhance_tab: usize,
+    pub enhance_tab: Option<usize>,
     pub enhance_item: usize,
     pub enhance_slot: usize,
     pub enhance_action: usize,
     pub extension: usize,
+    pub extension_tab: usize,
     pub clipboard_items: Vec<String>,
     pub legacy_running: bool,
     pub legacy: Option<PathBuf>,
@@ -808,6 +820,7 @@ pub struct Settings {
     pub controls: Controls,
     pub font_fallbacks: FontFallbacks,
     pub extensions_nav_open: bool,
+    pub page_scroll: ScrollHandle,
     pub focus: FocusHandle,
     pub query: Option<SearchPalette>,
     pub advanced: bool,
@@ -924,17 +937,21 @@ impl Settings {
             gesture_rule: None,
             gesture_template: None,
             gesture_action: 0,
-            gesture_tab: 0,
+            gesture_tab: 1,
+            gesture_groups_open: false,
+            gesture_triggers_open: false,
+            radial_options_open: false,
             gesture_drawing: false,
             gesture_points: vec![],
             trial_app: None,
             pending_global_pack: None,
             trial_details: false,
-            enhance_tab: 0,
+            enhance_tab: None,
             enhance_item: 0,
             enhance_slot: 0,
             enhance_action: 0,
             extension: 0,
+            extension_tab: 0,
             clipboard_items: vec![],
             legacy_running: false,
             legacy: None,
@@ -954,7 +971,8 @@ impl Settings {
             action_advanced: false,
             controls: Controls::default(),
             font_fallbacks,
-            extensions_nav_open: true,
+            extensions_nav_open: false,
+            page_scroll: ScrollHandle::new(),
             focus,
             query: None,
             advanced: false,
@@ -1097,13 +1115,13 @@ impl Settings {
         self.gesture_scope = Some(0);
         self.gesture_rule = None;
         self.gesture_template = None;
-        self.gesture_tab = 0;
         self.gesture_action = 0;
         self.gesture_drawing = false;
         if self.trial_app.is_none() || !cfg.installed(ModuleId::MouseGesture) {
             self.gesture_points.clear();
             self.trial_app = None;
         }
+        self.gesture_tab = usize::from(self.trial_app.is_none());
         self.gesture_preview = None;
         self.recording_preview = false;
         self.draft = cfg;
@@ -1122,16 +1140,27 @@ impl Settings {
         self.refresh_bongocat_status();
     }
     pub fn go(&mut self, view: usize) {
-        if matches!(view, 0 | search::BONGOCAT) {
+        if matches!(view, 0 | 9 | search::BONGOCAT) {
             self.refresh_bongocat_status();
         }
         self.scheme = None;
         self.pending_global_pack = None;
-        self.reviewing = false;
         if self.view == 9 || view == 9 {
             self.enhance_action = 0;
         }
         self.view = view;
+        self.page_scroll.set_offset(Point::default());
+        if view == 5 {
+            self.enhance_tab = None;
+        }
+        if view == 9 {
+            self.extension_tab = 0;
+        }
+        if matches!(view, 7 | 9)
+            || search::module_on_page(view).is_some_and(|id| search::EXTENSION_NAV.contains(&id))
+        {
+            self.extensions_nav_open = true;
+        }
         if view == 6 {
             self.refresh_backups();
             self.storage_error = None;
@@ -1139,6 +1168,7 @@ impl Settings {
             self.submit(Job::InspectStorage);
         }
         if view == search::ABOUT {
+            self.maintenance.section = None;
             self.maintenance.refresh();
             self.update_available = update_release_available(&self.maintenance);
             self.poll = Instant::now();
@@ -1180,7 +1210,11 @@ impl Settings {
             .read()
     }
     pub fn select_enhancement(&mut self, tab: usize) {
-        self.enhance_tab = tab;
+        self.enhance_tab = Some(tab);
+        self.page_scroll.set_offset(Point::default());
+        if search::enhancement_module(tab) == Some(ModuleId::ClipboardTools) {
+            self.extensions_nav_open = true;
+        }
         self.enhance_item = 0;
         self.enhance_slot = 0;
         self.enhance_action = 0;
@@ -1207,10 +1241,11 @@ impl Settings {
         self.reviewing = true;
         self.due = None;
     }
-    pub fn toggle_extensions_nav(&mut self) {
-        self.extensions_nav_open = !self.extensions_nav_open;
-    }
     pub fn save_draft(&mut self) -> Result<()> {
+        if self.reviewing && self.view != 6 {
+            self.open_review();
+            return Ok(());
+        }
         if self.busy || !self.dirty() {
             return Ok(());
         }
@@ -1297,7 +1332,7 @@ impl Settings {
         });
         self.refresh_bongocat_status();
     }
-    fn sync_theme(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_theme(&mut self, cx: &mut Context<Self>) {
         if self.draft.theme != self.last_theme {
             self.last_theme = self.draft.theme.clone();
             apply_theme(&self.last_theme, cx);
@@ -1672,7 +1707,7 @@ impl Settings {
             self.submit(Job::Poll);
             if self.status.ready()
                 && self.view == 5
-                && self.enhance_tab == 4
+                && self.enhance_tab == Some(4)
                 && self.draft.installed(ModuleId::ClipboardTools)
             {
                 self.submit(Job::FetchClipboard);

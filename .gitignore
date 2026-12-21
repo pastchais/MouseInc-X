@@ -6,6 +6,7 @@
 *.dll
 *.res
 *.exe.sha256
+MouseInc-X.backups/
 
 # Local development and audit files
 /.serena/

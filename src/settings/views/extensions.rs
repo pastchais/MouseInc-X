@@ -68,15 +68,67 @@ impl CommonTemplate {
 
 impl Settings {
     pub fn select_extension(&mut self, index: usize) {
+        self.extension_tab = 2;
         self.extension = index;
         self.enhance_action = 0;
         self.clear_controls();
     }
 
     pub fn extensions(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
+        let mut tabs = row().gap_5().border_b_1().border_color(cx.theme().border);
+        for (tab, label) in ["已安装", "可用扩展", "自定义扩展"].into_iter().enumerate()
+        {
+            let selected = tab == self.extension_tab;
+            let primary = cx.theme().primary;
+            tabs = tabs.child(
+                div()
+                    .id(("extension-tab", tab))
+                    .pb_3()
+                    .border_b_2()
+                    .border_color(Hsla::transparent_black())
+                    .text_color(cx.theme().muted_foreground)
+                    .when(selected, |item| {
+                        item.border_color(primary)
+                            .text_color(primary)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .hover(move |style| style.text_color(primary))
+                    .cursor_pointer()
+                    .child(label)
+                    .on_click(cx.listener(move |settings, _, _, cx| {
+                        if settings.extension_tab != tab {
+                            settings.extension_tab = tab;
+                            settings.removing = None;
+                            settings.clear_controls();
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let body = col().gap_4().child(tabs);
+        if self.extension_tab == 2 {
+            return body.child(self.custom_extensions(win, cx));
+        }
+        let installed = self.extension_tab == 0;
+        let modules: Vec<_> = search::EXTENSION_NAV
+            .into_iter()
+            .filter(|&id| self.draft.installed(id) == installed)
+            .collect();
+        if modules.is_empty() {
+            let message = if installed {
+                "暂无已安装的扩展"
+            } else {
+                "所有扩展均已安装"
+            };
+            return body.child(note(message, cx));
+        }
+        body.child(self.module_list(&modules, cx))
+    }
+
+    fn custom_extensions(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
         let (name_field, name) = self.new_name("扩展名称", win, cx);
-        let mut body = col().child(
-            row().child(div().w(px(240.)).child(name_field)).child(
+        let mut body = col().gap_4().child(
+            row().child(name_field).child(
                 button(cx, "add-extension", "添加扩展", move |s| {
                     ensure!(!name.is_empty(), "先填写扩展名称");
                     ensure!(
@@ -103,49 +155,75 @@ impl Settings {
                 .primary(),
             ),
         );
-        let Some(current) = self.draft.extensions.get(self.extension).cloned() else {
+        if self.draft.extensions.is_empty() {
             return body;
-        };
-        let mut list = col().w(px(248.)).flex_shrink_0().gap_1();
-        for (index, ext) in self.draft.extensions.iter().enumerate() {
+        }
+        let index = self.extension.min(self.draft.extensions.len() - 1);
+        if index != self.extension {
+            self.select_extension(index);
+        }
+        let current = self.draft.extensions[index].clone();
+        let mut list = settings_group(cx)
+            .id("custom-extensions-list")
+            .max_h(px(184.))
+            .overflow_y_scroll();
+        for (index, extension) in self.draft.extensions.iter().enumerate() {
+            let active = index == self.extension;
+            let hover = cx.theme().accent;
             list = list.child(
-                row()
-                    .px_2()
-                    .py_2()
-                    .rounded(px(6.))
-                    .when(index == self.extension, |d| d.bg(cx.theme().sidebar_accent))
+                settings_row(cx)
+                    .flex_shrink_0()
+                    .when(index > 0, |line| line.border_t_1())
+                    .when(active, |line| line.bg(cx.theme().sidebar_accent))
                     .child(
-                        div()
+                        row()
+                            .id(("extension", index))
                             .flex_1()
                             .min_w_0()
+                            .h(px(36.))
+                            .gap_3()
                             .cursor_pointer()
-                            .id(("extension", index))
-                            .child(div().truncate().child(ext.name.clone()))
-                            .child(note(format!("{} 个动作", ext.actions.len()), cx))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.select_extension(index);
+                            .when(!active, |line| line.hover(move |style| style.bg(hover)))
+                            .child(
+                                Icon::empty()
+                                    .data(nav_svg(9))
+                                    .size(px(18.))
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(extension.name.clone()),
+                            )
+                            .child(note(format!("{} 个动作", extension.actions.len()), cx))
+                            .on_click(cx.listener(move |settings, _, _, cx| {
+                                settings.select_extension(index);
                                 cx.notify();
                             })),
                     )
                     .child(
                         Switch::new(SharedString::from(format!("toggle-ext-{index}")))
-                            .checked(ext.enabled)
-                            .on_change(cx.listener(move |s, enabled, _, cx| {
-                                if s.busy {
+                            .accessibility_label(format!("启用 {}", extension.name))
+                            .checked(extension.enabled)
+                            .on_change(cx.listener(move |settings, enabled, _, cx| {
+                                if settings.busy {
                                     return;
                                 }
-                                if *enabled && s.draft.extensions[index].actions.is_empty() {
-                                    s.error = "请先添加动作".into();
+                                let target = &mut settings.draft.extensions[index];
+                                if *enabled && target.actions.is_empty() {
+                                    settings.error = "请先添加动作".into();
                                 } else {
-                                    s.draft.extensions[index].enabled = *enabled;
-                                    s.changed();
+                                    target.enabled = *enabled;
+                                    settings.changed();
                                 }
                                 cx.notify();
                             })),
                     ),
             );
         }
-        let i = self.extension;
+        body = body.child(list);
         let mut templates = row().flex_wrap().gap_1().child(note("常用模板", cx));
         for template in CommonTemplate::ALL {
             templates = templates.child(button(
@@ -153,7 +231,7 @@ impl Settings {
                 format!("ext-template-{}", template.id()),
                 template.label(),
                 move |s| {
-                    let actions = &mut s.draft.extensions[i].actions;
+                    let actions = &mut s.draft.extensions[index].actions;
                     actions.push(template.action());
                     s.enhance_action = actions.len() - 1;
                     s.clear_controls();
@@ -161,36 +239,53 @@ impl Settings {
                 },
             ));
         }
+        let mut header = row().child(heading("编辑扩展")).child(div().flex_1());
+        if self.controls.confirm_extension_delete {
+            header = header
+                .child(button(cx, "cancel-extension-delete", "取消", |settings| {
+                    settings.controls.confirm_extension_delete = false;
+                    Ok(())
+                }))
+                .child(danger_btn(
+                    cx,
+                    "confirm-extension-delete",
+                    "确认删除扩展",
+                    move |settings| {
+                        settings.draft.extensions.remove(index);
+                        settings.select_extension(
+                            index.min(settings.draft.extensions.len().saturating_sub(1)),
+                        );
+                        Ok(())
+                    },
+                ));
+        } else {
+            header = header.child(danger_btn(
+                cx,
+                "remove-extension",
+                "删除扩展",
+                |settings| {
+                    settings.controls.confirm_extension_delete = true;
+                    Ok(())
+                },
+            ));
+        }
         let edit = card(cx)
-            .flex_1()
-            .child(
-                row()
-                    .justify_between()
-                    .child(heading("编辑扩展"))
-                    .child(danger_btn(
-                        cx,
-                        "remove-extension",
-                        "删除扩展",
-                        move |s| {
-                            s.draft.extensions.remove(i);
-                            s.select_extension(i.min(s.draft.extensions.len().saturating_sub(1)));
-                            Ok(())
-                        },
-                    )),
-            )
+            .child(header)
             .child(self.input(
                 "修改扩展名称",
                 current.name,
                 win,
                 cx,
-                move |s, value| s.draft.extensions[i].name = value,
+                move |settings, value| settings.draft.extensions[index].name = value,
             ))
             .child(templates);
-        let editor = self.append_action_list_editor(edit, current.actions, win, cx, move |s| {
-            &mut s.draft.extensions[i].actions
-        });
-        body = body.child(row().gap_4().items_start().child(list).child(editor));
-        body
+        body.child(self.append_action_list_editor(
+            edit,
+            current.actions,
+            win,
+            cx,
+            move |settings| &mut settings.draft.extensions[index].actions,
+        ))
     }
 }
 

@@ -149,20 +149,25 @@ fn stage_label(stage: DownloadStage) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MaintenanceSection {
+    Updates,
+    Diagnostics,
+    Rollback,
+}
+
 #[derive(Default)]
 pub struct Maintenance {
     pub options: Options,
     pub logs: LogOptions,
     pub restart: bool,
-    check: Check,
+    pub(super) check: Check,
+    pub(super) section: Option<MaintenanceSection>,
+    pub(super) working: bool,
     package: Option<Package>,
-    working: bool,
     downloading: bool,
-    advanced: bool,
-    restore: bool,
-    failed: bool,
-    message: String,
-    last_install: String,
+    error: Option<String>,
+    install_error: Option<String>,
     bundle: Option<Bundle>,
     progress: Arc<Mutex<DownloadProgress>>,
     progress_snapshot: DownloadProgress,
@@ -176,13 +181,24 @@ impl Maintenance {
         crate::update::install::cleanup_helper();
         let mut state = Self::default();
         if let Err(e) = state.load() {
-            state.message = format!("维护设置读取失败 · {e:#}");
+            state.error = Some(format!("维护设置读取失败 · {e:#}"));
         }
         state
     }
 
     pub fn is_downloading(&self) -> bool {
         self.downloading
+    }
+
+    pub(super) fn can_restore(&self) -> bool {
+        self.options.installed
+            && self.package.is_none()
+            && !self.working
+            && install::backup_available()
+    }
+
+    pub(super) fn update_error(&self) -> Option<&str> {
+        self.error.as_deref().or(self.check.error.as_deref())
     }
 
     pub fn sync_download_progress(&mut self) -> bool {
@@ -202,7 +218,9 @@ impl Maintenance {
         self.logs = diagnostics::load("logging.json")?;
         self.options = diagnostics::load("updates.json")?;
         self.check = Check::load(&self.options)?;
-        self.last_install = diagnostics::load("install.json")?;
+        let result: String = diagnostics::load("install.json")?;
+        self.install_error = (!result.is_empty() && result != "程序替换完成").then_some(result);
+        self.error = None;
         Ok(())
     }
 
@@ -212,8 +230,9 @@ impl Maintenance {
         }
         self.package = None;
         self.probes = None;
+        self.section = None;
         if let Err(e) = self.load() {
-            self.message = format!("维护设置读取失败 · {e:#}");
+            self.error = Some(format!("维护设置读取失败 · {e:#}"));
         }
     }
 
@@ -225,10 +244,11 @@ impl Maintenance {
             Ok(check) if check.time != self.check.time => {
                 self.package = None;
                 self.check = check;
+                self.error = None;
                 true
             }
             Err(e) => {
-                self.message = format!("{e:#}");
+                self.error = Some(format!("{e:#}"));
                 true
             }
             _ => false,
@@ -242,9 +262,7 @@ impl Maintenance {
         next.save()?;
         self.options = next;
         self.package = None;
-        self.restore = false;
-        self.failed = false;
-        self.message.clear();
+        self.error = None;
         self.probes = None;
         self.check = Check::load(&self.options)?;
         Ok(())
@@ -263,11 +281,9 @@ impl Maintenance {
 impl Settings {
     pub fn log_panel(&self, cx: &Context<Self>) -> Div {
         let opt = &self.maintenance.logs;
-        let mut panel = card(cx).gap_2().child(
+        let mut panel = col().gap_2().child(
             row()
                 .flex_wrap()
-                .child(heading("日志诊断"))
-                .child(div().flex_1())
                 .child(button(
                     cx,
                     "logging",
@@ -380,12 +396,13 @@ impl Settings {
     }
 
     pub fn maintenance_modules(&self, cx: &Context<Self>) -> Div {
-        let mut panel = card(cx).child(heading("本机维护工具"));
+        let mut panel = settings_group(cx);
         for (update, label, on) in [
             (true, "自动更新", self.maintenance.options.installed),
-            (false, "日志诊断", self.maintenance.logs.installed),
+            (false, "日志与诊断", self.maintenance.logs.installed),
         ] {
-            panel = panel.child(row().justify_between().child(label).child(button(
+            let line = settings_row(cx).when(!update, |line| line.border_t_1());
+            panel = panel.child(line.child(label).child(button(
                 cx,
                 format!("maintenance-{update}"),
                 if on { "移除" } else { "添加" },
@@ -406,7 +423,7 @@ impl Settings {
                 },
             )));
         }
-        panel
+        section("本机维护工具", panel)
     }
 
     fn probe_button(&self, cx: &Context<Self>) -> Button {
@@ -476,11 +493,14 @@ impl Settings {
         )
     }
 
-    fn update_task(&self, download: bool, cx: &Context<Self>) -> Button {
+    pub(super) fn update_task(&self, download: bool, cx: &Context<Self>) -> Button {
         Button::new(if download { "download" } else { "check" })
             .compact()
+            .disabled(self.maintenance.working || self.maintenance.options.offline)
             .label(if download {
                 "下载并校验"
+            } else if self.maintenance.working && !self.maintenance.downloading {
+                "正在检查…"
             } else {
                 "检查更新"
             })
@@ -492,16 +512,14 @@ impl Settings {
                 let options = state.options.clone();
                 let release = state.check.release.clone();
                 state.working = true;
-                state.failed = false;
+                state.error = None;
                 state.package = None;
-                state.message = if download {
-                    String::new()
-                } else {
-                    "正在检查版本…".into()
-                };
+                state.cancel.store(false, Ordering::Relaxed);
+                if state.section == Some(MaintenanceSection::Rollback) {
+                    state.section = None;
+                }
                 if download {
                     state.downloading = true;
-                    state.cancel.store(false, Ordering::Relaxed);
                     *state.progress.lock().unwrap_or_else(|e| e.into_inner()) =
                         DownloadProgress::default();
                     state.progress_snapshot = DownloadProgress::default();
@@ -526,8 +544,6 @@ impl Settings {
                         let state = &mut s.maintenance;
                         state.working = false;
                         state.downloading = false;
-                        state.failed = false;
-                        state.message.clear();
                         match result {
                             Ok((check, package)) => {
                                 if let Some(check) = check {
@@ -543,11 +559,10 @@ impl Settings {
                             }
                             Err(e) => {
                                 if state.cancel.load(Ordering::Relaxed) {
-                                    state.message = "已取消下载".into();
+                                    s.toast("已取消下载");
                                 } else {
                                     diagnostics::record(diagnostics::Event::UpdateFailed);
-                                    state.failed = true;
-                                    state.message = format!("{e:#}");
+                                    state.error = Some(format!("{e:#}"));
                                 }
                             }
                         }
@@ -559,11 +574,15 @@ impl Settings {
             }))
     }
 
-    fn confirm_update(&mut self, restore: bool) -> Result<()> {
+    pub(super) fn confirm_update(&mut self, restore: bool) -> Result<()> {
         ensure!(!self.dirty() && !self.preview, "请等待当前更改保存完成");
         let state = &mut self.maintenance;
         ensure!(!state.working, "请等待后台任务完成");
         let package = if restore {
+            ensure!(
+                !self.draft.has_custom_colors(),
+                "回退前请先恢复主题默认颜色"
+            );
             None
         } else {
             Some(
@@ -579,227 +598,20 @@ impl Settings {
         Ok(())
     }
 
-    pub fn update_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
-        let danger_color = cx.theme().danger;
-        let border = cx.theme().border;
+    pub(super) fn update_activity(&self, mut panel: Div, newer: bool, cx: &Context<Self>) -> Div {
         let state = &self.maintenance;
-        let opt = &state.options;
-        let mut bar = row()
-            .flex_wrap()
-            .gap_2()
-            .child(heading("软件更新"))
-            .child(note(format!("当前 v{}", env!("CARGO_PKG_VERSION")), cx))
-            .child(div().flex_1());
-        if !state.working && !opt.offline {
-            bar = bar.child(self.update_task(false, cx));
+        let border = cx.theme().border;
+        let danger = cx.theme().danger;
+        if let Some(error) = &state.install_error {
+            panel = panel.child(div().text_color(danger).child(error.clone()));
         }
-        bar = bar.child(button(
-            cx,
-            "update-options",
-            if state.advanced {
-                "收起选项"
-            } else {
-                "更新选项"
-            },
-            |s| {
-                s.maintenance.advanced = !s.maintenance.advanced;
-                Ok(())
-            },
-        ));
-        let mut panel = card(cx).gap_3().child(bar);
-        if opt.offline {
-            panel = panel.child(note("离线模式，所有更新检查已暂停", cx));
+        if !state.working
+            && let Some(error) = state.update_error()
+        {
+            panel = panel.child(div().text_color(danger).child(error.to_owned()));
         }
-        if !state.last_install.is_empty() {
-            panel = panel.child(note(state.last_install.clone(), cx));
-        }
-        if state.failed && !state.message.is_empty() {
-            let retry_download = state
-                .check
-                .release
-                .as_ref()
-                .and_then(|release| release.newer().ok())
-                .unwrap_or(false);
-            panel = panel.child(
-                row()
-                    .items_start()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(danger_color.opacity(0.35))
-                    .bg(danger_color.opacity(0.10))
-                    .child(
-                        div()
-                            .mt(px(6.))
-                            .size(px(6.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(danger_color),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(danger_color)
-                                    .child(if retry_download {
-                                        "下载失败"
-                                    } else {
-                                        "检查更新失败"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(cx.theme().foreground)
-                                    .child(state.message.clone()),
-                            ),
-                    )
-                    .child(self.update_task(retry_download, cx)),
-            );
-        } else if !state.message.is_empty() {
-            panel = panel.child(note(state.message.clone(), cx));
-        }
-        if let Some(error) = &state.check.error {
-            panel = panel.child(
-                row()
-                    .items_start()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(danger_color.opacity(0.35))
-                    .bg(danger_color.opacity(0.10))
-                    .child(
-                        div()
-                            .mt(px(6.))
-                            .size(px(6.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(danger_color),
-                    )
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(danger_color)
-                                    .child("检查更新失败"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(cx.theme().foreground)
-                                    .child(error.clone()),
-                            ),
-                    )
-                    .when(!state.working && !opt.offline, |d| {
-                        d.child(self.update_task(false, cx))
-                    }),
-            );
-        }
-        if let Some(release) = &state.check.release {
-            match release.newer() {
-                Ok(newer) => {
-                    let accent = cx.theme().primary;
-                    let muted = cx.theme().muted_foreground;
-                    let tag_color = if newer { accent } else { muted };
-                    panel = panel.child(
-                        col()
-                            .gap_2()
-                            .child(
-                                row()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .child(heading(format!("最新版本 {}", release.tag_name)))
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py(px(3.))
-                                            .rounded(px(6.))
-                                            .border_1()
-                                            .border_color(tag_color.opacity(0.32))
-                                            .bg(tag_color.opacity(0.12))
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(tag_color)
-                                            .child(if newer {
-                                                "可更新"
-                                            } else {
-                                                "已是最新"
-                                            }),
-                                    )
-                                    .child(note(
-                                        release
-                                            .published_at
-                                            .as_deref()
-                                            .unwrap_or("日期未知")
-                                            .to_owned(),
-                                        cx,
-                                    )),
-                            )
-                            .when_some(release.body.as_ref(), |d, notes| {
-                                let notes: String = notes.chars().take(3000).collect();
-                                let mut box_el = div()
-                                    .id("release-notes")
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
-                                    .p_3()
-                                    .rounded(px(8.))
-                                    .bg(cx.theme().background)
-                                    .border_1()
-                                    .border_color(border)
-                                    .max_h(px(220.))
-                                    .overflow_y_scroll()
-                                    .text_size(px(13.))
-                                    .text_color(cx.theme().muted_foreground);
-                                for line in notes.lines() {
-                                    let trimmed = line.trim_end();
-                                    if trimmed.is_empty() {
-                                        box_el = box_el.child(div().h(px(4.)));
-                                        continue;
-                                    }
-                                    let heading = trimmed.starts_with('#');
-                                    let text = if let Some(rest) = trimmed.strip_prefix('#') {
-                                        rest.trim_start_matches('#').trim().to_owned()
-                                    } else if let Some(rest) = trimmed
-                                        .strip_prefix("- ")
-                                        .or_else(|| trimmed.strip_prefix("* "))
-                                    {
-                                        format!("· {rest}")
-                                    } else {
-                                        trimmed.to_owned()
-                                    };
-                                    let text = text.replace("**", "");
-                                    let line_el = if heading {
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(cx.theme().foreground)
-                                            .child(text)
-                                    } else {
-                                        div().child(text)
-                                    };
-                                    box_el = box_el.child(line_el);
-                                }
-                                d.child(box_el)
-                            }),
-                    );
-                    if newer && !state.working && !opt.offline && state.package.is_none() {
-                        panel = panel.child(row().child(self.update_task(true, cx).primary()));
-                    }
-                }
-                Err(e) => panel = panel.child(note(format!("版本格式错误 · {e}"), cx)),
-            }
+        if newer && !state.working && !state.options.offline && state.package.is_none() {
+            panel = panel.child(row().child(self.update_task(true, cx).primary()));
         }
         if state.downloading {
             let progress = &state.progress_snapshot;
@@ -853,10 +665,13 @@ impl Settings {
                     .child(row().justify_end().child(button(
                         cx,
                         "cancel-download",
-                        "取消下载",
+                        if state.cancel.load(Ordering::Relaxed) {
+                            "正在取消…"
+                        } else {
+                            "取消下载"
+                        },
                         |s| {
                             s.maintenance.cancel.store(true, Ordering::Relaxed);
-                            s.maintenance.message = "正在取消下载…".into();
                             Ok(())
                         },
                     ))),
@@ -886,40 +701,14 @@ impl Settings {
                             Ok(())
                         })),
                 );
-        } else if install::backup_available() {
-            panel = panel.child(
-                row()
-                    .gap_2()
-                    .child(button(
-                        cx,
-                        "restore-update",
-                        if state.restore {
-                            "确认恢复并重启"
-                        } else {
-                            "恢复上一版本"
-                        },
-                        |s| {
-                            if s.maintenance.restore {
-                                return s.confirm_update(true);
-                            }
-                            s.maintenance.restore = true;
-                            Ok(())
-                        },
-                    ))
-                    .when(state.restore, |r| {
-                        r.child(button(cx, "cancel-restore", "取消", |s| {
-                            s.maintenance.restore = false;
-                            Ok(())
-                        }))
-                    }),
-            );
         }
-        if !state.advanced {
-            return panel;
-        }
-        panel = panel
-            .child(div().h(px(1.)).bg(border))
-            .child(heading("更新选项"));
+        panel
+    }
+
+    pub(super) fn update_options(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let mut panel = col().gap_3();
+        let state = &self.maintenance;
+        let opt = &state.options;
         let route_mode = opt.route_mode;
         let probing = state.probing;
         let probes = state.probes.clone();

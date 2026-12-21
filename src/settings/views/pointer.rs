@@ -1,5 +1,66 @@
 use super::*;
+use crate::pointer::overlay::{halo_radius, spotlight_radius};
 use config::{PointerSensitivityPreset, Style};
+
+fn effect_preview(
+    pointer: &config::PointerConfig,
+    palette: BrandPalette,
+    cx: &Context<Settings>,
+) -> Div {
+    let [red, green, blue, _] = palette.pointer_halo(pointer);
+    let accent = color(u32::from_be_bytes([0, red, green, blue]));
+    let scale = pointer.max_scale;
+    let spotlight_zoom = 0.6;
+    let cursor_size = match pointer.style {
+        Style::HaloRing => 24.,
+        Style::Spotlight => 21. * scale * spotlight_zoom,
+        _ => 21. * scale,
+    };
+    let mut surface = gesture_canvas::preview_surface(cx)
+        .w_full()
+        .h(px(182.))
+        .rounded(px(10.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(cx.theme().border)
+        .flex()
+        .items_center()
+        .justify_center();
+    if pointer.style == Style::Spotlight {
+        let diameter = 2. * spotlight_radius(scale) * spotlight_zoom;
+        surface = surface
+            .child(div().absolute().inset_0().bg(color(0x070e1c).opacity(0.72)))
+            .child(
+                div()
+                    .absolute()
+                    .size(px(diameter))
+                    .rounded_full()
+                    .bg(cx.theme().sidebar)
+                    .border_2()
+                    .border_color(accent),
+            );
+    } else if pointer.style != Style::MagnifyCursor {
+        let diameter = 2. * halo_radius(scale);
+        for (extra, strength) in [(64., 0.1), (32., 0.35), (0., 1.)] {
+            surface = surface.child(
+                div()
+                    .absolute()
+                    .size(px(diameter + extra))
+                    .rounded_full()
+                    .bg(accent.opacity(0.06))
+                    .border_2()
+                    .border_color(accent.opacity(strength)),
+            );
+        }
+    }
+    surface
+        .child(Icon::empty().size(px(cursor_size)).text_color(cx.theme().foreground).data(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M3 2L21 10L13 13L10 21Z"/></svg>"#,
+        ))
+        .child(row().absolute().bottom_3().right_3().flex_wrap()
+            .child(button(cx, "try-pointer", "桌面预览", |settings| settings.demo(Request::TriggerPointerPreview)))
+            .child(practice_button(cx, practice::Kind::Pointer)))
+}
 
 impl Settings {
     pub(super) fn slider(
@@ -40,7 +101,7 @@ impl Settings {
         } else {
             PointerSensitivityPreset::detect(&p)
         };
-        let enabled = self.draft.modules[&ModuleId::PointerLocator];
+        let palette = BrandPalette::for_theme(&self.draft.theme, cx.theme().is_dark());
 
         let mut presets = segment_group(cx).flex_1();
         for preset in [
@@ -72,47 +133,31 @@ impl Settings {
             );
         }
 
-        let mut body = col()
+        let triggers = settings_group(cx)
+            .child(settings_row(cx).child("快速甩动").child(toggle(
+                cx,
+                "fast",
+                p.fast_move_enabled,
+                |settings, enabled| settings.draft.pointer.fast_move_enabled = enabled,
+            )))
             .child(
-                card(cx)
-                    .gap_3()
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(heading("指针定位"))
-                            .child(module_switch(cx, ModuleId::PointerLocator, enabled)),
-                    )
-                    .child(
-                        row()
-                            .gap_2()
-                            .child(
-                                button(cx, "calibrate-pointer", "全屏快甩校准", |s| {
-                                    s.start_practice(practice::Kind::Pointer)
-                                })
-                                .primary(),
-                            )
-                            .child(button(cx, "try-pointer", "预览效果", |s| {
-                                s.demo(Request::TriggerPointerPreview)
-                            })),
-                    ),
+                settings_row(cx)
+                    .border_t_1()
+                    .child("来回摇动")
+                    .child(toggle(cx, "shake", p.shake_enabled, |settings, enabled| {
+                        settings.draft.pointer.shake_enabled = enabled
+                    })),
             )
             .child(
-                card(cx)
-                    .gap_3()
-                    .child(row().gap_3().child(heading("灵敏度")).child(presets))
-                    .child(row().justify_between().child("快速甩动").child(toggle(
-                        cx,
-                        "fast",
-                        p.fast_move_enabled,
-                        |s, v| s.draft.pointer.fast_move_enabled = v,
-                    )))
-                    .child(row().justify_between().child("来回摇动").child(toggle(
-                        cx,
-                        "shake",
-                        p.shake_enabled,
-                        |s, v| s.draft.pointer.shake_enabled = v,
-                    ))),
+                settings_row(cx)
+                    .border_t_1()
+                    .child("灵敏度")
+                    .child(div().w(px(276.)).child(presets)),
             );
+        let mut body = col()
+            .gap(px(23.))
+            .child(effect_preview(&p, palette, cx))
+            .child(section("触发方式", triggers));
 
         let mut styles = segment_group(cx);
         for (style, title) in [
@@ -126,34 +171,51 @@ impl Settings {
                 Ok(())
             }));
         }
-        body = body.child(
-            card(cx)
-                .gap_3()
-                .child(
-                    row()
-                        .justify_between()
-                        .flex_wrap()
-                        .child(heading("定位效果"))
-                        .child(styles),
-                )
-                .child(
-                    row()
-                        .justify_between()
-                        .child(if p.style == Style::HaloRing {
-                            "光环大小"
-                        } else {
-                            "最大放大倍率"
-                        })
-                        .child(kbd(format!("{:.1}×", p.max_scale), cx)),
-                )
-                .child(self.slider(
-                    "最大放大倍率",
-                    p.max_scale,
-                    (1.5, 5., 0.1),
-                    cx,
-                    |c, v| c.pointer.max_scale = v,
-                )),
+        let mut effects =
+            settings_group(cx).child(settings_row(cx).flex_wrap().child("样式").child(styles));
+        if p.style != Style::MagnifyCursor {
+            effects = effects.child(
+                settings_row(cx)
+                    .border_t_1()
+                    .flex_wrap()
+                    .child("光圈颜色")
+                    .child(color_choices(
+                        cx,
+                        "pointer-halo",
+                        p.halo_color,
+                        |cfg, shade| cfg.pointer.halo_color = shade,
+                    )),
+            );
+        }
+        let (label, size_text) = match p.style {
+            Style::HaloRing => (
+                "光环直径",
+                format!("{:.0} dp", 2. * halo_radius(p.max_scale)),
+            ),
+            Style::Spotlight => (
+                "聚光灯直径",
+                format!("{:.0} dp", 2. * spotlight_radius(p.max_scale)),
+            ),
+            _ => ("最大放大倍率", format!("{:.1}×", p.max_scale)),
+        };
+        let scale = self.slider(
+            "最大放大倍率",
+            p.max_scale,
+            (1.5, 5., 0.1),
+            cx,
+            |cfg, value| {
+                cfg.pointer.max_scale = value;
+            },
         );
+        effects = effects.child(
+            settings_row(cx).border_t_1().child(label).child(
+                row()
+                    .gap_4()
+                    .child(div().w(px(235.)).child(scale))
+                    .child(note(size_text, cx).w(px(58.))),
+            ),
+        );
+        body = body.child(section("定位效果", effects));
 
         body = body.child(row().child(link_btn(
             cx,

@@ -898,6 +898,7 @@ impl App {
             GetStatus => {
                 return Ok(Reply::Status {
                     version: env!("CARGO_PKG_VERSION").into(),
+                    supports_custom_colors: true,
                     paused: self.pause.is_paused(),
                     manual_paused: self.pause.manual,
                     fullscreen_paused: self.pause.fullscreen,

@@ -91,7 +91,230 @@ fn mode_badge(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(text.into())
 }
 
+fn theme_miniature(palette: BrandPalette) -> Div {
+    let mut nav = col()
+        .gap(px(7.))
+        .p(px(6.))
+        .w(relative(0.24))
+        .h_full()
+        .bg(rgb(palette.sidebar))
+        .child(div().h(px(9.)).rounded(px(2.)).bg(rgb(palette.input)))
+        .child(
+            div()
+                .h(px(10.))
+                .rounded(px(2.))
+                .bg(rgb(palette.nav_active_bg))
+                .child(div().h_full().w(px(2.)).bg(rgb(palette.accent))),
+        );
+    for width in [0.9, 0.65, 0.8] {
+        nav = nav.child(
+            div()
+                .w(relative(width))
+                .h(px(3.))
+                .rounded(px(1.5))
+                .bg(color(palette.muted).opacity(0.42)),
+        );
+    }
+    let mut list = col()
+        .gap_0()
+        .border_1()
+        .border_color(rgb(palette.border))
+        .rounded(px(5.))
+        .bg(rgb(palette.card));
+    for (index, width) in [0.48, 0.64, 0.36].into_iter().enumerate() {
+        list = list.child(
+            row()
+                .h(px(16.))
+                .px(px(6.))
+                .justify_between()
+                .when(index > 0, |line| {
+                    line.border_t_1().border_color(rgb(palette.border))
+                })
+                .child(
+                    div()
+                        .w(relative(width))
+                        .h(px(3.))
+                        .rounded(px(2.))
+                        .bg(color(palette.muted).opacity(0.55)),
+                )
+                .child(
+                    div()
+                        .rounded_full()
+                        .w(px(13.))
+                        .h(px(6.))
+                        .bg(rgb(if index == 2 {
+                            palette.switch_off
+                        } else {
+                            palette.accent
+                        })),
+                ),
+        );
+    }
+    col()
+        .gap_0()
+        .size_full()
+        .bg(rgb(palette.bg))
+        .child(div().h(px(12.)).bg(rgb(palette.sidebar)))
+        .child(
+            row().gap_0().items_start().flex_1().child(nav).child(
+                col()
+                    .flex_1()
+                    .p(px(10.))
+                    .gap(px(9.))
+                    .child(
+                        div()
+                            .w(relative(0.4))
+                            .h(px(6.))
+                            .rounded(px(2.))
+                            .bg(color(palette.fg).opacity(0.76)),
+                    )
+                    .child(list)
+                    .child(
+                        div()
+                            .h(px(14.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(rgb(palette.border))
+                            .bg(rgb(palette.card)),
+                    ),
+            ),
+        )
+}
+
+fn appearance_preview(theme: &ThemeConfig, mode: ThemeAppearance) -> Div {
+    let surface = div()
+        .relative()
+        .h(px(124.))
+        .w_full()
+        .rounded(px(6.))
+        .overflow_hidden();
+    if mode != ThemeAppearance::System {
+        return surface.child(theme_miniature(BrandPalette::for_theme(
+            theme,
+            mode == ThemeAppearance::Dark,
+        )));
+    }
+    surface
+        .child(theme_miniature(BrandPalette::for_theme(theme, false)))
+        .child(
+            div()
+                .absolute()
+                .right_0()
+                .top_0()
+                .w(relative(0.5))
+                .h_full()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .w(relative(2.))
+                        .h_full()
+                        .child(theme_miniature(BrandPalette::for_theme(theme, true))),
+                ),
+        )
+}
+
 impl Settings {
+    fn theme_settings(&self, cx: &Context<Self>) -> Div {
+        let theme = &self.draft.theme;
+        let primary = cx.theme().primary;
+        let mut modes = row().gap(px(18.));
+        for mode in ThemeAppearance::ALL {
+            let active = theme.appearance == mode;
+            let label = mode.label();
+            modes = modes.child(
+                col()
+                    .id(SharedString::from(format!("app-mode-{mode:?}")))
+                    .aria_label(label)
+                    .flex_1()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .w_full()
+                            .border_2()
+                            .rounded(px(10.))
+                            .p(px(4.))
+                            .border_color(if active { primary } else { cx.theme().border })
+                            .hover(move |style| style.border_color(primary))
+                            .child(appearance_preview(theme, mode)),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .when(active, |label| {
+                                label.text_color(primary).font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .child(
+                                row()
+                                    .size(px(15.))
+                                    .rounded_full()
+                                    .justify_center()
+                                    .border_1()
+                                    .border_color(if active {
+                                        primary
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .when(active, |dot| {
+                                        dot.child(div().size(px(9.)).rounded_full().bg(primary))
+                                    }),
+                            )
+                            .child(label),
+                    )
+                    .on_click(cx.listener(move |settings, _, _, cx| {
+                        if settings.busy || settings.draft.theme.appearance == mode {
+                            return;
+                        }
+                        settings.draft.theme.appearance = mode;
+                        settings.changed();
+                        settings.sync_theme(cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut presets = segment_group(cx);
+        for preset in ThemePreset::ALL {
+            presets = presets.child(segment(
+                cx,
+                format!("theme-preset-{preset:?}"),
+                preset.label(),
+                theme.preset == preset,
+                move |settings| {
+                    settings.draft.theme.preset = preset;
+                    Ok(())
+                },
+            ));
+        }
+        let colors = color_choices(cx, "accent", theme.accent_color, |cfg, shade| {
+            cfg.theme.accent_color = shade
+        });
+        let settings = settings_group(cx)
+            .child(settings_row(cx).child("主题预设").child(presets))
+            .child(
+                settings_row(cx)
+                    .border_t_1()
+                    .flex_wrap()
+                    .child("强调色")
+                    .child(colors),
+            )
+            .child(
+                settings_row(cx)
+                    .border_t_1()
+                    .child("同步浮层与托盘图标")
+                    .child(toggle(
+                        cx,
+                        "sync-overlays",
+                        theme.sync_overlays,
+                        |settings, enabled| settings.draft.theme.sync_overlays = enabled,
+                    )),
+            );
+        col().gap(px(24.)).child(modes).child(settings)
+    }
+
     fn fullscreen_card(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
         let fp = self.draft.fullscreen_pause.clone();
         let (excl_in, excl_val) = self.new_name("全屏例外应用，如 mpv.exe", win, cx);
@@ -107,30 +330,26 @@ impl Settings {
                 },
             ));
         }
-        card(cx)
-            .gap_3()
-            .child(heading("运行行为 · 全屏自动暂停"))
+        let group = settings_group(cx)
+            .child(settings_row(cx).child("全屏时自动暂停").child(toggle(
+                cx,
+                "fullscreen-pause-enabled",
+                fp.enabled,
+                |s, on| s.draft.fullscreen_pause.enabled = on,
+            )))
             .child(
-                row()
-                    .justify_between()
-                    .child("全屏时自动暂停")
-                    .child(toggle(
-                        cx,
-                        "fullscreen-pause-enabled",
-                        fp.enabled,
-                        |s, on| s.draft.fullscreen_pause.enabled = on,
-                    )),
+                settings_row(cx)
+                    .border_t_1()
+                    .child("退出全屏后自动恢复")
+                    .child(
+                        toggle(cx, "fullscreen-auto-resume", fp.auto_resume, |s, on| {
+                            s.draft.fullscreen_pause.auto_resume = on;
+                        })
+                        .disabled(!fp.enabled),
+                    ),
             )
             .child(
-                row().justify_between().child("退出全屏后自动恢复").child(
-                    toggle(cx, "fullscreen-auto-resume", fp.auto_resume, |s, on| {
-                        s.draft.fullscreen_pause.auto_resume = on;
-                    })
-                    .disabled(!fp.enabled),
-                ),
-            )
-            .child(
-                row().justify_between().child("全屏时隐藏桌宠").child(
+                settings_row(cx).border_t_1().child("全屏时隐藏桌宠").child(
                     toggle(cx, "fullscreen-hide-bongocat", fp.hide_bongocat, |s, on| {
                         s.draft.fullscreen_pause.hide_bongocat = on;
                     })
@@ -139,11 +358,15 @@ impl Settings {
             )
             .child(
                 col()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .px(px(18.))
+                    .py_3()
                     .gap_2()
                     .child(row().child(excl_in).child(button(
                         cx,
                         "fullscreen-add-excl",
-                        "添加",
+                        "添加全屏例外",
                         move |s| {
                             ensure!(
                                 !excl_val.is_empty()
@@ -165,7 +388,8 @@ impl Settings {
                         },
                     )))
                     .when(!fp.excluded_apps.is_empty(), |d| d.child(tags)),
-            )
+            );
+        section("运行行为", group)
     }
 
     fn storage_card(&self, cx: &Context<Self>) -> Div {
@@ -419,6 +643,7 @@ impl Settings {
                     .primary()
                     .disabled(
                         self.busy
+                            || !self.dirty()
                             || self.status.compatibility_error.is_some()
                             || self.validation().is_err(),
                     )
@@ -433,124 +658,19 @@ impl Settings {
                 .child(
                     row()
                         .justify_between()
-                        .child(heading("检查变更"))
+                        .child(heading("检查变更").text_size(px(25.)))
                         .child(actions),
                 )
                 .child(self.review_panel(cx))
                 .child(self.draft_diff(cx));
         }
-        let primary = cx.theme().primary;
-        let cur_theme = self.draft.theme.clone();
-
-        // 1. Theme Presets & System Appearance
-        let mut preset_cards = row().gap_3();
-        for preset in ThemePreset::ALL {
-            let preview_pal = BrandPalette::for_preset(preset, cx.theme().is_dark());
-            let selected = cur_theme.preset == preset;
-            preset_cards = preset_cards.child(
-                card(cx)
-                    .flex_1()
-                    .p(px(12.))
-                    .gap_2()
-                    .id(SharedString::from(format!("theme-preset-{preset:?}")))
-                    .cursor_pointer()
-                    .when(selected, |d| d.border_color(primary))
-                    .hover(move |d| d.border_color(primary))
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(
-                                row().gap_2().child(logo_badge(preview_pal, 22.)).child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(13.5))
-                                        .when(selected, |d| d.text_color(primary))
-                                        .child(preset.label()),
-                                ),
-                            )
-                            .child(
-                                row()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .size(px(12.))
-                                            .rounded(px(3.))
-                                            .bg(rgb(preview_pal.bg))
-                                            .border_1()
-                                            .border_color(rgb(preview_pal.border)),
-                                    )
-                                    .child(
-                                        div()
-                                            .size(px(12.))
-                                            .rounded(px(3.))
-                                            .bg(rgb(preview_pal.accent)),
-                                    ),
-                            ),
-                    )
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if s.busy || s.draft.theme.preset == preset {
-                            return;
-                        }
-                        s.draft.theme.preset = preset;
-                        s.last_theme = s.draft.theme.clone();
-                        apply_theme(&s.last_theme, cx);
-                        s.changed();
-                        cx.notify();
-                    })),
-            );
-        }
-
-        let mut app_row = segment_group(cx);
-        for mode in ThemeAppearance::ALL {
-            app_row = app_row.child(
-                segment_item(
-                    SharedString::from(format!("app-mode-{mode:?}")),
-                    mode.label(),
-                    cur_theme.appearance == mode,
-                    cx,
-                )
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    if s.busy || s.draft.theme.appearance == mode {
-                        return;
-                    }
-                    s.draft.theme.appearance = mode;
-                    s.last_theme = s.draft.theme.clone();
-                    apply_theme(&s.last_theme, cx);
-                    s.changed();
-                    cx.notify();
-                })),
-            );
-        }
-
-        let theme_card = card(cx)
-            .gap_3()
-            .child(
-                row()
-                    .justify_between()
-                    .child(heading("主题"))
-                    .child(app_row),
-            )
-            .child(preset_cards)
-            .child(
-                row()
-                    .justify_between()
-                    .child("同步浮层与托盘图标")
-                    .child(toggle(
-                        cx,
-                        "sync-overlays",
-                        cur_theme.sync_overlays,
-                        |s, on| {
-                            s.draft.theme.sync_overlays = on;
-                        },
-                    )),
-            );
-
+        let theme_card = self.theme_settings(cx);
         let fullscreen_card = self.fullscreen_card(w, cx);
         let storage_card = self.storage_card(cx);
 
-        // 2. Config file controls
-        let pending = self.needs_review() || self.reviewing || self.draft != self.saved;
+        let pending = self.needs_review() || self.draft != self.saved;
         let mut body = col()
+            .gap(px(24.))
             .child(theme_card)
             .child(fullscreen_card)
             .child(storage_card)
@@ -648,18 +768,19 @@ impl Settings {
                 Err(e) => body = body.child(e.to_string()),
             }
         }
-        let mut history = card(cx).child(heading("自动备份"));
+        let mut history = settings_group(cx);
         if let Some(error) = &self.backup_error {
             history = history.child(
                 div()
                     .text_color(cx.theme().danger)
-                    .child(format!("读取备份失败 · {error}")),
+                    .p_4()
+                    .child(error.clone()),
             );
         } else {
             if self.backups.is_empty() {
-                history = history.child(note("尚无备份", cx));
+                history = history.child(note("尚无备份", cx).p_4());
             }
-            for entry in &self.backups {
+            for (index, entry) in self.backups.iter().enumerate() {
                 let stamp = entry.stamp.clone();
                 let date = format!(
                     "{} {}",
@@ -667,7 +788,8 @@ impl Settings {
                     entry.stamp[11..19].replace('-', ":")
                 );
                 history = history.child(
-                    row()
+                    settings_row(cx)
+                        .when(index > 0, |line| line.border_t_1())
                         .child(date)
                         .child(note(format!("{:.1} KiB", entry.size as f64 / 1024.), cx))
                         .child(div().flex_1())
@@ -685,7 +807,7 @@ impl Settings {
                 );
             }
         }
-        body = body.child(history);
+        body = body.child(section("自动备份", history));
         if self.draft != self.saved {
             body = body.child(self.draft_diff(cx));
         }

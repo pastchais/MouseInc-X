@@ -278,6 +278,8 @@ fn label(key: &str) -> &str {
         "theme" => "主题外观",
         "preset" => "主题预设",
         "appearance" => "深浅模式",
+        "accent_color" => "强调色",
+        "halo_color" => "光圈颜色",
         "sync_overlays" => "浮层随主题联动",
         "Graphite" => ThemePreset::Graphite.label(),
         "Tactile" => ThemePreset::Tactile.label(),
@@ -431,6 +433,12 @@ fn label(key: &str) -> &str {
 }
 fn display(key: &str, v: &Value) -> String {
     match v {
+        Value::String(_) if matches!(key, "accent_color" | "halo_color") => {
+            serde_json::from_value::<AccentColor>(v.clone())
+                .expect("颜色来自已校验的配置")
+                .label()
+                .to_owned()
+        }
         Value::Null => "未设置".into(),
         Value::Bool(on) => if *on { "开" } else { "关" }.into(),
         Value::Number(n) if key == "max_scale" => format!("{n}×"),

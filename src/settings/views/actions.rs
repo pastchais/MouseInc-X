@@ -142,8 +142,8 @@ impl Settings {
         } else if self.view == 5 {
             let act_idx = self.enhance_action;
             match self.enhance_tab {
-                0 => &mut self.draft.hotkeys.rules[self.enhance_item].actions[act_idx],
-                1 => {
+                Some(0) => &mut self.draft.hotkeys.rules[self.enhance_item].actions[act_idx],
+                Some(1) => {
                     let edge = match self.enhance_item {
                         0 => &mut self.draft.wheel_edge.left,
                         1 => &mut self.draft.wheel_edge.right,
@@ -156,7 +156,7 @@ impl Settings {
                         _ => &mut edge.press_actions[act_idx],
                     }
                 }
-                _ => {
+                Some(2) => {
                     let corner = match self.enhance_item {
                         0 => &mut self.draft.hot_corner.top_left,
                         1 => &mut self.draft.hot_corner.top_right,
@@ -165,6 +165,7 @@ impl Settings {
                     };
                     &mut corner.actions[act_idx]
                 }
+                _ => unreachable!("当前增强页没有动作编辑器"),
             }
         } else {
             let RadialItem::Action { action, .. } = self.item_mut() else {
@@ -429,7 +430,7 @@ impl Settings {
                     cx,
                     move |s, i| *s.action_mut() = Action::SystemVolume { op: ops[i] },
                 ));
-                if self.view != 5 || self.enhance_tab != 1 {
+                if self.view != 5 || self.enhance_tab != Some(1) {
                     body = body.child(self.volume_controls(cx));
                 }
             }
@@ -520,7 +521,7 @@ impl Settings {
                     .position(|&id| id == module)
                     .unwrap_or_else(|| {
                         labels.push(if module == ModuleId::BongoCat {
-                            "BongoCat 桌宠（在功能模块中启停）".into()
+                            "BongoCat 桌宠（在模块总览中启停）".into()
                         } else {
                             format!("{}（未添加）", module.label())
                         });

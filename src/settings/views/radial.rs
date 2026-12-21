@@ -60,8 +60,9 @@ impl Settings {
         });
         let mut bar = row()
             .flex_wrap()
+            .child(note("圆盘", cx))
             .child(div().w(px(146.)).child(profile))
-            .child(button(cx, "new-profile", "+ 新建应用盘", |s| {
+            .child(link_btn(cx, "new-profile", "+ 新建应用盘", |s| {
                 s.creating = !s.creating;
                 Ok(())
             }));
@@ -81,7 +82,7 @@ impl Settings {
         }
         bar = bar
             .child(div().flex_1())
-            .child("热键")
+            .child(note("呼出键", cx))
             .child(div().w(px(126.)).child(self.input(
                 "呼出快捷键",
                 self.draft.radial.hotkey.clone(),
@@ -90,8 +91,8 @@ impl Settings {
                 |s, v| s.draft.radial.hotkey = v,
             )))
             .child(self.hotkey_recorder_btn("record-radial-hk", HotkeyTarget::Radial, cx))
-            .child(practice_button(cx, practice::Kind::Radial).primary());
-        let mut top = col().gap_2().child(bar);
+            .child(practice_button(cx, practice::Kind::Radial));
+        let mut top = col().gap_3().child(bar);
         if let Err(e) = hotkey_parse::parse(&self.draft.radial.hotkey) {
             top = top.child(div().text_color(cx.theme().danger).child(e.to_string()))
         }
@@ -121,6 +122,69 @@ impl Settings {
                     Ok(())
                 },
             )))
+        }
+        top
+    }
+
+    fn radial_options(
+        &mut self,
+        page: &Page,
+        multiple: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let name = page.name.clone();
+        let sectors = crate::radial::layout::page_sectors(page);
+        let mut density = segment_group(cx);
+        for n in [4u8, 6, 8] {
+            density = density.child(segment(
+                cx,
+                format!("sectors-{n}"),
+                format!("{n} 扇区"),
+                sectors == usize::from(n),
+                move |s| {
+                    let i = s.pos.page;
+                    let pages = s.pages_mut();
+                    let p = &mut pages[i];
+                    p.sectors = n;
+                    let n = usize::from(n);
+                    p.items.truncate(n);
+                    while p.items.len() < n {
+                        let label = format!("动作 {}", p.items.len() + 1);
+                        p.items.push(config::item(
+                            &label,
+                            Action::SendKeys {
+                                keys: "Ctrl+C".into(),
+                            },
+                        ));
+                    }
+                    if s.pos.slot >= n {
+                        s.pos.slot = n - 1;
+                    }
+                    s.clear_controls();
+                    Ok(())
+                },
+            ));
+        }
+        let mut rename = row()
+            .child(note("页名", cx))
+            .child(
+                div()
+                    .flex_1()
+                    .child(self.input("页名", name, w, cx, |s, v| {
+                        let i = s.pos.page;
+                        s.pages_mut()[i].name = v
+                    })),
+            );
+        if multiple {
+            rename = rename.child(danger_btn(cx, "delete-page", "删除页", |s| {
+                let i = s.pos.page;
+                s.pages_mut().remove(i);
+                s.pos.page = i.saturating_sub(1);
+                s.pos.slot = 0;
+                s.clear_controls();
+                Ok(())
+            }))
         }
         let mut modes = segment_group(cx);
         for (title, mode) in [
@@ -166,8 +230,22 @@ impl Settings {
             }
             options = options.child(note("圆盘配色", cx)).child(colors);
         }
-        top.child(options)
+        settings_group(cx)
+            .child(
+                settings_row(cx)
+                    .flex_wrap()
+                    .child(rename.flex_1())
+                    .child(density),
+            )
+            .child(
+                settings_row(cx)
+                    .border_t_1()
+                    .flex_wrap()
+                    .child("选择方式")
+                    .child(options),
+            )
     }
+
     fn neighbor_slot(slot: usize, sectors: usize, forward: bool) -> usize {
         let sectors = sectors.max(1);
         if forward {
@@ -178,27 +256,37 @@ impl Settings {
     }
 
     pub fn radial(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
-        let top = self.profiles(w, cx);
+        if let Some(name) = self.pos.profile.as_ref()
+            && !self.draft.radial.profiles.contains_key(name)
+        {
+            self.pos = Position::default();
+        }
+        let mut top = self.profiles(w, cx);
         let mut pages = match &self.pos.profile {
             Some(id) => &self.draft.radial.profiles[id],
             None => &self.draft.radial.pages,
         };
         let mut trail = vec![];
         for &(page, slot) in &self.pos.parents {
+            let Some(RadialItem::SubMenu { pages: next, .. }) =
+                pages.get(page).and_then(|parent| parent.items.get(slot))
+            else {
+                break;
+            };
             trail.push(pages[page].name.clone());
-            if let RadialItem::SubMenu { pages: next, .. } = &pages[page].items[slot] {
-                pages = next;
-            }
+            pages = next;
         }
+        self.pos.parents.truncate(trail.len());
+        self.pos.page = self.pos.page.min(pages.len() - 1);
         let page_index = self.pos.page;
         let page = pages[page_index].clone();
         let page_count = pages.len();
         let nested = !self.pos.parents.is_empty();
+        self.pos.slot = self.pos.slot.min(page.items.len() - 1);
         let item = page.items[self.pos.slot].clone();
-        let mut left = card(cx).flex_1().min_w(px(324.)).p_3().gap_2();
         if !trail.is_empty() {
             trail.push(page.name.clone());
-            left = left.child(
+            top = top.child(
                 row()
                     .child(button(cx, "back", "← 返回上级", |s| {
                         if let Some((page, slot)) = s.pos.parents.pop() {
@@ -208,7 +296,7 @@ impl Settings {
                         }
                         Ok(())
                     }))
-                    .child(note(trail.join(" › "), cx)),
+                    .child(note(trail.join(" › "), cx).min_w_0().truncate()),
             );
         }
         let mut tabs = row().gap_2().flex_wrap();
@@ -226,83 +314,20 @@ impl Settings {
                 },
             ))
         }
-        tabs = tabs.child(button(cx, "add-page", "+ 新增页", |s| {
+        tabs = tabs.child(link_btn(cx, "add-page", "+ 新增页", |s| {
             let pages = s.pages_mut();
             pages.push(new_page(format!("新页 {}", pages.len() + 1)));
             s.pos.page = pages.len() - 1;
+            s.radial_options_open = true;
             s.pos.slot = 0;
             s.clear_controls();
             Ok(())
         }));
-        let multiple = page_count > 1;
-        let name = page.name.clone();
-        let sectors = crate::radial::layout::page_sectors(&page);
         let wheel = self.wheel(&page, nested, page_count, page_index, cx);
-        let mut density = segment_group(cx);
-        for n in [4u8, 6, 8] {
-            density = density.child(segment(
-                cx,
-                format!("sectors-{n}"),
-                format!("{n} 扇区"),
-                sectors == usize::from(n),
-                move |s| {
-                    let i = s.pos.page;
-                    let pages = s.pages_mut();
-                    let p = &mut pages[i];
-                    p.sectors = n;
-                    let n = usize::from(n);
-                    p.items.truncate(n);
-                    while p.items.len() < n {
-                        let label = format!("动作 {}", p.items.len() + 1);
-                        p.items.push(config::item(
-                            &label,
-                            Action::SendKeys {
-                                keys: "Ctrl+C".into(),
-                            },
-                        ));
-                    }
-                    if s.pos.slot >= n {
-                        s.pos.slot = n - 1;
-                    }
-                    s.clear_controls();
-                    Ok(())
-                },
-            ));
-        }
-        let mut rename =
-            row().child(
-                div()
-                    .flex_1()
-                    .child(self.input("页名", name, w, cx, |s, v| {
-                        let i = s.pos.page;
-                        s.pages_mut()[i].name = v
-                    })),
-            );
-        if multiple {
-            rename = rename.child(danger_btn(cx, "delete-page", "删除页", |s| {
-                let i = s.pos.page;
-                s.pages_mut().remove(i);
-                s.pos.page = i.saturating_sub(1);
-                s.pos.slot = 0;
-                s.clear_controls();
-                Ok(())
-            }))
-        }
-        left = left
-            .child(tabs)
-            .child(rename)
-            .child(
-                row()
-                    .gap_2()
-                    .items_center()
-                    .child(note("扇区密度", cx))
-                    .child(density),
-            )
-            .child(row().justify_center().child(wheel));
         let mut order = row().justify_center().gap_2();
         for (title, forward) in [("← 与上一格互换", false), ("与下一格互换 →", true)]
         {
-            order = order.child(button(cx, title, title, move |s| {
+            order = order.child(link_btn(cx, title, title, move |s| {
                 let (page, slot) = (s.pos.page, s.pos.slot);
                 let n = crate::radial::layout::page_sectors(&s.pages_mut()[page]);
                 let next = Self::neighbor_slot(slot, n, forward);
@@ -312,34 +337,70 @@ impl Settings {
                 Ok(())
             }))
         }
+        let wheel_panel = gesture_canvas::preview_surface(cx)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .min_w(px(340.))
+            .w(relative(0.51))
+            .flex_shrink_0()
+            .child(wheel)
+            .child(order.pb_3());
         let right = self.inspector(item, w, cx);
-        top.child(
-            row()
-                .gap_3()
-                .items_start()
-                .child(left.child(order))
-                .child(right),
-        )
+        let editor = settings_group(cx)
+            .flex_row()
+            .child(wheel_panel.rounded(px(9.)))
+            .child(right);
+        let mut body = top.child(tabs).child(editor).child(row().child(link_btn(
+            cx,
+            "wheel-options",
+            if self.radial_options_open {
+                "收起圆盘与页面设置"
+            } else {
+                "圆盘与页面设置 ›"
+            },
+            |state| {
+                state.radial_options_open = !state.radial_options_open;
+                if state.radial_options_open {
+                    state.page_scroll.scroll_to_bottom();
+                }
+                Ok(())
+            },
+        )));
+        if self.radial_options_open || page.name.trim().is_empty() {
+            body = body.child(self.radial_options(&page, page_count > 1, w, cx));
+        }
+        body
     }
+
     fn inspector(&mut self, item: RadialItem, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let i = self.pos.slot;
         let page_index = self.pos.page;
         let sectors = crate::radial::layout::page_sectors(&self.pages_mut()[page_index]);
         let direction = match (i * 360 / sectors) % 360 {
-            0 => "正上（12 点）",
+            0 => "上方",
             deg if deg < 90 => "右上",
-            90 => "正右（3 点）",
+            90 => "右侧",
             deg if deg < 180 => "右下",
-            180 => "正下（6 点）",
+            180 => "下方",
             deg if deg < 270 => "左下",
-            270 => "正左（9 点）",
+            270 => "左侧",
             _ => "左上",
         };
-        let mut panel = card(cx)
-            .w(px(360.))
-            .flex_shrink(1.)
+        let mut panel = col()
+            .flex_1()
+            .p_4()
+            .border_l_1()
+            .border_color(cx.theme().border)
             .gap_2()
-            .child(heading(format!("扇区 {} · {direction}", i + 1)))
+            .child(
+                row()
+                    .justify_between()
+                    .child(heading(format!("{direction}扇区")))
+                    .child(note(format!("{} / {sectors}", i + 1), cx)),
+            )
+            .child(note("名称", cx))
             .child(
                 self.input("扇区名称", item.label(), w, cx, |s, v| {
                     match s.item_mut() {
@@ -356,10 +417,7 @@ impl Settings {
             _ => 2,
         };
         let mut types = segment_group(cx);
-        for (j, title) in ["执行动作", "二级子圆盘", "动态子盘"]
-            .into_iter()
-            .enumerate()
-        {
+        for (j, title) in ["执行动作", "子圆盘", "动态子盘"].into_iter().enumerate() {
             types = types.child(
                 segment(cx, title, title, j == kind, move |s| {
                     if j != kind {

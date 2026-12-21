@@ -453,6 +453,7 @@ impl PartialEq for PageKey {
         self.unit == other.unit
             && self.palette.dark == other.palette.dark
             && self.palette.preset == other.palette.preset
+            && self.palette.accent == other.palette.accent
             && self.nested == other.nested
             && self.index == other.index
             && self.count == other.count

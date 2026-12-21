@@ -220,7 +220,7 @@ impl Pointer {
             effect.scale,
             dpi,
             cfg.pointer.style,
-            pal.halo,
+            pal.pointer_halo(&cfg.pointer),
             effect,
             monitor,
             &mut self.spotlight_buf,

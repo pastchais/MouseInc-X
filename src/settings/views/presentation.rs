@@ -167,31 +167,30 @@ impl Preview {
 impl Settings {
     pub fn presentation(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
         let options = self.draft.live_echo.clone();
-        let modules = card(cx).child(self.presentation_switch(cx)).child(
-            row()
-                .flex_wrap()
-                .child(self.echo_switch(
-                    cx,
-                    "echo-keyboard",
-                    "键盘键帽",
-                    options.keyboard,
-                    |s, on| s.draft.live_echo.keyboard = on,
-                ))
-                .child(self.echo_switch(
-                    cx,
-                    "echo-mouse",
-                    "鼠标提示",
-                    options.mouse,
-                    |s, on| s.draft.live_echo.mouse = on,
-                ))
-                .child(self.echo_switch(
+        let modules = settings_group(cx)
+            .child(self.echo_switch(
+                cx,
+                "echo-keyboard",
+                "键盘键帽",
+                options.keyboard,
+                |s, on| s.draft.live_echo.keyboard = on,
+            ))
+            .child(
+                self.echo_switch(cx, "echo-mouse", "鼠标提示", options.mouse, |s, on| {
+                    s.draft.live_echo.mouse = on
+                })
+                .border_t_1(),
+            )
+            .child(
+                self.echo_switch(
                     cx,
                     "echo-actions",
                     "手势与动作名称",
                     options.actions,
                     |s, on| s.draft.live_echo.actions = on,
-                )),
-        );
+                )
+                .border_t_1(),
+            );
         let trial = self.echo_trial(win, cx);
         let preview_available = desktop_preview_available(&self.status, self.busy);
         let preview_hint = if self.status.paused {
@@ -217,19 +216,23 @@ impl Settings {
             )
             .when(!preview_available, |d| d.child(note(preview_hint, cx)))
             .child(trial);
-        let mut content = col().child(modules).child(preview).child(button(
-            cx,
-            "echo-advanced",
-            if self.echo_advanced {
-                "收起更多设置"
-            } else {
-                "更多设置"
-            },
-            |s| {
-                s.echo_advanced = !s.echo_advanced;
-                Ok(())
-            },
-        ));
+        let mut content = col()
+            .gap_4()
+            .child(modules)
+            .child(preview)
+            .child(row().child(link_btn(
+                cx,
+                "echo-advanced",
+                if self.echo_advanced {
+                    "收起更多设置"
+                } else {
+                    "更多设置"
+                },
+                |s| {
+                    s.echo_advanced = !s.echo_advanced;
+                    Ok(())
+                },
+            )));
 
         if self.echo_advanced {
             let mut scopes = segment_group(cx);
@@ -689,21 +692,6 @@ impl Settings {
             )
     }
 
-    fn presentation_switch(&self, cx: &Context<Self>) -> Div {
-        let id = ModuleId::LiveEcho;
-        let on = self.draft.modules[&id];
-        let only_apps = !on && self.draft.needs_listener(id);
-        row()
-            .child(
-                row()
-                    .gap_2()
-                    .flex_1()
-                    .flex_wrap()
-                    .child(heading(id.label()))
-                    .when(only_apps, |d| d.child(note("仅按应用", cx))),
-            )
-            .child(module_switch(cx, id, on))
-    }
     fn echo_switch(
         &self,
         cx: &Context<Self>,
@@ -712,10 +700,11 @@ impl Settings {
         on: bool,
         edit: impl Fn(&mut Self, bool) + 'static,
     ) -> Div {
-        row()
-            .gap_2()
-            .child(note(label, cx))
-            .child(toggle(cx, id, on, edit).disabled(self.busy))
+        settings_row(cx).child(label).child(
+            toggle(cx, id, on, edit)
+                .accessibility_label(label)
+                .disabled(self.busy),
+        )
     }
 }
 

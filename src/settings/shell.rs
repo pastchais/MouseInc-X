@@ -1,7 +1,7 @@
 use super::*;
-use crate::config::{Action, ThemeAppearance};
+use crate::config::{AccentColor, Action};
 use component::{
-    IndexPath,
+    IndexPath, Selectable,
     select::{Select, SelectEvent, SelectState},
 };
 
@@ -127,13 +127,86 @@ pub fn col() -> Div {
     div().flex().flex_col().gap_3().min_w_0()
 }
 pub fn card(cx: &App) -> Div {
+    settings_group(cx).p(px(16.)).gap(px(12.))
+}
+pub fn settings_group(cx: &App) -> Div {
     col()
-        .p_4()
-        .rounded(cx.theme().radius)
+        .gap_0()
+        .rounded(px(10.))
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().muted)
         .flex_shrink_0()
+}
+pub fn settings_row(cx: &App) -> Div {
+    row()
+        .justify_between()
+        .min_w_0()
+        .min_h(px(52.))
+        .px(px(18.))
+        .py(px(8.))
+        .gap(px(12.))
+        .border_color(cx.theme().border.opacity(0.7))
+}
+pub fn section(title: impl Into<SharedString>, body: Div) -> Div {
+    col().gap(px(12.)).child(heading(title)).child(body)
+}
+
+pub fn color_choices(
+    cx: &Context<Settings>,
+    key: &'static str,
+    selected: Option<AccentColor>,
+    change: fn(&mut Config, Option<AccentColor>),
+) -> Div {
+    let dark = cx.theme().is_dark();
+    let mut choices = row().gap(px(8.)).flex_wrap();
+    for choice in AccentColor::ALL {
+        let active = selected == Some(choice);
+        let shade = rgb(choice.rgb(dark));
+        let swatch = row()
+            .id(SharedString::from(format!("{key}-{choice:?}")))
+            .aria_label(choice.label())
+            .size(px(34.))
+            .justify_center()
+            .cursor_pointer()
+            .rounded_full()
+            .border_2()
+            .border_color(Hsla::transparent_black())
+            .when(active, |swatch| swatch.border_color(shade))
+            .hover(move |style| style.border_color(shade))
+            .child(
+                row()
+                    .size(px(24.))
+                    .rounded_full()
+                    .bg(shade)
+                    .justify_center()
+                    .when(active, |dot| {
+                        dot.child(
+                            Icon::empty()
+                                .data(icon!("M5 12l5 5L19 7"))
+                                .size(px(16.))
+                                .text_color(cx.theme().primary_foreground),
+                        )
+                    }),
+            )
+            .on_click(cx.listener(move |settings, _, _, cx| {
+                if !settings.busy && !active {
+                    change(&mut settings.draft, Some(choice));
+                    settings.changed();
+                    settings.sync_theme(cx);
+                    cx.notify();
+                }
+            }));
+        choices = choices.child(swatch);
+    }
+    choices.child(
+        button(cx, format!("{key}-auto"), "跟随主题", move |settings| {
+            change(&mut settings.draft, None);
+            Ok(())
+        })
+        .ghost()
+        .selected(selected.is_none()),
+    )
 }
 pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
@@ -157,7 +230,7 @@ pub fn kbd(text: impl Into<SharedString>, cx: &App) -> Div {
 pub fn heading(text: impl Into<SharedString>) -> Div {
     div()
         .font_weight(FontWeight::SEMIBOLD)
-        .text_size(px(15.))
+        .text_size(px(16.))
         .child(text.into())
 }
 pub fn module_switch(cx: &Context<Settings>, id: ModuleId, on: bool) -> Switch {
@@ -257,7 +330,7 @@ pub fn segment_group(cx: &App) -> Div {
         .gap(px(2.))
         .p(px(2.))
         .rounded(cx.theme().radius)
-        .bg(cx.theme().background)
+        .bg(cx.theme().sidebar)
         .border_1()
         .border_color(cx.theme().border)
 }
@@ -270,8 +343,7 @@ pub fn segment_item(
 ) -> Stateful<Div> {
     let hover_bg = cx.theme().accent;
     let active_bg = cx.theme().sidebar_accent;
-    let active_border = cx.theme().primary.opacity(0.5);
-    let active_fg = cx.theme().primary;
+    let active_fg = cx.theme().sidebar_accent_foreground;
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let r = (f32::from(cx.theme().radius) - 2.0).max(4.0);
@@ -283,12 +355,6 @@ pub fn segment_item(
         .items_center()
         .justify_center()
         .rounded(px(r))
-        .border_1()
-        .border_color(if active {
-            active_border
-        } else {
-            Hsla::transparent_black()
-        })
         .cursor_pointer()
         .text_size(px(13.))
         .text_color(if active { active_fg } else { muted })
@@ -387,24 +453,20 @@ pub fn link_btn(
     f: impl Fn(&mut Settings) -> Result<()> + 'static,
 ) -> Stateful<Div> {
     let hover_bg = cx.theme().accent;
-    let border = cx.theme().border;
     let primary = cx.theme().primary;
-    let muted = cx.theme().muted_foreground;
     let r = (f32::from(cx.theme().radius) - 2.0).max(4.0);
     div()
         .id(id.into())
         .h(px(28.))
-        .px(px(10.))
+        .px(px(5.))
         .flex()
         .items_center()
         .justify_center()
         .rounded(px(r))
-        .border_1()
-        .border_color(Hsla::transparent_black())
         .cursor_pointer()
-        .text_size(px(13.))
-        .text_color(muted)
-        .hover(move |s| s.bg(hover_bg).border_color(border).text_color(primary))
+        .text_size(px(14.))
+        .text_color(primary)
+        .hover(move |s| s.bg(hover_bg))
         .child(label.into())
         .on_click(cx.listener(move |s, _, _, cx| {
             if s.busy {
@@ -603,6 +665,7 @@ pub fn module_icon(id: ModuleId) -> &'static [u8] {
 
 pub fn nav_svg(view: usize) -> &'static [u8] {
     match view {
+        6 => icon!("M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18M12 3v18m3-16v14m3-12v10"),
         search::SUPER_DRAG => icon!("M4 4l6 16 2-7 7-2zM15 4h5v5M20 4l-5 5"),
         search::SELECTION_BAR => icon!("M4 5h16M12 5v14M8 19h8M4 5v4M20 5v4"),
         search::BONGOCAT => icon!("M10 13l4-4M8 15l-1 1a3 3 0 0 1-4-4l4-4a3 3 0 0 1 4 0m2 0 1-1a3 3 0 0 1 4 4l-4 4a3 3 0 0 1-4 0"),
@@ -726,177 +789,193 @@ impl Settings {
             field.read(cx).value().trim().to_owned(),
         )
     }
-    fn module_running(&self, id: ModuleId) -> bool {
-        if !self.status.ready() || self.status.paused || !self.draft.installed(id) {
-            return false;
-        }
-        if id == ModuleId::BongoCat {
-            return self.draft.modules.get(&id).copied().unwrap_or(false)
-                && self.bongocat.status == BongoCatStatus::Running;
-        }
-        self.status.running.contains(&id)
-    }
-
     fn nav_active(&self, target: &search::Target) -> bool {
+        let clipboard = self.view == 5 && self.enhance_tab == Some(4);
+        let extension = matches!(self.view, 7 | 9)
+            || clipboard
+            || search::module_on_page(self.view)
+                .is_some_and(|id| search::EXTENSION_NAV.contains(&id));
         match target {
-            search::Target::Enhancement { tab, .. } => self.view == 5 && self.enhance_tab == *tab,
-            // 剪贴板属于效率增强页的第 5 个分页，有独立侧栏入口时让位给动态入口高亮。
-            search::Target::Page(5) => self.view == 5 && self.enhance_tab != 4,
+            search::Target::Enhancement { tab, .. } => {
+                self.view == 5 && self.enhance_tab == Some(*tab)
+            }
+            search::Target::Page(5) => self.view == 5 && !clipboard,
+            search::Target::Page(9) => self.view == 9 || (extension && !self.extensions_nav_open),
             other => self.view == other.view(),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn nav_item(
         &self,
-        id: impl Into<SharedString>,
-        label: impl Into<SharedString>,
+        label: &'static str,
         icon: &'static [u8],
         target: search::Target,
-        dot: Option<(bool, u32)>,
         pal: &BrandPalette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let active = self.nav_active(&target);
         let hover_bg = rgb(pal.hover);
-        let icon_color = if active {
-            rgb(pal.accent)
-        } else {
-            rgb(pal.muted)
-        };
-        div()
-            .id(id.into())
+        let mut item = row()
+            .id(SharedString::from(format!("nav-{label}")))
             .relative()
-            .flex()
             .flex_shrink_0()
-            .items_center()
             .gap(px(10.))
-            .px(px(10.))
-            .py(px(8.))
-            .rounded(px((pal.radius - 2.0).max(4.0)))
+            .px(px(12.))
+            .rounded(px(7.))
             .cursor_pointer()
             .text_size(px(14.))
-            .text_color(if active {
-                rgb(pal.nav_active_fg)
-            } else {
-                rgb(pal.muted)
-            })
-            .when(active, |d| {
-                d.bg(rgb(pal.nav_active_bg))
+            .text_color(cx.theme().sidebar_foreground)
+            .when(active, |item| {
+                item.bg(rgb(pal.nav_active_bg))
+                    .text_color(rgb(pal.nav_active_fg))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(relative(0.25))
+                            .w(px(3.))
+                            .h(relative(0.5))
+                            .rounded(px(2.))
+                            .bg(rgb(pal.accent)),
+                    )
             })
-            .when(!active, move |d| d.hover(move |d| d.bg(hover_bg)))
-            .when(active, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(px(8.))
-                        .bottom(px(8.))
-                        .w(px(3.))
-                        .rounded(px(2.))
-                        .bg(rgb(pal.accent)),
-                )
+            .when(!active, move |item| {
+                item.hover(move |style| style.bg(hover_bg))
             })
             .child(
                 Icon::empty()
                     .data(icon)
                     .size(px(18.))
-                    .text_color(icon_color),
+                    .text_color(rgb(if active { pal.nav_active_fg } else { pal.muted })),
             )
-            .child(div().flex_1().min_w_0().truncate().child(label.into()))
-            .when_some(dot, |d, (lit, color)| {
-                d.child(
-                    div()
-                        .size(px(5.))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(if lit {
-                            rgb(color)
-                        } else {
-                            rgb(pal.muted).opacity(0.0)
-                        }),
-                )
-            })
-            .on_click(cx.listener(move |s, _, w, c| s.jump(target.clone(), w, c)))
+            .child(div().flex_1().min_w_0().truncate().child(label));
+        if target == search::Target::Page(9) {
+            let arrow = if self.extensions_nav_open {
+                icon!("M6 9l6 6 6-6")
+            } else {
+                icon!("M9 6l6 6-6 6")
+            };
+            item = item.pr(px(4.)).child(
+                row()
+                    .id("toggle-extensions-nav")
+                    .size(px(30.))
+                    .justify_center()
+                    .rounded(px(5.))
+                    .hover(move |style| style.bg(rgb(pal.accent).opacity(0.10)))
+                    .child(Icon::empty().data(arrow).size(px(15.)))
+                    .on_click(cx.listener(|settings, _, _, cx| {
+                        cx.stop_propagation();
+                        settings.extensions_nav_open = !settings.extensions_nav_open;
+                        cx.notify();
+                    })),
+            );
+        } else if target == search::Target::Page(search::ABOUT) && self.update_available {
+            item = item.child(note("有更新", cx).text_color(cx.theme().primary));
+        }
+        item.on_click(cx.listener(move |settings, _, window, cx| {
+            settings.jump(target.clone(), window, cx);
+        }))
     }
 
     fn nav_button(&self, view: usize, pal: &BrandPalette, cx: &Context<Self>) -> Stateful<Div> {
-        let dot = match view {
-            2 => Some((self.module_running(ModuleId::PointerLocator), pal.ok)),
-            1 => Some((self.module_running(ModuleId::RadialMenu), pal.ok)),
-            4 => Some((self.module_running(ModuleId::MouseGesture), pal.ok)),
-            5 => Some((
-                search::enhancement_modules().any(|id| self.module_running(id)),
-                pal.ok,
-            )),
-            _ => None,
-        };
         self.nav_item(
-            format!("nav-{view}"),
             PAGES[view],
             nav_svg(view),
             search::Target::Page(view),
-            dot,
             pal,
             cx,
         )
     }
 
-    fn status_capsule(&self, pal: &BrandPalette, cx: &Context<Self>) -> Stateful<Div> {
+    fn core_status(&self, pal: &BrandPalette, cx: &Context<Self>) -> Div {
         let (dot, label, action) = if self.status.compatibility_error.is_some() {
-            (rgb(pal.muted), "核心需更新", None)
+            (pal.muted, "核心需更新", None)
         } else if !self.status.online {
-            (rgb(pal.muted), "未启动", Some(CoreAction::Start))
+            (pal.muted, "未启动", Some(CoreAction::Start))
         } else if let Some(label) = self.status.pause_label() {
-            (rgb(0xe8aa42), label, Some(CoreAction::Resume))
+            (0xe5a033, label, Some(CoreAction::Resume))
         } else {
-            (rgb(pal.ok), "运行中", Some(CoreAction::Pause))
+            (pal.ok, "运行中", Some(CoreAction::Pause))
         };
         let hover_bg = rgb(pal.hover);
-        let border = if self.status.compatibility_error.is_none() && self.status.online {
-            cx.theme().primary.opacity(0.45)
-        } else {
-            cx.theme().border
-        };
-        let text_color = if self.status.compatibility_error.is_some() || self.status.paused {
-            cx.theme().muted_foreground
-        } else {
-            cx.theme().foreground
-        };
-        let mut capsule = div()
-            .id("core-status")
-            .flex()
-            .items_center()
-            .gap(px(7.))
-            .px(px(12.))
-            .py(px(6.))
-            .rounded_full()
-            .border_1()
-            .border_color(border)
-            .bg(cx.theme().popover)
+        row()
+            .mx(px(9.))
+            .mt(px(10.))
+            .pt(px(10.))
+            .pb(px(2.))
+            .border_t_1()
+            .border_color(cx.theme().border)
             .text_size(px(13.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(text_color)
-            .child(div().size(px(7.)).rounded_full().bg(dot))
-            .child(label);
-        if let Some(action) = action {
-            capsule = capsule
-                .cursor_pointer()
-                .hover(move |d| d.bg(hover_bg).border_color(rgb(pal.accent).opacity(0.6)))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    match action {
-                        CoreAction::Start => match spawn_core(&s.path) {
-                            Ok(()) => s.toast("正在启动常驻核心"),
-                            Err(error) => s.error = format!("{error:#}"),
-                        },
-                        CoreAction::Resume => s.submit(Job::Pause(false)),
-                        CoreAction::Pause => s.submit(Job::Pause(true)),
-                    }
-                    cx.notify();
-                }));
+            .min_h(px(46.))
+            .child(div().ml(px(5.)).size(px(8.)).rounded_full().bg(rgb(dot)))
+            .child(div().flex_1().child(label))
+            .when_some(action, |status, action| {
+                let (label, icon) = match action {
+                    CoreAction::Pause => ("暂停", icon!("M8 5v14M16 5v14")),
+                    CoreAction::Resume => ("恢复", icon!("M6 4l13 8-13 8z")),
+                    CoreAction::Start => ("启动", icon!("M6 4l13 8-13 8z")),
+                };
+                status.child(
+                    row()
+                        .id("core-status")
+                        .gap(px(4.))
+                        .px(px(5.))
+                        .h(px(32.))
+                        .rounded(px(6.))
+                        .text_color(cx.theme().muted_foreground)
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover_bg))
+                        .child(Icon::empty().data(icon).size(px(15.)))
+                        .child(label)
+                        .on_click(cx.listener(move |settings, _, _, cx| {
+                            match action {
+                                CoreAction::Start => match spawn_core(&settings.path) {
+                                    Ok(()) => settings.toast("正在启动常驻核心"),
+                                    Err(error) => settings.error = format!("{error:#}"),
+                                },
+                                CoreAction::Resume => settings.submit(Job::Pause(false)),
+                                CoreAction::Pause => settings.submit(Job::Pause(true)),
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+
+    fn page_heading(&self, cx: &Context<Self>) -> Div {
+        let detail = self
+            .enhance_tab
+            .filter(|_| self.view == 5)
+            .and_then(search::enhancement_module);
+        let module = detail.or_else(|| search::module_on_page(self.view));
+        let title = detail.map(ModuleId::label).unwrap_or(PAGES[self.view]);
+        let mut header = row().h(px(36.)).flex_shrink_0();
+        if detail.is_some() {
+            header = header.child(link_btn(
+                cx,
+                "enhance-back",
+                "‹ 效率增强",
+                |settings| {
+                    settings.go(5);
+                    Ok(())
+                },
+            ));
         }
-        capsule
+        header = header
+            .child(heading(title).text_size(px(25.)))
+            .child(div().flex_1());
+        if let Some(id) = module {
+            let enabled = self.draft.modules[&id];
+            header = header
+                .when(!enabled && self.draft.needs_listener(id), |line| {
+                    line.child(note("仅按应用", cx))
+                })
+                .child(module_switch(cx, id, enabled));
+        } else if self.view == 0 {
+            header = header.child(note(self.overview_count(), cx));
+        }
+        header
     }
 
     fn apply_recorded_hotkey(&mut self, target: HotkeyTarget, chord: String) {
@@ -926,7 +1005,7 @@ impl Settings {
 
 impl Render for Settings {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let pal = BrandPalette::for_preset(self.draft.theme.preset, cx.theme().is_dark());
+        let pal = BrandPalette::for_theme(&self.draft.theme, cx.theme().is_dark());
         if !search::page_available(&self.draft, self.view, None) {
             self.go(0);
         }
@@ -997,9 +1076,9 @@ impl Render for Settings {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(32.))
+            .h(px(34.))
             .px(px(10.))
-            .rounded(px((pal.radius - 2.0).max(4.0)))
+            .rounded(px(7.))
             .border_1()
             .border_color(cx.theme().border)
             .bg(rgb(pal.input))
@@ -1019,145 +1098,63 @@ impl Render for Settings {
                     )
                     .child(note("搜索设置", cx)),
             )
-            .child(kbd("Ctrl K", cx))
+            .child(note("Ctrl K", cx).text_size(px(12.)))
             .on_click(cx.listener(|s, _, w, c| s.search(w, c)));
 
+        let compact = w.viewport_size().height < px(740.);
+        let item_height = if compact { 32. } else { 36. };
+        let nav_button = |view| self.nav_button(view, &pal, cx).h(px(item_height));
         let mut nav_list = div()
             .id("nav-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px_3()
-            .py_1()
+            .px(px(11.))
+            .py(px(if compact { 1. } else { 2. }))
             .flex()
             .flex_col()
-            .gap_1()
-            .child(self.nav_button(0, &pal, cx))
-            .child(self.nav_button(2, &pal, cx))
-            .child(self.nav_button(1, &pal, cx))
-            .child(self.nav_button(4, &pal, cx))
-            .child(self.nav_button(5, &pal, cx))
-            .child(self.nav_button(3, &pal, cx))
+            .gap(px(if compact { 0. } else { 2. }));
+        for view in [0, 2, 1, 4, 5] {
+            if search::page_available(&self.draft, view, None) {
+                nav_list = nav_list.child(nav_button(view));
+            }
+        }
+        nav_list = nav_list
             .child(
                 div()
-                    .id("toggle-extensions-nav")
-                    .mt_2()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .text_color(cx.theme().muted_foreground)
-                    .hover(move |d| d.bg(rgb(pal.hover)))
-                    .child("扩展与集成")
-                    .child(
-                        Icon::empty()
-                            .data(if self.extensions_nav_open {
-                                icon!("M6 9l6 6 6-6")
-                            } else {
-                                icon!("M9 6l6 6-6 6")
-                            })
-                            .size(px(12.))
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.toggle_extensions_nav();
-                        cx.notify();
-                    })),
-            );
+                    .flex_shrink_0()
+                    .mx(px(11.))
+                    .my(px(if compact { 4. } else { 6. }))
+                    .h(px(1.))
+                    .bg(cx.theme().border),
+            )
+            .child(nav_button(3))
+            .child(nav_button(9));
         if self.extensions_nav_open {
+            let sub_item =
+                |item: Stateful<Div>| item.pl(px(24.)).text_size(px(13.)).h(px(item_height - 4.));
             for item in search::extension_nav_items(&self.draft) {
-                let running = self.module_running(item.id);
-                nav_list = nav_list.child(self.nav_item(
-                    format!("nav-ext-{:?}", item.id),
+                nav_list = nav_list.child(sub_item(self.nav_item(
                     item.id.label(),
                     module_icon(item.id),
                     item.target,
-                    Some((running, pal.ok)),
                     &pal,
                     cx,
-                ));
+                )));
             }
-            nav_list = nav_list.child(self.nav_item(
-                "nav-agent",
-                PAGES[7],
-                nav_svg(7),
-                search::Target::Page(7),
-                None,
-                &pal,
-                cx,
-            ));
-            nav_list = nav_list.child(self.nav_item(
-                "nav-custom-extensions",
-                PAGES[9],
-                nav_svg(9),
-                search::Target::Page(9),
-                None,
-                &pal,
-                cx,
-            ));
-        }
-
-        let mut appearance = segment_group(cx);
-        for mode in ThemeAppearance::ALL {
-            let label = if mode == ThemeAppearance::System {
-                "自动"
-            } else {
-                mode.label()
-            };
-            appearance = appearance.child(
-                segment_item(
-                    format!("appearance-{mode:?}"),
-                    label,
-                    self.draft.theme.appearance == mode,
-                    cx,
-                )
-                .flex_1()
-                .px_1()
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    if s.busy || s.draft.theme.appearance == mode {
-                        return;
-                    }
-                    s.draft.theme.appearance = mode;
-                    s.last_theme = s.draft.theme.clone();
-                    apply_theme(&s.last_theme, cx);
-                    s.changed();
-                    cx.notify();
-                })),
-            );
+            nav_list = nav_list.child(sub_item(nav_button(7)));
         }
         let footer = col()
             .flex_shrink_0()
-            .gap_2()
-            .px_3()
-            .py_3()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(self.nav_item(
-                "appearance-entry",
-                "外观与主题",
-                nav_svg(6),
-                search::Target::Page(6),
-                None,
-                &pal,
-                cx,
-            ))
-            .child(appearance)
-            .child(self.nav_item(
-                "about-entry",
-                PAGES[search::ABOUT],
-                nav_svg(search::ABOUT),
-                search::Target::Page(search::ABOUT),
-                Some((self.update_available, pal.accent)),
-                &pal,
-                cx,
-            ));
+            .gap(px(2.))
+            .px(px(11.))
+            .py(px(if compact { 4. } else { 12. }))
+            .child(nav_button(6))
+            .child(nav_button(search::ABOUT))
+            .child(self.core_status(&pal, cx));
         let nav = col()
             .gap_0()
-            .w(px(204.))
+            .w(px(196.))
             .flex_shrink_0()
             .bg(cx.theme().sidebar)
             .border_r_1()
@@ -1165,23 +1162,14 @@ impl Render for Settings {
             .child(
                 div()
                     .flex_shrink_0()
-                    .px_3()
-                    .pt_3()
-                    .pb(px(8.))
+                    .px(px(13.))
+                    .pt(px(if compact { 9. } else { 16. }))
+                    .pb(px(if compact { 4. } else { 7. }))
                     .child(search_trigger),
             )
             .child(nav_list)
             .child(footer);
 
-        let top = row()
-            .h(px(64.))
-            .px_6()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .flex_shrink_0()
-            .child(heading(PAGES[self.view]).text_size(px(22.)))
-            .child(div().flex_1())
-            .child(self.status_capsule(&pal, cx));
         let body = match self.view {
             1 => self.radial(w, cx),
             2 => self.pointer(w, cx),
@@ -1199,31 +1187,49 @@ impl Render for Settings {
             search::SELECTION_BAR => self.drag_tools(ModuleId::SelectionBar, cx),
             _ => self.overview(w, cx),
         };
-        let mut main = col().gap_0().flex_1().min_h_0().child(top);
-        main = main.child(
-            div()
-                .id((
-                    "body",
-                    if self.reviewing {
-                        PAGES.len()
-                    } else if self.scheme.is_some() {
-                        PAGES.len() + 1
-                    } else {
-                        self.view
+        let margin = ((f32::from(w.viewport_size().width) - 920.) / 6. + 28.).clamp(28., 48.);
+        let review_page = self.reviewing && self.view == 6;
+        let show_title = self.view != search::ABOUT && !review_page && self.scheme.is_none();
+        let page = col()
+            .w_full()
+            .max_w(px(880.))
+            .mx_auto()
+            .gap(px(23.))
+            .when(self.reviewing && !review_page, |page| {
+                page.child(row().child(link_btn(
+                    cx,
+                    "back-to-review",
+                    "‹ 返回检查变更",
+                    |settings| {
+                        settings.open_review();
+                        Ok(())
                     },
-                ))
+                )))
+            })
+            .when(show_title, |page| page.child(self.page_heading(cx)))
+            .child(body);
+        let scroll_id = if review_page {
+            PAGES.len()
+        } else if self.scheme.is_some() {
+            PAGES.len() + 1
+        } else if self.view == 5
+            && let Some(tab) = self.enhance_tab
+        {
+            PAGES.len() + 2 + tab
+        } else {
+            self.view
+        };
+        let mut main = col().gap_0().flex_1().min_h_0().child(
+            div()
+                .id(("body", scroll_id))
+                .track_scroll(&self.page_scroll)
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .px_6()
-                .py_5()
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(if self.view == 0 { 820. } else { 960. }))
-                        .mx_auto()
-                        .child(body),
-                ),
+                .px(px(margin))
+                .pt(px(if self.view == search::ABOUT { 38. } else { 30. }))
+                .pb(px(32.))
+                .child(page),
         );
         let dirty = self.dirty();
         let invalid = if dirty { self.validation().err() } else { None };
@@ -1278,9 +1284,9 @@ impl Render for Settings {
             main = main.child(
                 div()
                     .flex_shrink_0()
-                    .px_6()
-                    .pt_3()
-                    .child(div().max_w(px(960.)).mx_auto().child(banner)),
+                    .px(px(margin))
+                    .py_3()
+                    .child(div().max_w(px(880.)).mx_auto().child(banner)),
             );
         }
         let toast_el = self.toast.as_ref().map(|toast| {

@@ -79,17 +79,36 @@ impl Settings {
             Target::Page(_) => {}
             Target::Manage => self.managing = true,
             Target::Radial(pos) => self.pos = pos,
+            Target::RadialOptions => {
+                self.radial_options_open = true;
+                self.page_scroll.scroll_to_bottom();
+            }
             Target::NewProfile => self.creating = true,
-            Target::PointerAdvanced => self.advanced = true,
+            Target::PointerAdvanced => {
+                self.advanced = true;
+                self.page_scroll.scroll_to_bottom();
+            }
             Target::App(name) => self.app = name,
-            Target::Gesture { scope, rule } => self.open_gesture_rule(scope, rule),
-            Target::Trial => self.choose_template(None),
-            Target::Template(index) => self.choose_template(Some(index)),
-            Target::GestureAdvanced => self.gesture_advanced = true,
+            Target::Gesture { scope, rule } => {
+                self.trial_app = None;
+                self.gesture_groups_open = rule.is_none() && scope > 0;
+                self.open_gesture_rule(scope, rule);
+            }
+            Target::Template(index) => {
+                self.trial_app = None;
+                self.choose_template(index);
+            }
+            Target::GestureTriggers => self.gesture_triggers_open = true,
+            Target::GestureAdvanced => {
+                self.gesture_advanced = true;
+                self.page_scroll.scroll_to_bottom();
+            }
             Target::Enhancement { tab, item } => {
                 self.select_enhancement(tab);
                 self.enhance_item = item;
             }
+            Target::AvailableExtensions => self.extension_tab = 1,
+            Target::CustomExtensions => self.select_extension(0),
             Target::Extension(index) => self.select_extension(index),
             Target::Json => self.json = true,
         }

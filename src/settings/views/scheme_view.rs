@@ -34,6 +34,7 @@ fn compare(trial: &Trial, cfg: &Config, app: &str) -> String {
 
 impl Settings {
     pub(super) fn open_scheme(&mut self, target: &str) -> Result<()> {
+        ensure!(!self.reviewing, "请先完成变更检查");
         self.go(3);
         self.gesture_template = None;
         let Some(target) = app_rules::process_key(target) else {
@@ -65,6 +66,7 @@ impl Settings {
     }
 
     fn apply_batch(&mut self, next: Config, label: impl Into<String>) -> Result<()> {
+        ensure!(!self.reviewing, "请先完成变更检查");
         self.validation()?;
         config::validate(&next)?;
         ensure!(next != self.draft, "目标应用已使用相同的方案");

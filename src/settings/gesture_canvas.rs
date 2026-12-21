@@ -143,11 +143,93 @@ fn add_trial_stroke(
     Ok((scope, index))
 }
 
-fn stroke_path(origin: Point<Pixels>, pts: &[[f32; 2]]) -> Option<Path> {
+pub(super) fn preview_surface(cx: &App) -> Div {
+    let grid = cx.theme().border;
+    div().relative().bg(cx.theme().sidebar.opacity(0.7)).child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let mut dots = PathBuilder::stroke(px(1.5));
+                for top in (8..f32::from(bounds.size.height) as usize).step_by(16) {
+                    for left in (8..f32::from(bounds.size.width) as usize).step_by(16) {
+                        let start = bounds.origin + point(px(left as f32), px(top as f32));
+                        dots.move_to(start);
+                        dots.line_to(start + point(px(0.), px(1.5)));
+                    }
+                }
+                if let Ok(path) = dots.build() {
+                    window.paint_path(path, grid);
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full(),
+    )
+}
+
+pub(super) fn trace_preview(points: &[[f32; 2]], compact: bool, cx: &App) -> Div {
+    let surface = div().size_full();
+    let Some(&first) = points.first() else {
+        return surface;
+    };
+    let (mut low, mut high) = (first, first);
+    for sample in points {
+        for axis in 0..2 {
+            low[axis] = low[axis].min(sample[axis]);
+            high[axis] = high[axis].max(sample[axis]);
+        }
+    }
+    let diameter = if compact { 22. } else { 84. };
+    let scale = diameter / (high[0] - low[0]).max(high[1] - low[1]).max(1.);
+    let centered: Vec<_> = points
+        .iter()
+        .map(|sample| {
+            [
+                (sample[0] - (low[0] + high[0]) / 2.) * scale,
+                (sample[1] - (low[1] + high[1]) / 2.) * scale,
+            ]
+        })
+        .collect();
+    let color = cx.theme().primary;
+    surface.child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                paint_stroke(window, bounds.center(), &centered, compact, color);
+            },
+        )
+        .size_full(),
+    )
+}
+
+fn paint_stroke(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    points: &[[f32; 2]],
+    compact: bool,
+    color: Hsla,
+) {
+    let width = if compact { 2. } else { 3.2 };
+    if let Some(path) = stroke_path(origin, points, width) {
+        window.paint_path(path, color);
+    }
+    if !compact
+        && let Some(first) = points.first()
+        && let Some(dot) = dot_path(origin + point(px(first[0]), px(first[1])), 4.)
+    {
+        window.paint_path(dot, color);
+    }
+    if let Some(arrow) = arrow_path(origin, points, compact) {
+        window.paint_path(arrow, color);
+    }
+}
+
+fn stroke_path(origin: Point<Pixels>, pts: &[[f32; 2]], width: f32) -> Option<Path> {
     if pts.len() < 2 {
         return None;
     }
-    let mut b = PathBuilder::stroke(px(3.2));
+    let mut b = PathBuilder::stroke(px(width));
     b.move_to(origin + point(px(pts[0][0]), px(pts[0][1])));
     for p in &pts[1..] {
         b.line_to(origin + point(px(p[0]), px(p[1])));
@@ -155,7 +237,7 @@ fn stroke_path(origin: Point<Pixels>, pts: &[[f32; 2]]) -> Option<Path> {
     b.build().ok()
 }
 
-pub(super) fn dot_path(center: Point<Pixels>, r: f32) -> Option<Path> {
+fn dot_path(center: Point<Pixels>, r: f32) -> Option<Path> {
     let mut b = PathBuilder::fill();
     for i in 0..=16 {
         let a = i as f32 * std::f32::consts::TAU / 16.0;
@@ -170,7 +252,7 @@ pub(super) fn dot_path(center: Point<Pixels>, r: f32) -> Option<Path> {
     b.build().ok()
 }
 
-fn arrow_path(origin: Point<Pixels>, pts: &[[f32; 2]]) -> Option<Path> {
+fn arrow_path(origin: Point<Pixels>, pts: &[[f32; 2]], compact: bool) -> Option<Path> {
     let tip = *pts.last()?;
     let prev = pts
         .iter()
@@ -178,9 +260,9 @@ fn arrow_path(origin: Point<Pixels>, pts: &[[f32; 2]]) -> Option<Path> {
         .skip(1)
         .find(|p| (tip[0] - p[0]).hypot(tip[1] - p[1]) >= 4.0)?;
     let angle = (tip[1] - prev[1]).atan2(tip[0] - prev[0]);
-    let len = 11.0f32;
-    let spread = 28.0f32.to_radians();
-    let mut b = PathBuilder::stroke(px(2.8));
+    let len = if compact { 7. } else { 11. };
+    let spread = 35.0f32.to_radians();
+    let mut b = PathBuilder::stroke(px(if compact { 2. } else { 2.8 }));
     b.move_to(
         origin
             + point(
@@ -270,7 +352,7 @@ impl Settings {
                         let (scope, index) =
                             add_trial_stroke(&mut s.draft.gesture, &target, &s.gesture_points)?;
                         s.open_gesture_rule(scope, Some(index));
-                        s.toast("手势已加入草稿，添加动作后可启用");
+                        s.toast("手势已创建，添加动作后可启用");
                         Ok(())
                     },
                 )
@@ -310,7 +392,7 @@ impl Settings {
                         &matched.rule.sign,
                         false,
                     )?;
-                    s.toast("规则已在草稿中停用");
+                    s.toast("规则已停用");
                     Ok(())
                 },
             ));
@@ -500,7 +582,6 @@ impl Settings {
         } else {
             cx.theme().muted_foreground
         };
-        let grid_color = cx.theme().border;
         let origin = Rc::new(Cell::new(Point::default()));
         let down_origin = origin.clone();
         let rdown_origin = origin.clone();
@@ -510,28 +591,7 @@ impl Settings {
         let paint = canvas(
             move |b, _, _| origin.set(b.origin),
             move |bounds, _, w, _| {
-                let mut guide = PathBuilder::stroke(px(1.0));
-                let cx_pt = bounds.origin.x + px(CANVAS_W / 2.0);
-                let cy_pt = bounds.origin.y + px(CANVAS_H / 2.0);
-                guide.move_to(point(cx_pt, bounds.origin.y + px(10.0)));
-                guide.line_to(point(cx_pt, bounds.origin.y + px(CANVAS_H - 10.0)));
-                guide.move_to(point(bounds.origin.x + px(10.0), cy_pt));
-                guide.line_to(point(bounds.origin.x + px(CANVAS_W - 10.0), cy_pt));
-                if let Ok(path) = guide.build() {
-                    w.paint_path(path, grid_color);
-                }
-                if let Some(path) = stroke_path(bounds.origin, &paint_points) {
-                    w.paint_path(path, stroke_color);
-                }
-                if let Some(first) = paint_points.first()
-                    && let Some(dot) =
-                        dot_path(bounds.origin + point(px(first[0]), px(first[1])), 4.0)
-                {
-                    w.paint_path(dot, stroke_color);
-                }
-                if let Some(arrow) = arrow_path(bounds.origin, &paint_points) {
-                    w.paint_path(arrow, stroke_color);
-                }
+                paint_stroke(w, bounds.origin, &paint_points, false, stroke_color);
             },
         )
         .absolute()
@@ -544,17 +604,21 @@ impl Settings {
             [x.clamp(0.0, CANVAS_W), y.clamp(0.0, CANVAS_H)]
         };
 
-        let board = div()
+        let template = selected
+            .and_then(|index| self.draft.gesture.templates.get(index))
+            .filter(|_| points.is_empty() && self.trial_app.is_none());
+        let board = preview_surface(cx)
             .id("gesture-draw-pad")
-            .relative()
             .w(px(CANVAS_W))
             .h(px(CANVAS_H))
             .rounded_lg()
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().background)
             .child(paint)
-            .when(points.is_empty(), |d| {
+            .when_some(template, |surface, template| {
+                surface.child(trace_preview(&template.points, false, cx))
+            })
+            .when(points.is_empty() && template.is_none(), |d| {
                 d.child(
                     div()
                         .size_full()
@@ -647,7 +711,7 @@ impl Settings {
                     })),
             );
         }
-        col().gap_2().child(title).child(board)
+        col().gap_2().child(title).child(board.mx_auto())
     }
 
     pub(super) fn gesture_pad(
@@ -719,7 +783,7 @@ impl Settings {
             let index =
                 edit::save_template(&mut s.draft.gesture, selected, &name, &s.gesture_points)?;
             s.choose_template(Some(index));
-            s.toast(format!("「{name}」已加入草稿"));
+            s.toast(format!("已更新模板「{name}」"));
             Ok(())
         });
         panel = panel.child(

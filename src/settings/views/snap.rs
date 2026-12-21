@@ -46,7 +46,7 @@ fn preview(config: &SnapConfig, cx: &App) -> Div {
 impl Settings {
     pub(super) fn snap_settings(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
         let config = self.draft.window_enhance.snap.clone();
-        let mut panel = col().gap_2().child(
+        let mut panel = card(cx).gap_3().child(
             row()
                 .justify_between()
                 .child(heading("拖动窗口吸附"))

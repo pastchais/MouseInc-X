@@ -76,7 +76,7 @@ fn gesture(desktop: &mut Desktop, cfg: &Config, scope: usize) -> Result<()> {
     let settings = &cfg.gesture;
     ensure!(
         settings.triggers.iter().any(|trigger| trigger.enabled),
-        "请先在「触发键与设置」中启用手势按键"
+        "请先在「鼠标手势 → 触发键」中启用手势按键"
     );
     let mut buttons: Vec<&'static str> = Vec::new();
     for trigger in settings.triggers.iter().filter(|trigger| trigger.enabled) {

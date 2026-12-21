@@ -62,6 +62,11 @@ fn excluded_apps(cfg: &Config, id: ModuleId) -> &[String] {
 }
 
 impl Config {
+    #[cfg(feature = "settings-ui")]
+    pub fn has_custom_colors(&self) -> bool {
+        self.theme.accent_color.is_some() || self.pointer.halo_color.is_some()
+    }
+
     pub fn installed(&self, id: ModuleId) -> bool {
         ModuleId::AVAILABLE.contains(&id) && !self.uninstalled.contains(&id)
     }

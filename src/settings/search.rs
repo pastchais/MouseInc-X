@@ -3,16 +3,16 @@ use crate::{
     modules::ModuleId,
 };
 pub const PAGES: [&str; 15] = [
-    "功能模块",
+    "模块总览",
     ModuleId::RadialMenu.label(),
     ModuleId::PointerLocator.label(),
     "应用规则",
     ModuleId::MouseGesture.label(),
     "效率增强",
-    "外观与配置",
+    "外观与主题",
     "Agent 接入",
     "桌面练习",
-    "自定义扩展",
+    "扩展与集成",
     "关于",
     ModuleId::LiveEcho.label(),
     ModuleId::BongoCat.label(),
@@ -174,7 +174,7 @@ pub(super) fn enhancement_module(tab: usize) -> Option<ModuleId> {
         .map(|navigation| navigation.id)
 }
 
-fn module_on_page(page: usize) -> Option<ModuleId> {
+pub(super) fn module_on_page(page: usize) -> Option<ModuleId> {
     MODULE_NAVIGATION
         .iter()
         .find(|navigation| navigation.route == ModuleRoute::Page(page))
@@ -205,15 +205,18 @@ pub enum Target {
     Page(usize),
     Manage,
     Radial(Position),
+    RadialOptions,
     PointerAdvanced,
     NewProfile,
     App(String),
     Gesture { scope: usize, rule: Option<usize> },
-    Trial,
-    Template(usize),
+    Template(Option<usize>),
+    GestureTriggers,
     GestureAdvanced,
     Enhancement { tab: usize, item: usize },
     Json,
+    AvailableExtensions,
+    CustomExtensions,
     Extension(usize),
 }
 
@@ -222,13 +225,16 @@ impl Target {
         match self {
             Self::Page(view) => *view,
             Self::Manage => 0,
-            Self::Radial(_) | Self::NewProfile => 1,
+            Self::Radial(_) | Self::RadialOptions | Self::NewProfile => 1,
             Self::PointerAdvanced => 2,
             Self::App(_) => 3,
-            Self::Gesture { .. } | Self::Trial | Self::Template(_) | Self::GestureAdvanced => 4,
+            Self::Gesture { .. }
+            | Self::Template(_)
+            | Self::GestureTriggers
+            | Self::GestureAdvanced => 4,
             Self::Enhancement { .. } => 5,
             Self::Json => 6,
-            Self::Extension(_) => 9,
+            Self::AvailableExtensions | Self::CustomExtensions | Self::Extension(_) => 9,
         }
     }
 }
@@ -307,16 +313,17 @@ impl Index {
         for view in [0, 8, ABOUT].into_iter().chain(grouped) {
             if page_available(cfg, view, None) {
                 let aliases = match view {
+                    0 => "功能模块",
                     1 => "RadialMenu",
                     ABOUT => {
-                        "关于 更新 软件更新 版本 优化线路 代理 回滚 日志 诊断 诊断包 GitHub 发布记录"
+                        "关于 更新 软件更新 版本 优化线路 代理 回滚 回退 日志 诊断 诊断包 GitHub 发布记录"
                     }
                     2 => "PointerLocator 鼠标放大",
-                    4 => "MouseGesture 手势包 预设 侧键 中键 修饰键",
+                    4 => "MouseGesture 手势包 预设",
                     3 => "应用方案 复制 共享",
-                    6 => "保存前检查 冲突 场景 工作 游戏 录屏 模块导入导出 分享",
+                    6 => "外观与配置 保存前检查 冲突 场景 工作 游戏 录屏 模块导入导出 分享 强调色",
                     BONGOCAT => "外部桌宠 官方桌面版 Live2D 下载 绑定 检测",
-                    9 => "动作扩展 添加扩展 删除扩展",
+                    9 => "已安装",
                     SUPER_DRAG => "拖拽暂存 超级拖拽 拖动 文字 链接 文件 搜索",
                     SELECTION_BAR => "选中 复制 搜索",
                     PRESENTATION => {
@@ -353,6 +360,8 @@ impl Index {
             "更改位置 自定义目录 便携目录 默认目录 清理缓存 恢复默认位置 打开目录",
         );
         index.add("JSON 预览", Json, "预览 JSON");
+        index.add("可用扩展", AvailableExtensions, "安装扩展");
+        index.add("自定义扩展", CustomExtensions, "动作扩展 添加扩展 删除扩展");
         for (preset, alias) in [
             (ThemePreset::Graphite, "曜石青 石墨精密 graphite"),
             (ThemePreset::Tactile, "素陶暖 工业机械 tactile"),
@@ -390,16 +399,25 @@ impl Index {
         if cfg.installed(ModuleId::MouseGesture) {
             index.add(
                 "手势试画与模板",
-                Trial,
+                Template(None),
                 "手势模板 手绘试画 导出 GIF 动图 继承全局 覆写 冲突 Sign",
             );
             index.add(
-                "识别与外观",
+                "手势触发键",
+                GestureTriggers,
+                "侧键 中键 修饰键 触发键与设置",
+            );
+            index.add(
+                "识别与轨迹设置",
                 GestureAdvanced,
-                "高级 手势灵敏度 轨迹 排除应用",
+                "识别与外观 高级 手势灵敏度 轨迹 排除应用",
             );
             for (i, template) in cfg.gesture.templates.iter().enumerate() {
-                index.add(format!("{} · 模板", template.sign), Template(i), "手势模板");
+                index.add(
+                    format!("{} · 模板", template.sign),
+                    Template(Some(i)),
+                    "手势模板",
+                );
             }
             for (i, rule) in cfg.gesture.global_rules.iter().enumerate() {
                 index.add(
@@ -509,9 +527,9 @@ impl Index {
                 "呼出热键 hotkey",
             );
             index.add(
-                "选择方式与圆盘主题",
-                Page(1),
-                "智能选择 按住划选 点击选择 Auto Hold Tap",
+                "圆盘与页面设置",
+                RadialOptions,
+                "选择方式与圆盘主题 智能选择 按住划选 点击选择 Auto Hold Tap",
             );
             index.add("新建应用盘", NewProfile, "Profile");
             index.sectors(&cfg.radial.pages, &Position::default(), "全局默认");
@@ -585,6 +603,17 @@ fn grouped_pages_keep_their_ids_and_search_targets() {
     }
     for query in ["关于", "软件更新", "优化线路", "诊断包", "发布记录"] {
         assert_eq!(search(&cfg, query)[0].target, Target::Page(ABOUT));
+    }
+    for (query, target) in [
+        ("功能模块", Target::Page(0)),
+        ("外观与配置", Target::Page(6)),
+        ("动作扩展", Target::CustomExtensions),
+        ("安装扩展", Target::AvailableExtensions),
+        ("圆盘主题", Target::RadialOptions),
+        ("触发键", Target::GestureTriggers),
+        ("识别与外观", Target::GestureAdvanced),
+    ] {
+        assert_eq!(search(&cfg, query)[0].target, target, "{query}");
     }
     for obsolete in ["Keycast", "像素猫", "翻译"] {
         assert!(search(&cfg, obsolete).is_empty());

@@ -260,6 +260,7 @@ impl Render for Player {
         }
         let mut controls = row()
             .gap_2()
+            .flex_wrap()
             .child(
                 Button::new(SharedString::from(format!("gif-play-{}", self.id)))
                     .compact()

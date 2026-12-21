@@ -199,6 +199,7 @@ pub fn import_settings(cfg: &mut Config, suite: LegacySuite) -> Result<String> {
 
 impl Settings {
     pub fn open_setup(&mut self) -> Result<()> {
+        ensure!(!self.reviewing, "请先完成变更检查");
         self.validation()?;
         self.setup_completion_pending = false;
         self.show_setup_completion = false;
@@ -269,14 +270,14 @@ impl Settings {
     }
 
     pub fn setup_page(&mut self, setup: &Setup, cx: &mut Context<Self>) -> Div {
-        let pal = BrandPalette::for_preset(self.draft.theme.preset, cx.theme().is_dark());
+        let pal = BrandPalette::for_theme(&self.draft.theme, cx.theme().is_dark());
         let mut left = col()
             .flex_1()
             .gap_2()
             .px_6()
             .py_5()
             .justify_center()
-            .child(heading("选择起始配置").text_size(px(24.)).mb_3());
+            .child(heading("选择起始配置").text_size(px(25.)).mb_3());
         for (pack, title, desc, icon) in [
             (Pack::Everyday, "日常使用", "指针定位、灵控圆盘", 2),
             (Pack::Work, "开发办公", "增加手势、屏幕边角和剪贴板", 5),
@@ -371,15 +372,13 @@ impl Settings {
         if let Some(report) = &setup.report {
             left = left.child(note(report.clone(), cx));
         }
-        if setup.selection.is_none() {
-            left = left.child(card(cx).child(heading("预设影响")));
-        } else if setup.effects.is_empty() {
+        if setup.selection.is_some() && setup.effects.is_empty() {
             left = left.child(
                 card(cx)
                     .child(heading("预设影响"))
                     .child(note("与当前配置一致", cx)),
             );
-        } else {
+        } else if !setup.effects.is_empty() {
             let mut effects = col().gap_2().child(heading(format!(
                 "预设影响 · {} 项变化",
                 setup.effects.len()

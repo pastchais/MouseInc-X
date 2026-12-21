@@ -4,6 +4,14 @@ use anyhow::{Context, Result};
 use tiny_skia::*;
 use windows::Win32::Foundation::{POINT, RECT};
 
+pub(crate) fn halo_radius(scale: f32) -> f32 {
+    18. + 6. * scale
+}
+
+pub(crate) fn spotlight_radius(scale: f32) -> f32 {
+    56. + 16. * scale
+}
+
 fn alpha(base: u8, fade: f32) -> u8 {
     (base as f32 * fade.clamp(0.0, 1.0)).round() as u8
 }
@@ -75,7 +83,7 @@ pub(crate) fn draw_buffered(
     let fade = effect.fade.clamp(0.0, 1.0);
     let (cx, cy) = (x as f32, y as f32);
     if halo {
-        let r = unit * (18. + 6. * scale);
+        let r = unit * halo_radius(scale);
         let circle = PathBuilder::from_circle(cx, cy, r).unwrap();
         let outer = PathBuilder::from_circle(cx, cy, r + 7.5 * unit).unwrap();
         let mut paint = Paint {
@@ -190,7 +198,7 @@ fn draw_spotlight(
     let fade = effect.fade.clamp(0.0, 1.0);
     let cx = (pos.x - monitor.left) as f32;
     let cy = (pos.y - monitor.top) as f32;
-    let inner = (56.0 + 16.0 * scale) * unit;
+    let inner = spotlight_radius(scale) * unit;
     let outer = cx
         .hypot(cy)
         .max((w as f32 - cx).hypot(cy))

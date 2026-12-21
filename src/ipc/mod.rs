@@ -69,6 +69,8 @@ pub enum Reply {
     ClipboardHistory(Vec<String>),
     Status {
         version: String,
+        #[serde(default)]
+        supports_custom_colors: bool,
         paused: bool,
         #[serde(default)]
         manual_paused: bool,
@@ -166,11 +168,13 @@ mod tests {
         match reply.body {
             Reply::Status {
                 version,
+                supports_custom_colors,
                 running,
                 module_switches,
                 ..
             } => {
                 assert_eq!(version, "0.10.0");
+                assert!(!supports_custom_colors);
                 assert_eq!(running, vec![ModuleId::LiveEcho]);
                 assert_eq!(
                     module_switches,
@@ -251,7 +255,11 @@ mod tests {
         assert!(matches!(observer.request(Request::GetConfig)?,Reply::Config(c) if *c==saved));
         assert!(matches!(
             observer.request(Request::GetStatus)?,
-            Reply::Status { paused: false, .. }
+            Reply::Status {
+                paused: false,
+                supports_custom_colors: true,
+                ..
+            }
         ));
         assert!(matches!(
             observer.request(Request::SetPaused(true))?,

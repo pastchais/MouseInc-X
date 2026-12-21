@@ -1,4 +1,4 @@
-use crate::config::{Config, ThemeAppearance, ThemeConfig, ThemePreset};
+use crate::config::{AccentColor, Config, ThemeAppearance, ThemeConfig, ThemePreset};
 use anyhow::{Context, Result, ensure};
 use std::{
     sync::{
@@ -132,19 +132,70 @@ pub fn hex_rgb(c: u32) -> [u8; 3] {
     ]
 }
 
+impl AccentColor {
+    #[cfg(feature = "settings-ui")]
+    pub const ALL: [Self; 8] = [
+        Self::Blue,
+        Self::Violet,
+        Self::Purple,
+        Self::Rose,
+        Self::Orange,
+        Self::Green,
+        Self::Cyan,
+        Self::Slate,
+    ];
+
+    #[cfg(any(feature = "settings-ui", test))]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blue => "蓝色",
+            Self::Violet => "蓝紫色",
+            Self::Purple => "紫色",
+            Self::Rose => "玫红色",
+            Self::Orange => "橙色",
+            Self::Green => "绿色",
+            Self::Cyan => "青色",
+            Self::Slate => "石板灰",
+        }
+    }
+
+    pub fn rgb(self, dark: bool) -> u32 {
+        let (light, night) = match self {
+            Self::Blue => (0x3467d6, 0x83aaff),
+            Self::Violet => (0x7052c8, 0xb59aff),
+            Self::Purple => (0x9944a1, 0xe59def),
+            Self::Rose => (0xbf395e, 0xff98ae),
+            Self::Orange => (0xb05211, 0xffac6c),
+            Self::Green => (0x087b68, 0x56d5b8),
+            Self::Cyan => (0x087592, 0x70cbe7),
+            Self::Slate => (0x53637d, 0xb2bfd4),
+        };
+        if dark { night } else { light }
+    }
+}
+
+fn mix(base: u32, tint: u32, percent: u32) -> u32 {
+    let channel = |shift: u32| {
+        let from = (base >> shift) & 255;
+        let to = (tint >> shift) & 255;
+        ((from * (100 - percent) + to * percent) / 100) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
 impl BrandPalette {
     pub fn for_preset(preset: ThemePreset, dark: bool) -> Self {
         match (preset, dark) {
             (ThemePreset::Graphite, true) => Self {
                 preset,
                 dark,
-                bg: 0x0f1114,
-                sidebar: 0x13161a,
-                card: 0x16191e,
+                bg: 0x1d2225,
+                sidebar: 0x171b1e,
+                card: 0x23292c,
                 popover: 0x1b1f25,
                 input: 0x111317,
-                border: 0x2a303a,
-                hover: 0x212730,
+                border: 0x343f43,
+                hover: 0x2b3337,
                 fg: 0xedf0f2,
                 muted: 0xa3abb6,
                 accent: 0x18b89b,
@@ -170,8 +221,8 @@ impl BrandPalette {
             (ThemePreset::Graphite, false) => Self {
                 preset,
                 dark,
-                bg: 0xf6f8f8,
-                sidebar: 0xeef2f2,
+                bg: 0xffffff,
+                sidebar: 0xf4f8f7,
                 card: 0xffffff,
                 popover: 0xffffff,
                 input: 0xffffff,
@@ -202,9 +253,9 @@ impl BrandPalette {
             (ThemePreset::Tactile, true) => Self {
                 preset,
                 dark,
-                bg: 0x151412,
-                sidebar: 0x191715,
-                card: 0x1d1b18,
+                bg: 0x22201d,
+                sidebar: 0x1b1916,
+                card: 0x292621,
                 popover: 0x25221e,
                 input: 0x171513,
                 border: 0x3a3630,
@@ -234,8 +285,8 @@ impl BrandPalette {
             (ThemePreset::Tactile, false) => Self {
                 preset,
                 dark,
-                bg: 0xf4f1ea,
-                sidebar: 0xebe6dc,
+                bg: 0xfffdf8,
+                sidebar: 0xf6f3ed,
                 card: 0xfcfbf7,
                 popover: 0xffffff,
                 input: 0xffffff,
@@ -266,72 +317,102 @@ impl BrandPalette {
             (ThemePreset::Fluent, true) => Self {
                 preset,
                 dark,
-                bg: 0x18191e,
-                sidebar: 0x1c1e25,
-                card: 0x202228,
-                popover: 0x262931,
-                input: 0x1b1d22,
-                border: 0x383b46,
-                hover: 0x2d3039,
-                fg: 0xf3f4f7,
-                muted: 0xa4a9b6,
-                accent: 0x7aa7e8,
-                accent_hover: 0x6a97dc,
-                accent_active: 0x5a87cc,
+                bg: 0x202329,
+                sidebar: 0x191c22,
+                card: 0x262a32,
+                popover: 0x2b3039,
+                input: 0x262a32,
+                border: 0x393f4b,
+                hover: 0x303641,
+                fg: 0xe7edf7,
+                muted: 0x9ba8bc,
+                accent: AccentColor::Blue.rgb(true),
+                accent_hover: 0x96b7ff,
+                accent_active: 0x7398ed,
                 accent_fg: 0x0c1a2e,
-                ok: 0x7aa7e8,
-                nav_active_bg: 0x2b3444,
-                nav_active_fg: 0xf4f7fc,
-                switch_off: 0x424754,
-                radius: 10.0,
-                logo_bg: 0x242a35,
+                ok: 0x55c997,
+                nav_active_bg: 0x293b59,
+                nav_active_fg: 0xa6c5ff,
+                switch_off: 0x454c59,
+                radius: 7.0,
+                logo_bg: 0x293c60,
                 logo_fg: 0xf4f7fb,
                 radial_base: [32, 34, 40, 238],
                 radial_border: [255, 255, 255, 34],
-                radial_active: [122, 167, 232, 248],
+                radial_active: [131, 170, 255, 248],
                 radial_tile_active: [73, 94, 126, 255],
                 radial_center: [23, 25, 29, 248],
                 radial_text: [243, 244, 247, 255],
                 radial_muted: [164, 169, 182, 255],
-                halo: [122, 167, 232, 255],
+                halo: [131, 170, 255, 255],
             },
             (ThemePreset::Fluent, false) => Self {
                 preset,
                 dark,
-                bg: 0xf4f5f8,
-                sidebar: 0xedeff4,
+                bg: 0xffffff,
+                sidebar: 0xf5f7fa,
                 card: 0xffffff,
                 popover: 0xffffff,
                 input: 0xffffff,
-                border: 0xd5d9e3,
-                hover: 0xdfe4ed,
-                fg: 0x151820,
-                muted: 0x4e5564,
-                accent: 0x315eb8,
-                accent_hover: 0x2950a0,
-                accent_active: 0x214387,
+                border: 0xdfe5ee,
+                hover: 0xe9eef6,
+                fg: 0x202c40,
+                muted: 0x607088,
+                accent: AccentColor::Blue.rgb(false),
+                accent_hover: 0x2b5dc5,
+                accent_active: 0x214da7,
                 accent_fg: 0xffffff,
-                ok: 0x315eb8,
-                nav_active_bg: 0xdde5f4,
-                nav_active_fg: 0x274c98,
-                switch_off: 0xc3cad8,
-                radius: 10.0,
-                logo_bg: 0x1c2740,
+                ok: 0x22835d,
+                nav_active_bg: 0xe0eafd,
+                nav_active_fg: 0x2859ba,
+                switch_off: 0xcad3e0,
+                radius: 7.0,
+                logo_bg: 0x192946,
                 logo_fg: 0xffffff,
                 radial_base: [247, 249, 252, 244],
                 radial_border: [15, 23, 42, 34],
-                radial_active: [49, 94, 184, 248],
+                radial_active: [52, 103, 214, 248],
                 radial_tile_active: [199, 212, 236, 255],
                 radial_center: [232, 238, 247, 250],
                 radial_text: [21, 24, 32, 255],
                 radial_muted: [85, 92, 107, 255],
-                halo: [49, 94, 184, 255],
+                halo: [52, 103, 214, 255],
             },
         }
     }
 
+    pub fn for_theme(cfg: &ThemeConfig, dark: bool) -> Self {
+        let mut palette = Self::for_preset(cfg.preset, dark);
+        let Some(choice) = cfg.accent_color else {
+            return palette;
+        };
+        let accent = choice.rgb(dark);
+        if palette.accent == accent {
+            return palette;
+        }
+        let [red, green, blue] = hex_rgb(accent);
+        palette.accent = accent;
+        palette.accent_hover = mix(accent, if dark { 0xffffff } else { 0 }, 9);
+        palette.accent_active = mix(accent, 0, 16);
+        palette.nav_active_bg = mix(palette.sidebar, accent, if dark { 23 } else { 12 });
+        palette.nav_active_fg = mix(accent, palette.fg, 16);
+        palette.halo = [red, green, blue, 255];
+        palette.radial_active = [red, green, blue, 248];
+        let [red, green, blue] = hex_rgb(mix(palette.bg, accent, if dark { 40 } else { 23 }));
+        palette.radial_tile_active = [red, green, blue, 255];
+        palette
+    }
+
+    pub fn pointer_halo(&self, cfg: &crate::config::PointerConfig) -> [u8; 4] {
+        let Some(choice) = cfg.halo_color else {
+            return self.halo;
+        };
+        let [red, green, blue] = hex_rgb(choice.rgb(self.dark));
+        [red, green, blue, 255]
+    }
+
     pub fn resolve(cfg: &ThemeConfig) -> Self {
-        Self::for_preset(cfg.preset, is_dark(cfg))
+        Self::for_theme(cfg, is_dark(cfg))
     }
 
     pub fn radial(cfg: &Config) -> Self {
@@ -340,7 +421,7 @@ impl BrandPalette {
         } else {
             !cfg.radial.light_theme
         };
-        Self::for_preset(cfg.theme.preset, dark)
+        Self::for_theme(&cfg.theme, dark)
     }
 }
 
@@ -502,6 +583,37 @@ pub fn create_hicon(size: u32, cfg: &ThemeConfig) -> Result<HICON> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_colors_are_optional_and_pointer_overrides_stay_local() -> Result<()> {
+        let mut cfg = Config::default();
+        let original = serde_json::to_value(&cfg)?;
+        assert!(original["theme"].get("accent_color").is_none());
+        assert!(original["pointer"].get("halo_color").is_none());
+        cfg = serde_json::from_value(original)?;
+        for dark in [false, true] {
+            let mut theme = ThemeConfig::default();
+            let default = BrandPalette::for_theme(&theme, dark);
+            theme.accent_color = Some(AccentColor::Blue);
+            let blue = BrandPalette::for_theme(&theme, dark);
+            assert_eq!(blue.radial_tile_active, default.radial_tile_active);
+            theme.preset = ThemePreset::Graphite;
+            theme.accent_color = Some(AccentColor::Rose);
+            let palette = BrandPalette::for_theme(&theme, dark);
+            assert_eq!(palette.accent, AccentColor::Rose.rgb(dark));
+            assert_eq!(palette.pointer_halo(&cfg.pointer), palette.halo);
+            cfg.pointer.halo_color = Some(AccentColor::Green);
+            assert_eq!(
+                palette.pointer_halo(&cfg.pointer)[..3],
+                hex_rgb(AccentColor::Green.rgb(dark))
+            );
+            assert_eq!(palette.halo[..3], hex_rgb(palette.accent));
+            let restored: ThemeConfig = serde_json::from_value(serde_json::to_value(&theme)?)?;
+            assert_eq!(restored, theme);
+            cfg.pointer.halo_color = None;
+        }
+        Ok(())
+    }
 
     #[test]
     fn resolves_all_presets_and_renders_logo_a() {

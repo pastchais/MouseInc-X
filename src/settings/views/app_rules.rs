@@ -71,11 +71,12 @@ fn icon_box(icon: Option<Arc<RenderImage>>, size: f32, cx: &App) -> Div {
             )
             .size_full(),
         ),
-        None => div()
-            .size(px(size))
-            .flex_shrink_0()
-            .rounded(px(4.))
-            .bg(cx.theme().muted),
+        None => div().size(px(size)).flex_shrink_0().child(
+            Icon::empty()
+                .data(nav_svg(3))
+                .size(px(size))
+                .text_color(cx.theme().muted_foreground),
+        ),
     }
 }
 
@@ -254,6 +255,28 @@ fn rule_status(cfg: &Config, app: &str, id: ModuleId) -> Option<&'static str> {
     }
 }
 
+fn rule_summary(cfg: &Config, name: &str, policy: &config::AppPolicy) -> String {
+    let mut parts = Vec::new();
+    if let Some(profile) = &policy.profile_id {
+        parts.push(format!("圆盘 · {profile}"));
+    }
+    if gesture_scope(&cfg.gesture, name).is_some() {
+        parts.push("自定义手势".to_owned());
+    }
+    if let Some((module, enabled)) = policy.modules.first_key_value() {
+        if policy.modules.len() == 1 {
+            let action = if *enabled { "开启" } else { "关闭" };
+            parts.push(format!("{action}{}", module.label()));
+        } else {
+            parts.push(format!("{} 项模块规则", policy.modules.len()));
+        }
+    }
+    if parts.is_empty() {
+        return "跟随全局".into();
+    }
+    parts.join(" · ")
+}
+
 impl Settings {
     pub(super) fn begin_trial(&mut self, name: &str) -> Result<()> {
         self.draft.require_installed(ModuleId::MouseGesture)?;
@@ -418,11 +441,13 @@ impl Settings {
         let scanning_apps = self.picker_active;
         let scan = Button::new("scan-apps")
             .compact()
+            .primary()
             .label(if expanded {
                 "收起运行列表"
             } else {
-                "从运行中选择"
+                "添加应用"
             })
+            .tooltip("从运行中选择应用")
             .on_click(cx.listener(|s, _, _, cx| {
                 if s.controls.scan_apps.take().is_some() || s.running_apps.take().is_some() {
                     cx.notify();
@@ -462,18 +487,28 @@ impl Settings {
         let foreground = cx.theme().foreground;
         let crosshair = div()
             .id("window-picker")
-            .h(px(26.))
+            .h(px(32.))
             .px(px(10.))
             .flex()
             .items_center()
-            .rounded_md()
+            .gap_2()
+            .rounded(px(7.))
             .border_1()
             .border_color(if scanning_apps { primary } else { border })
             .bg(if scanning_apps { sidebar_accent } else { muted })
-            .text_size(px(12.5))
+            .text_size(px(14.))
             .text_color(if scanning_apps { primary } else { foreground })
             .cursor_pointer()
-            .when(!scanning_apps, move |d| d.hover(move |s| s.bg(accent)))
+            .when(!scanning_apps, move |line| {
+                line.hover(move |style| style.bg(accent))
+            })
+            .child(
+                Icon::empty()
+                    .data(icon!(
+                        "M12 2v5m0 10v5M2 12h5m10 0h5M4 12a8 8 0 1 0 16 0a8 8 0 1 0-16 0"
+                    ))
+                    .size(px(16.)),
+            )
             .child(if scanning_apps {
                 "拖到目标窗口…"
             } else {
@@ -483,13 +518,10 @@ impl Settings {
                 MouseButton::Left,
                 cx.listener(|s, _, _, cx| s.start_picker(cx)),
             );
-        let mut picker = col().gap_2().child(
+        let mut picker = col().gap_3().child(
             row()
-                .items_center()
-                .gap_2()
                 .flex_wrap()
-                .child(scan)
-                .child(crosshair)
+                .child(heading("应用").flex_1())
                 .child(link_btn(
                     cx,
                     "manual-app",
@@ -498,11 +530,13 @@ impl Settings {
                     } else {
                         "手动输入"
                     },
-                    |s| {
-                        s.manual_app = !s.manual_app;
+                    |settings| {
+                        settings.manual_app = !settings.manual_app;
                         Ok(())
                     },
-                )),
+                ))
+                .child(crosshair)
+                .child(scan),
         );
         if self.manual_app {
             let (field, name) = self.new_name("进程名，如 chrome.exe", w, cx);
@@ -605,30 +639,54 @@ impl Settings {
             return picker.child(list);
         }
         if self.draft.app_profiles.is_empty() {
-            return picker;
+            return picker.child(note("暂无应用规则", cx));
         }
-        let mut list = row()
-            .flex_wrap()
-            .gap_1()
+        let mut list = settings_group(cx)
             .id("saved-apps")
-            .max_h(px(126.))
+            .max_h(px(218.))
             .overflow_y_scroll();
-        for name in self.draft.app_profiles.keys() {
+        for (index, (name, policy)) in self.draft.app_profiles.iter().enumerate() {
             let key = name.clone();
+            let selected = name == &self.app;
             list = list.child(
-                pill_chip(
-                    cx,
-                    format!("app-{name}"),
-                    name.clone(),
-                    name == &self.app,
-                    move |s| {
-                        s.app = key.clone();
-                        s.clear_controls();
-                        Ok(())
-                    },
-                )
-                .max_w_full()
-                .truncate(),
+                settings_row(cx)
+                    .id(format!("app-{name}"))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .when(index > 0, |line| line.border_t_1())
+                    .when(selected, |line| line.bg(sidebar_accent).text_color(primary))
+                    .when(!selected, move |line| {
+                        line.hover(move |style| style.bg(accent))
+                    })
+                    .child(icon_box(self.icon_for(name), 22., cx))
+                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .child(
+                        note(rule_summary(&self.draft, name, policy), cx)
+                            .max_w(relative(0.52))
+                            .truncate(),
+                    )
+                    .child(
+                        Icon::empty()
+                            .data(if selected {
+                                icon!("M6 9l6 6 6-6")
+                            } else {
+                                icon!("M9 5l7 7-7 7")
+                            })
+                            .size(px(16.))
+                            .text_color(if selected {
+                                primary
+                            } else {
+                                cx.theme().muted_foreground
+                            }),
+                    )
+                    .on_click(cx.listener(move |settings, _, _, cx| {
+                        if settings.busy || settings.app == key {
+                            return;
+                        }
+                        settings.app.clone_from(&key);
+                        settings.clear_controls();
+                        cx.notify();
+                    })),
             );
         }
         picker.child(list)
@@ -638,87 +696,79 @@ impl Settings {
         if let Some(options) = self.scheme.clone() {
             return self.scheme_view(options, w, cx);
         }
-        let mut body = col().child(self.app_picker(w, cx));
-        if self.status.paused {
-            body = body.child(note("常驻核心已暂停", cx));
-        } else if !self.status.online {
-            body = body.child(note("常驻核心未运行", cx));
-        }
+        let body = col().gap_5().child(self.app_picker(w, cx));
         let Some(policy) = self.draft.app_profiles.get(&self.app).cloned() else {
             return body;
         };
-        let heading_icon = self.icon_for(&self.app.clone());
-        let mut right = card(cx).gap_2().child(
-            row()
-                .justify_between()
-                .child(
-                    row()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .when_some(heading_icon, |r, icon| {
-                            r.child(icon_box(Some(icon), 20., cx))
-                        })
-                        .child(heading(self.app.clone()).min_w_0().truncate()),
-                )
-                .when(
-                    self.draft.installed(ModuleId::MouseGesture)
-                        || self.draft.installed(ModuleId::RadialMenu),
-                    |r| {
-                        r.child(
-                            button(cx, "add-scheme", "添加方案", |s| {
-                                s.open_scheme(&s.app.clone())
-                            })
-                            .primary(),
-                        )
-                    },
-                )
-                .child(danger_btn(cx, "delete-rule", "删除此规则", |s| {
-                    s.draft.app_profiles.remove(&s.app);
-                    s.app = s
-                        .draft
-                        .app_profiles
-                        .keys()
-                        .next()
-                        .cloned()
-                        .unwrap_or_default();
-                    s.clear_controls();
-                    Ok(())
-                })),
-        );
-        let mut profiles = vec!["跟随全局默认".to_owned()];
-        profiles.extend(self.draft.radial.profiles.keys().cloned());
-        let index = profiles
-            .iter()
-            .position(|id| Some(id) == policy.profile_id.as_ref())
-            .unwrap_or(0);
-        if self.draft.installed(ModuleId::RadialMenu) {
-            right = right.child(
-                row()
-                    .child(note("灵控圆盘配置", cx))
-                    .child(div().flex_1().min_w_0().child(self.select(
+        let title = row()
+            .min_w_0()
+            .child(heading(self.app.clone()).flex_1().min_w_0().truncate())
+            .when(
+                self.draft.installed(ModuleId::MouseGesture)
+                    || self.draft.installed(ModuleId::RadialMenu),
+                |header| {
+                    header.child(button(cx, "add-scheme", "添加方案", |settings| {
+                        settings.open_scheme(&settings.app.clone())
+                    }))
+                },
+            )
+            .child(danger_btn(cx, "delete-rule", "删除规则", |settings| {
+                settings.draft.app_profiles.remove(&settings.app);
+                settings.app = settings
+                    .draft
+                    .app_profiles
+                    .keys()
+                    .next()
+                    .cloned()
+                    .unwrap_or_default();
+                settings.clear_controls();
+                Ok(())
+            }));
+        let mut editor = col().child(title);
+        let mut details = settings_group(cx);
+        let has_radial = self.draft.installed(ModuleId::RadialMenu);
+        if has_radial {
+            let mut profiles = vec!["跟随全局默认".to_owned()];
+            profiles.extend(self.draft.radial.profiles.keys().cloned());
+            let index = profiles
+                .iter()
+                .position(|id| Some(id) == policy.profile_id.as_ref())
+                .unwrap_or(0);
+            details = details.child(
+                settings_row(cx)
+                    .child("灵控圆盘配置")
+                    .child(div().flex_1())
+                    .child(link_btn(
+                        cx,
+                        "edit-bound-radial",
+                        "编辑圆盘",
+                        |settings| {
+                            let profile = settings.draft.app_profiles[&settings.app]
+                                .profile_id
+                                .clone();
+                            settings.go(1);
+                            settings.pos = Position {
+                                profile,
+                                ..Default::default()
+                            };
+                            Ok(())
+                        },
+                    ))
+                    .child(div().w(px(252.)).child(self.select(
                         "rule-profile",
                         profiles.clone(),
                         index,
                         w,
                         cx,
-                        move |s, i| {
-                            if let Some(rule) = s.draft.app_profiles.get_mut(&s.app) {
-                                rule.profile_id = (i > 0).then(|| profiles[i].clone());
+                        move |settings, index| {
+                            if let Some(rule) = settings.draft.app_profiles.get_mut(&settings.app) {
+                                rule.profile_id = (index > 0).then(|| profiles[index].clone());
                             }
                         },
-                    )))
-                    .child(link_btn(cx, "edit-bound-radial", "编辑圆盘 ›", |s| {
-                        let profile = s.draft.app_profiles[&s.app].profile_id.clone();
-                        s.go(1);
-                        s.pos = Position {
-                            profile,
-                            ..Default::default()
-                        };
-                        Ok(())
-                    })),
+                    ))),
             );
         }
+        let mut has_details = has_radial;
         for id in ModuleId::builtins().filter(|&id| self.draft.installed(id)) {
             let module_policy = self.draft.module_policy(id, &self.app);
             let mut seg = segment_group(cx);
@@ -753,53 +803,59 @@ impl Settings {
                 description = description.child(link_btn(
                     cx,
                     format!("open-exclusions-{id:?}"),
-                    "查看此模块的排除名单 ›",
+                    "查看排除名单",
                     move |s| {
                         let target = search::module_target(id);
                         s.go(target.view());
-                        if let search::Target::Enhancement { tab, .. } = target {
-                            s.select_enhancement(tab);
+                        match target {
+                            search::Target::Enhancement { tab, .. } => s.select_enhancement(tab),
+                            search::Target::Page(2) => s.advanced = true,
+                            search::Target::Page(4) => s.gesture_advanced = true,
+                            _ => {}
                         }
+                        s.page_scroll.scroll_to_bottom();
                         Ok(())
                     },
                 ));
             }
-            let line = row()
+            let line = settings_row(cx)
                 .flex_wrap()
-                .justify_between()
-                .pt_2()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .child(description)
-                .when(id == ModuleId::MouseGesture, |d| {
+                .when(has_details, |line| line.border_t_1())
+                .child(description.flex_1())
+                .when(id == ModuleId::MouseGesture, |line| {
                     let exists = gesture_scope(&self.draft.gesture, &self.app).is_some();
-                    d.child(link_btn(cx, "trial-selected", "试画手势", |s| {
-                        s.begin_trial(&s.app.clone())
+                    line.child(link_btn(cx, "trial-selected", "试画手势", |settings| {
+                        settings.begin_trial(&settings.app.clone())
                     }))
                     .child(link_btn(
                         cx,
                         "open-app-gestures",
                         if exists {
-                            "编辑手势组 ›"
+                            "编辑手势组"
                         } else {
                             "新建手势组"
                         },
-                        |s| {
-                            let scope = ensure_gesture_scope(&mut s.draft.gesture, &s.app)?;
-                            s.trial_app = None;
-                            s.go(4);
-                            s.open_gesture_rule(scope, None);
-                            s.choose_template(None);
+                        |settings| {
+                            let scope =
+                                ensure_gesture_scope(&mut settings.draft.gesture, &settings.app)?;
+                            settings.trial_app = None;
+                            settings.go(4);
+                            settings.open_gesture_rule(scope, None);
+                            settings.gesture_groups_open = true;
                             Ok(())
                         },
                     ))
                 })
                 .child(seg.flex_shrink_0());
-            right = right.child(line);
+            details = details.child(line);
+            has_details = true;
         }
-        body.child(right)
-            .when(self.draft.installed(ModuleId::MouseGesture), |d| {
-                d.child(self.installed_packs(cx))
+        if has_details {
+            editor = editor.child(details);
+        }
+        body.child(editor)
+            .when(self.draft.installed(ModuleId::MouseGesture), |body| {
+                body.child(self.installed_packs(cx))
             })
     }
 }

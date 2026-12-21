@@ -114,9 +114,9 @@ pub struct Extension {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemePreset {
-    #[default]
     Graphite,
     Tactile,
+    #[default]
     Fluent,
 }
 
@@ -144,7 +144,7 @@ pub enum ThemeAppearance {
 
 #[cfg(feature = "settings-ui")]
 impl ThemeAppearance {
-    pub const ALL: [Self; 3] = [Self::System, Self::Dark, Self::Light];
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -155,19 +155,34 @@ impl ThemeAppearance {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccentColor {
+    Blue,
+    Violet,
+    Purple,
+    Rose,
+    Orange,
+    Green,
+    Cyan,
+    Slate,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThemeConfig {
     pub preset: ThemePreset,
     pub appearance: ThemeAppearance,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<AccentColor>,
     pub sync_overlays: bool,
 }
 
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
-            preset: ThemePreset::Graphite,
+            preset: ThemePreset::default(),
             appearance: ThemeAppearance::System,
+            accent_color: None,
             sync_overlays: true,
         }
     }
@@ -300,6 +315,8 @@ pub struct PointerConfig {
     pub shrink_ms: u64,
     pub max_scale: f32,
     pub style: Style,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub halo_color: Option<AccentColor>,
     // 旧版模块级全屏暂停已收敛至顶层 fullscreen_pause；保留字段仅用于兼容直接反序列化，保存时不再写出。
     #[serde(default, skip_serializing)]
     pub pause_in_fullscreen: Option<bool>,
@@ -321,6 +338,7 @@ impl Default for PointerConfig {
             shrink_ms: 160,
             max_scale: 2.5,
             style: Style::MagnifyCursor,
+            halo_color: None,
             pause_in_fullscreen: None,
             excluded_apps: vec![],
         }

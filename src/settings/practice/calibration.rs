@@ -170,7 +170,7 @@ pub(super) fn run(desktop: &mut Desktop, cfg: &Config) -> Result<Option<f64>> {
     let preview = Overlay::new(true)?;
     let mut cache = cursor_capture::Cache::default();
     let palette = desktop.palette;
-    let halo = palette.halo;
+    let halo = palette.pointer_halo(&cfg.pointer);
     let initial = cfg.pointer.fast_move_ratio;
     let unit = desktop.unit;
     let monitor = desktop.screen;

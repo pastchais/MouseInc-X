@@ -206,18 +206,14 @@ impl Settings {
         let selected = self.pos.slot.min(sectors.saturating_sub(1));
         let hover = self.hover.filter(|&i| i < count);
         let pal = if self.draft.theme.sync_overlays {
-            BrandPalette::for_preset(self.draft.theme.preset, cx.theme().is_dark())
+            BrandPalette::for_theme(&self.draft.theme, cx.theme().is_dark())
         } else {
             BrandPalette::radial(&self.draft)
         };
         let origin = Rc::new(Cell::new(Point::default()));
         let click = origin.clone();
-        let drag_down = origin.clone();
         let drag = origin.clone();
         let movement = origin.clone();
-        let drag_from = Rc::new(Cell::new(None::<usize>));
-        let drag_from_down = drag_from.clone();
-        let drag_up = drag.clone();
 
         let target_angle = layout::angle(hover.unwrap_or(selected), sectors);
         let from_angle = self.radial_needle;
@@ -230,7 +226,7 @@ impl Settings {
         let chassis = rgba_rgb(pal.radial_base);
         let hub = rgba_rgb(pal.radial_center);
         let tile = rgba_rgb(pal.radial_tile_active);
-        let rest_fill = mix_rgb(chassis, pal.fg, if pal.dark { 0.045 } else { 0.03 });
+        let rest_fill: Hsla = rgb(pal.card).into();
         let rest_border: Hsla = rgb(pal.border).into();
         let ac: Hsla = rgb(pal.accent).into();
         let tactile = pal.preset == ThemePreset::Tactile;
@@ -306,45 +302,6 @@ impl Settings {
             .flex_shrink_0()
             .cursor_pointer()
             .child(paint)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                    if s.setup.is_some() {
-                        return;
-                    }
-                    if let Some(i) = hit(drag_down.get(), e.position, sectors) {
-                        drag_from_down.set(Some(i));
-                        s.pos.slot = i;
-                        s.clear_controls();
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |s, e: &MouseUpEvent, _, cx| {
-                    let Some(from) = drag_from.take() else {
-                        return;
-                    };
-                    let Some(to) = hit(drag_up.get(), e.position, sectors) else {
-                        return;
-                    };
-                    if to == from || s.setup.is_some() {
-                        return;
-                    }
-                    let page = s.pos.page;
-                    let len = s.pages_mut()[page].items.len();
-                    if from >= len || to >= len {
-                        return;
-                    }
-                    s.pages_mut()[page].items.swap(from, to);
-                    s.pos.slot = to;
-                    s.clear_controls();
-                    s.changed();
-                    s.toast(format!("已交换扇区 {} 与 {}", from + 1, to + 1));
-                    cx.notify();
-                }),
-            )
             .on_scroll(cx.listener(move |s, e: &ScrollEvent, _, cx| {
                 if s.setup.is_some() {
                     return;
@@ -371,17 +328,30 @@ impl Settings {
                     cx.notify();
                 }
             }))
-            .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
-                if let Some(i) = hit(click.get(), e.position(), sectors) {
-                    s.pos.slot = i;
-                    if s.setup.is_none() {
-                        s.clear_controls();
-                        if e.click_count() == 2 {
-                            s.enter();
-                        }
-                    }
-                    cx.notify();
+            .on_click(cx.listener(move |settings, event: &ClickEvent, _, cx| {
+                let Some(slot) = hit(click.get(), event.position(), sectors) else {
+                    return;
+                };
+                if slot >= count {
+                    return;
                 }
+                settings.pos.slot = slot;
+                if settings.setup.is_none() {
+                    settings.clear_controls();
+                    if let ClickEvent::Mouse(mouse) = event
+                        && let Some(from) = hit(click.get(), mouse.down.position, sectors)
+                        && from != slot
+                        && from < count
+                    {
+                        let page = settings.pos.page;
+                        settings.pages_mut()[page].items.swap(from, slot);
+                        settings.changed();
+                        settings.toast(format!("已交换扇区 {} 与 {}", from + 1, slot + 1));
+                    } else if event.click_count() == 2 {
+                        settings.enter();
+                    }
+                }
+                cx.notify();
             }))
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
                 let hover = hit(movement.get(), e.position, sectors).filter(|&i| i < count);
@@ -440,10 +410,11 @@ impl Settings {
             }));
         for (i, item) in items.iter().enumerate() {
             let angle = layout::angle(i, sectors);
-            let icon_color = if selected == i || hover == Some(i) {
-                mix_rgb(pal.accent, pal.fg, if pal.dark { 0.34 } else { 0.44 })
+            let highlighted = selected == i || hover == Some(i);
+            let icon_color = if highlighted {
+                pal.nav_active_fg
             } else {
-                mix_rgb(pal.fg, pal.card, 0.16)
+                pal.muted
             };
             wheel = wheel.child(
                 col()
@@ -453,19 +424,23 @@ impl Settings {
                     .items_center()
                     .left(px(half + angle.cos() * 94. - 40.))
                     .top(px(half + angle.sin() * 94. - 28.))
-                    .text_color(rgb(pal.fg))
+                    .text_color(rgb(if highlighted {
+                        pal.nav_active_fg
+                    } else {
+                        pal.fg
+                    }))
                     .child(
                         Icon::empty()
                             .data(item_icon(item))
                             .size(px(19.))
-                            .text_color(icon_color),
+                            .text_color(rgb(icon_color)),
                     )
                     .child(
                         div()
                             .max_w(px(78.))
                             .truncate()
                             .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(highlighted, |label| label.font_weight(FontWeight::SEMIBOLD))
                             .child(item.label().to_owned()),
                     ),
             );
@@ -487,8 +462,8 @@ impl Settings {
                     div()
                         .max_w(px(60.))
                         .truncate()
-                        .text_size(px(9.5))
-                        .text_color(cx.theme().muted_foreground)
+                        .text_size(px(11.))
+                        .text_color(rgb(pal.muted))
                         .child(layout::item_summary(item)),
                 )
         } else if nested {
@@ -520,7 +495,13 @@ impl Settings {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(page.name.clone()),
                 )
-                .child(dots)
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(pal.muted))
+                        .child(format!("{sectors} 扇区")),
+                )
+                .when(count > 1, |center| center.child(dots))
         };
         wheel.child(
             div()
@@ -532,6 +513,7 @@ impl Settings {
                 .flex()
                 .items_center()
                 .justify_center()
+                .text_color(rgb(pal.fg))
                 .child(center),
         )
     }
