@@ -13,7 +13,7 @@ use std::{
     collections::VecDeque,
     time::{Duration, Instant},
 };
-use tiny_skia::{Color, Pixmap};
+use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
     Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
@@ -111,6 +111,7 @@ struct DragSession {
     button_up: u32,
     start_pt: POINT,
     start_rect: RECT,
+    started_maximized: bool,
     mode: DragMode,
     native_started: bool,
     last_input: Instant,
@@ -144,6 +145,7 @@ struct WindowEnhanceState {
     drag: Option<DragSession>,
     pending_drag: Option<(DragSession, POINT)>,
     snap: SnapConfig,
+    accent: [u8; 3],
     preview: Option<(RECT, Overlay)>,
     waiting: Option<(DragSession, RECT, Instant)>,
     timer: bool,
@@ -165,6 +167,7 @@ impl Default for WindowEnhanceState {
             drag: None,
             pending_drag: None,
             snap: SnapConfig::default(),
+            accent: [24, 184, 155],
             preview: None,
             waiting: None,
             timer: false,
@@ -247,6 +250,7 @@ pub fn sync(enabled: bool, cfg: &Config) {
         s.alt_drag = cfg.window_enhance.alt_drag;
         s.alt_resize = cfg.window_enhance.alt_resize;
         s.snap.clone_from(&cfg.window_enhance.snap);
+        s.accent = crate::theme::hex_rgb(crate::theme::BrandPalette::resolve(&cfg.theme).accent);
         s.wheel_through = cfg.window_enhance.wheel_through;
         s.wheel_natural = cfg.window_enhance.wheel_natural;
         s.pause_in_fullscreen = cfg.window_enhance.pause_in_fullscreen;
@@ -265,15 +269,15 @@ fn find_draggable_window(
     pt: POINT,
     require_resizable: bool,
     native: bool,
-) -> Option<(HWND, RECT, u32, u32)> {
+) -> Option<(HWND, RECT, u32, u32, bool)> {
     unsafe {
         let hit = WindowFromPoint(pt);
         if hit.is_invalid() {
             return None;
         }
         let root = GetAncestor(hit, GA_ROOT);
-        if root.is_invalid() || context::shell_window(root) || (!native && IsZoomed(root).as_bool())
-        {
+        let zoomed = !root.is_invalid() && IsZoomed(root).as_bool();
+        if root.is_invalid() || context::shell_window(root) || (!native && zoomed) {
             return None;
         }
         let mut pid = 0u32;
@@ -288,26 +292,11 @@ fn find_draggable_window(
         if require_resizable && (style & WS_THICKFRAME.0 == 0) {
             return None;
         }
-        if native {
-            // 仅观察标题栏拖动。保留客户区选取、拖放、缩放和系统双击行为。
-            let pos = (u32::from(pt.x as u16) | (u32::from(pt.y as u16) << 16)) as isize;
-            let mut hit = 0;
-            let result = SendMessageTimeoutW(
-                root,
-                WM_NCHITTEST,
-                WPARAM(0),
-                LPARAM(pos),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                8,
-                Some(&mut hit),
-            );
-            if result.0 == 0 || hit != HTCAPTION as usize {
-                return None;
-            }
-        }
+        // 不在 WH_MOUSE_LL 内做同步 SendMessageTimeoutW(WM_NCHITTEST)；
+        // 原生拖动由离钩 GetGUIThreadInfo(GUI_INMOVESIZE) 异步识别，零钩子阻塞。
         let mut rect = RECT::default();
         GetWindowRect(root, &mut rect).ok()?;
-        Some((root, rect, thread, pid))
+        Some((root, rect, thread, pid, zoomed))
     }
 }
 
@@ -342,7 +331,7 @@ pub fn on_drag_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
                 if s.pause_in_fullscreen && context::fullscreen(fg) {
                     return false;
                 }
-                let Some((target, rect, thread, process)) =
+                let Some((target, rect, thread, process, started_maximized)) =
                     find_draggable_window(info.pt, is_resize || native, native)
                 else {
                     return false;
@@ -390,14 +379,25 @@ pub fn on_drag_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
                     last_input: Instant::now(),
                     start_pt: info.pt,
                     start_rect: rect,
+                    started_maximized,
                     mode,
                 });
-                s.wake();
+                // 原生左键按下不立即唤醒主线程，等实际移动超过阈值后再检查 GUI_INMOVESIZE。
+                if !native {
+                    s.wake();
+                }
                 !native
             }
             WM_MOUSEMOVE => {
                 if let Some(session) = s.drag.as_mut() {
                     session.last_input = Instant::now();
+                    if matches!(session.mode, DragMode::Native)
+                        && !session.native_started
+                        && info.pt.x.abs_diff(session.start_pt.x) < 5
+                        && info.pt.y.abs_diff(session.start_pt.y) < 5
+                    {
+                        return false;
+                    }
                     let session = *session;
                     if s.pending_drag.replace((session, info.pt)).is_none() {
                         s.wake();
@@ -411,6 +411,13 @@ pub fn on_drag_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
                 {
                     s.drag = None;
                     s.pending_drag = None;
+                    if matches!(session.mode, DragMode::Native)
+                        && !session.native_started
+                        && info.pt.x.abs_diff(session.start_pt.x) < 5
+                        && info.pt.y.abs_diff(session.start_pt.y) < 5
+                    {
+                        return false;
+                    }
                     s.events.push_back(EnhanceEvent::FinishDrag(
                         session,
                         info.pt,
@@ -521,6 +528,16 @@ fn same_window(session: DragSession) -> bool {
     thread != 0 && thread == session.thread && process == session.process
 }
 
+fn is_border_resize(start: RECT, current: RECT, started_maximized: bool) -> bool {
+    if started_maximized {
+        return false;
+    }
+    let w_changed = (current.right - current.left) != (start.right - start.left);
+    let h_changed = (current.bottom - current.top) != (start.bottom - start.top);
+    (w_changed && (current.left == start.left || current.right == start.right))
+        || (h_changed && (current.top == start.top || current.bottom == start.bottom))
+}
+
 fn native_moving(session: DragSession) -> Result<bool> {
     let mut gui = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
@@ -529,7 +546,14 @@ fn native_moving(session: DragSession) -> Result<bool> {
     unsafe {
         GetGUIThreadInfo(session.thread, &mut gui)?;
     }
-    Ok(gui.flags.contains(GUI_INMOVESIZE) && gui.hwndMoveSize == session.hwnd)
+    if !(gui.flags.contains(GUI_INMOVESIZE) && gui.hwndMoveSize == session.hwnd) {
+        return Ok(false);
+    }
+    let mut current = RECT::default();
+    Ok(
+        !(unsafe { GetWindowRect(session.hwnd, &mut current) }.is_ok()
+            && is_border_resize(session.start_rect, current, session.started_maximized)),
+    )
 }
 
 fn can_preview(session: DragSession) -> Result<bool> {
@@ -588,7 +612,31 @@ fn preview(zone: Option<RECT>) -> Result<()> {
         let height = (zone.bottom - zone.top) as u32;
         ensure!(width <= 8192 && height <= 8192, "目标分区超出预览尺寸");
         let mut pixmap = Pixmap::new(width, height).context("创建吸附区域预览失败")?;
-        pixmap.fill(Color::from_rgba8(38, 144, 236, 58));
+        let [r, g, b] = s.accent;
+        pixmap.fill(Color::from_rgba8(r, g, b, 52));
+        if let Some(rect) = tiny_skia::Rect::from_xywh(
+            1.5,
+            1.5,
+            (width as f32 - 3.0).max(1.0),
+            (height as f32 - 3.0).max(1.0),
+        ) {
+            let border = PathBuilder::from_rect(rect);
+            let mut paint = Paint {
+                anti_alias: true,
+                ..Default::default()
+            };
+            paint.set_color_rgba8(r, g, b, 196);
+            pixmap.stroke_path(
+                &border,
+                &paint,
+                &Stroke {
+                    width: 2.5,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
         let window = match s.preview.take() {
             Some((_, previous)) => previous,
             None => Overlay::new(true)?,
@@ -832,6 +880,7 @@ mod tests {
             button_up: WM_LBUTTONUP,
             start_pt: POINT { x: 200, y: 200 },
             start_rect: base,
+            started_maximized: false,
             mode: DragMode::Move,
         };
         assert_eq!(
@@ -910,6 +959,34 @@ mod tests {
                 bottom: 800
             })
         );
+    }
+
+    #[test]
+    fn border_resize_detection_distinguishes_titlebar_move_from_edge_resize() {
+        let start = RECT {
+            left: 100,
+            top: 100,
+            right: 600,
+            bottom: 500,
+        };
+        // 平移窗口：宽高不变，非边框缩放
+        let moved = RECT {
+            left: 180,
+            top: 120,
+            right: 680,
+            bottom: 520,
+        };
+        assert!(!is_border_resize(start, moved, false));
+        // 拖动右边框：left 固定、width 变化 -> 识别为边框缩放
+        let resized = RECT {
+            left: 100,
+            top: 100,
+            right: 720,
+            bottom: 500,
+        };
+        assert!(is_border_resize(start, resized, false));
+        // 最大化窗口拖离标题栏还原尺寸：不算边框缩放
+        assert!(!is_border_resize(start, resized, true));
     }
 
     #[test]

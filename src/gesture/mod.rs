@@ -33,7 +33,7 @@ pub const EVENT: u32 = WM_APP + 18;
 pub const TIMER: usize = 14;
 
 enum GestureEvent {
-    Down(InvocationContext, Route),
+    Down(InvocationContext, Route, HWND),
     Start(POINT, POINT),
     Move(POINT),
     Wheel(Rc<[Action]>),
@@ -89,12 +89,11 @@ fn bindings(cfg: &Config, name: &str, scope: Option<usize>) -> Bindings {
         resolver::configured(cfg, name)
     };
     let wheel = ["WheelSwitchUp", "WheelSwitchDown"].map(|sign| {
-        let actions = rules.remove(sign)?.rule.actions;
+        let actions = resolver::remove_rule(&mut rules, sign)?.rule.actions;
         (cfg.gesture.wheel_switch && has_effect(cfg, &actions)?).then(|| actions.into())
     });
     let can_draw = cfg.gesture.templates.iter().any(|template| {
-        rules
-            .get(&template.sign)
+        resolver::get_rule(&rules, &template.sign)
             .is_some_and(|resolved| has_effect(cfg, &resolved.rule.actions) == Some(true))
     });
     Bindings { can_draw, wheel }
@@ -148,6 +147,7 @@ struct HookState {
     route: Route,
     phase: Phase,
     start_threshold_px: f32,
+    sample_step_px: f32,
     events: VecDeque<GestureEvent>,
 }
 
@@ -162,18 +162,27 @@ impl Default for HookState {
             route: Route::Auto,
             phase: Phase::Idle,
             start_threshold_px: 15.0,
+            sample_step_px: 3.0,
             events: VecDeque::new(),
         }
     }
 }
 
 impl HookState {
-    fn begin(&mut self, ctx: InvocationContext, fullscreen: bool, dpi_scale: f32) -> HookResult {
-        if fullscreen || !self.policy.allowed(&ctx.process_name) {
+    fn begin(
+        &mut self,
+        ctx: InvocationContext,
+        initial_fg: HWND,
+        fullscreen: bool,
+        elevated: bool,
+        dpi_scale: f32,
+    ) -> HookResult {
+        if elevated || fullscreen || !self.policy.allowed(&ctx.process_name) {
             self.phase = Phase::PassThrough;
             return HookResult::PassThrough;
         }
         self.start_threshold_px = (self.policy.start_distance_dp as f32 * dpi_scale).max(3.0);
+        self.sample_step_px = (3.0 * dpi_scale).max(2.0);
         let bindings = match self.route {
             Route::Auto => self
                 .policy
@@ -202,7 +211,7 @@ impl HookState {
             start: ctx.open_cursor_pos,
             wheel_used: false,
         };
-        self.push(GestureEvent::Down(ctx, self.route));
+        self.push(GestureEvent::Down(ctx, self.route, initial_fg));
         HookResult::Consume
     }
 
@@ -228,6 +237,7 @@ pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> HookResult {
             | WM_RBUTTONUP
             | WM_MOUSEMOVE
             | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
             | WM_LBUTTONDOWN
             | WM_MBUTTONDOWN
             | WM_MBUTTONUP
@@ -248,6 +258,13 @@ pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> HookResult {
                 let Some(button) = Button::event(msg, info.mouseData) else {
                     return Continue;
                 };
+                if state.phase == Phase::PassThrough {
+                    return if state.button == button {
+                        PassThrough
+                    } else {
+                        Continue
+                    };
+                }
                 if matches!(state.phase, Phase::Tracking { .. } | Phase::Drawing { .. }) {
                     if state.button != button {
                         state.phase = Phase::Cancelled;
@@ -264,7 +281,8 @@ pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> HookResult {
                 }
                 state.button = button;
                 state.route = route;
-                let fg = context::window_at_point(info.pt, unsafe { GetForegroundWindow() });
+                let initial_fg = unsafe { GetForegroundWindow() };
+                let fg = context::window_at_point(info.pt, initial_fg);
                 // The settings canvas accepts right-drag too. Bypass global dispatch even
                 // on the first click, before Windows activates the settings window.
                 let target = unsafe { GetAncestor(WindowFromPoint(info.pt), GA_ROOT) };
@@ -275,6 +293,7 @@ pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> HookResult {
                     state.phase = Phase::PassThrough;
                     return PassThrough;
                 }
+                let elevated = context::is_elevated(fg);
                 let fullscreen = state.policy.pause_in_fullscreen && context::fullscreen(fg);
                 let dpi_scale = context::screen(info.pt)
                     .map(|(_, dpi)| (dpi as f32 / 96.0).max(1.0))
@@ -285,11 +304,20 @@ pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> HookResult {
                         process_name: context::process_name(fg),
                         open_cursor_pos: info.pt,
                     },
+                    initial_fg,
                     fullscreen,
+                    elevated,
                     dpi_scale,
                 )
             }
             WM_MOUSEMOVE => {
+                if matches!(state.phase, Phase::Tracking { .. } | Phase::Drawing { .. })
+                    && crate::pointer::down(VK_ESCAPE.0)
+                {
+                    state.phase = Phase::Cancelled;
+                    state.push(GestureEvent::Cancel);
+                    return Continue;
+                }
                 match state.phase {
                     Phase::Tracking {
                         start,
@@ -304,7 +332,7 @@ pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> HookResult {
                     }
                     Phase::Drawing { last } => {
                         let dist = ((info.pt.x - last.x) as f32).hypot((info.pt.y - last.y) as f32);
-                        if dist >= 3.0 {
+                        if dist >= state.sample_step_px {
                             state.phase = Phase::Drawing { last: info.pt };
                             state.push(GestureEvent::Move(info.pt));
                         }
@@ -314,6 +342,9 @@ pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> HookResult {
                 Continue
             }
             WM_MOUSEWHEEL => {
+                if matches!(state.phase, Phase::Drawing { .. }) {
+                    return Consume;
+                }
                 if state.phase == Phase::Idle || state.button != Button::Right {
                     return Continue;
                 }
@@ -329,19 +360,32 @@ pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> HookResult {
                 }
                 PassThrough
             }
+            WM_MOUSEHWHEEL => {
+                if matches!(state.phase, Phase::Drawing { .. }) {
+                    Consume
+                } else {
+                    Continue
+                }
+            }
             WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
                 let button = state.button;
                 if Button::event(msg, info.mouseData) != Some(button) {
                     return Continue;
                 }
                 state.wheel = Default::default();
+                let esc_down = crate::pointer::down(VK_ESCAPE.0);
                 match std::mem::replace(&mut state.phase, Phase::Idle) {
                     Phase::Idle => Continue,
                     Phase::PassThrough => PassThrough,
                     Phase::Tracking {
-                        wheel_used: false, ..
+                        start,
+                        wheel_used: false,
                     } => {
-                        state.push(GestureEvent::ReplayClick(button, info.pt, info.time));
+                        if esc_down {
+                            state.push(GestureEvent::Cancel);
+                        } else {
+                            state.push(GestureEvent::ReplayClick(button, start, info.time));
+                        }
                         Consume
                     }
                     Phase::Tracking {
@@ -352,7 +396,11 @@ pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> HookResult {
                         Consume
                     }
                     Phase::Drawing { .. } => {
-                        state.push(GestureEvent::Finish);
+                        if esc_down {
+                            state.push(GestureEvent::Cancel);
+                        } else {
+                            state.push(GestureEvent::Finish);
+                        }
                         Consume
                     }
                 }
@@ -369,15 +417,29 @@ pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> HookResult {
     })
 }
 
-fn replay_click(button: Button, point: POINT, time: u32) -> Result<()> {
+fn replay_click(button: Button, start: POINT, time: u32) -> Result<()> {
+    // 规避双击竞态：若用户已开启下一轮按键按住，不再注入旧的点击松手。
+    let active_again = HOOK.with(|cell| cell.borrow().phase != Phase::Idle);
+    if active_again {
+        return Ok(());
+    }
+    if let Ok(cur) = context::cursor_pos()
+        && cur != start
+        && cur.x.abs_diff(start.x) <= 32
+        && cur.y.abs_diff(start.y) <= 32
+    {
+        unsafe {
+            let _ = SetCursorPos(start.x, start.y);
+        }
+    }
     let inputs = button.click();
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
     ensure!(sent as usize == inputs.len(), "手势按键点击重放失败");
     match button {
-        Button::Right => crate::presentation::echo::right_click(point, time),
+        Button::Right => crate::presentation::echo::right_click(start, time),
         Button::Middle => {
             let info = MSLLHOOKSTRUCT {
-                pt: point,
+                pt: start,
                 time,
                 ..Default::default()
             };
@@ -391,10 +453,27 @@ fn replay_click(button: Button, point: POINT, time: u32) -> Result<()> {
 
 struct ActiveStroke {
     ctx: InvocationContext,
-    route: Route,
+    initial_fg: HWND,
+    rules: BTreeMap<String, resolver::ResolvedRule>,
     points: Vec<POINT>,
     color: Color,
     last_paint_ms: u64,
+    last_move: Instant,
+}
+
+fn resolve_for_stroke(
+    cfg: &Config,
+    ctx: &InvocationContext,
+    route: Route,
+) -> BTreeMap<String, resolver::ResolvedRule> {
+    let app = &ctx.process_name;
+    match route {
+        Route::Auto => resolver::resolve(cfg, Some(app)),
+        Route::Group(scope) if resolver::blocked_reason(cfg, app).is_none() => {
+            resolver::resolve_scope(cfg, scope)
+        }
+        _ => BTreeMap::new(),
+    }
 }
 
 fn stroke_direction(points: &[POINT]) -> Option<f32> {
@@ -419,18 +498,26 @@ fn stroke_direction(points: &[POINT]) -> Option<f32> {
 }
 
 impl ActiveStroke {
-    fn rules(&self, cfg: &Config) -> BTreeMap<String, resolver::ResolvedRule> {
-        let app = &self.ctx.process_name;
-        match self.route {
-            Route::Auto => resolver::resolve(cfg, Some(app)),
-            Route::Group(scope) if resolver::blocked_reason(cfg, app).is_none() => {
-                resolver::resolve_scope(cfg, scope)
-            }
-            _ => BTreeMap::new(),
-        }
+    fn has_bound_rule(&self, sign: &str) -> bool {
+        resolver::get_rule(&self.rules, sign).is_some_and(|r| !r.rule.actions.is_empty())
     }
 
-    fn best_match(
+    fn best_bound_match(
+        &self,
+        cache: &mut Option<recognizer::PreparedTemplates>,
+        gesture: &GestureConfig,
+    ) -> Option<recognizer::MatchCandidate> {
+        let templates =
+            cache.get_or_insert_with(|| recognizer::PreparedTemplates::new(&gesture.templates));
+        let points: Vec<_> = self
+            .points
+            .iter()
+            .map(|p| [p.x as f32, p.y as f32])
+            .collect();
+        templates.best_match_filtered(&points, gesture.sensitive, |sign| self.has_bound_rule(sign))
+    }
+
+    fn best_any_match(
         &self,
         cache: &mut Option<recognizer::PreparedTemplates>,
         gesture: &GestureConfig,
@@ -452,7 +539,7 @@ pub struct GestureEngine {
     overlay: Option<GestureOverlay>,
     active: Option<ActiveStroke>,
     templates: Option<recognizer::PreparedTemplates>,
-    pending_ctx: Option<(InvocationContext, Route)>,
+    pending_ctx: Option<(InvocationContext, Route, HWND)>,
     color_seed: u64,
     cancel_started: Option<Instant>,
 }
@@ -548,14 +635,29 @@ impl GestureEngine {
         });
     }
 
-    /// 原地停顿超时：先灰退提示“已取消”并阻止松手触发，再在 200ms 内淡出。
+    /// 周期检查 Esc/前台切换取消，以及原地停顿超时后的灰退淡出。
     pub fn timeout(&mut self, cfg: &Config) {
+        let esc = crate::pointer::down(VK_ESCAPE.0);
+        let fg = unsafe { GetForegroundWindow() };
+        self.timeout_with_state(cfg, esc, fg, Instant::now());
+    }
+
+    fn timeout_with_state(&mut self, cfg: &Config, esc: bool, current_fg: HWND, now: Instant) {
         if self.cancel_started.is_some() {
             self.tick_cancel(cfg);
             return;
         }
-        if self.active.is_none() {
+        let Some(stroke) = &self.active else {
             self.cancel();
+            return;
+        };
+        if esc || (!stroke.initial_fg.is_invalid() && current_fg != stroke.initial_fg) {
+            self.cancel();
+            return;
+        }
+        let limit = std::time::Duration::from_millis(cfg.gesture.timeout_ms.clamp(100, 10000));
+        if now.saturating_duration_since(stroke.last_move) < limit {
+            self.arm_timer(40);
             return;
         }
         HOOK.with(|cell| {
@@ -570,7 +672,7 @@ impl GestureEngine {
             self.cancel_visuals();
             return;
         }
-        self.cancel_started = Some(Instant::now());
+        self.cancel_started = Some(now);
         if let Some(overlay) = &self.overlay {
             overlay.hide_trace();
         }
@@ -602,11 +704,11 @@ impl GestureEngine {
         let Some(stroke) = &self.active else {
             return;
         };
-        let origin = stroke.points[0];
         let cursor = stroke.points.last().copied();
+        let anchor = cursor.unwrap_or(stroke.points[0]);
         let direction = stroke_direction(&stroke.points);
         let accent = stroke.color;
-        let Ok((monitor, dpi)) = context::screen(origin) else {
+        let Ok((monitor, dpi)) = context::screen(anchor) else {
             return;
         };
         if let Some(overlay) = &mut self.overlay {
@@ -650,8 +752,8 @@ impl GestureEngine {
         }
     }
 
-    fn arm_timeout(&self, cfg: &Config) {
-        self.arm_timer(cfg.gesture.timeout_ms.clamp(100, 10000) as u32);
+    fn arm_watch(&self) {
+        self.arm_timer(40);
     }
 
     fn paint_live(&mut self, cfg: &Config, now: u64, force: bool) -> Result<()> {
@@ -665,23 +767,26 @@ impl GestureEngine {
             return Ok(());
         }
         stroke.last_paint_ms = now;
-        let best = stroke.best_match(&mut self.templates, &cfg.gesture);
-        let rules = stroke.rules(cfg);
         let fail_color = parse_hex_color(
             &cfg.gesture.fail_color,
             Color::from_rgba8(148, 163, 184, 255),
         );
         let direction = stroke_direction(&stroke.points);
         let cursor = stroke.points.last().copied();
-        let (matched, draw_color, title) = match best {
-            Some(cand) => match rules.get(&cand.sign) {
-                Some(resolved) => (true, stroke.color, resolved.rule.name.clone()),
-                None => (false, fail_color, "无绑定动作".into()),
-            },
-            None => (false, fail_color, "无匹配".into()),
-        };
-        let origin = stroke.points[0];
-        let (monitor, dpi) = context::screen(origin)?;
+        let (matched, draw_color, title) =
+            if let Some(cand) = stroke.best_bound_match(&mut self.templates, &cfg.gesture) {
+                if let Some(resolved) = resolver::get_rule(&stroke.rules, &cand.sign) {
+                    (true, stroke.color, resolved.rule.name.clone())
+                } else {
+                    (false, fail_color, format!("未绑定 · {}", cand.sign))
+                }
+            } else if let Some(any) = stroke.best_any_match(&mut self.templates, &cfg.gesture) {
+                (false, fail_color, format!("未绑定 · {}", any.sign))
+            } else {
+                (false, fail_color, "无匹配".into())
+            };
+        let anchor = cursor.unwrap_or(stroke.points[0]);
+        let (monitor, dpi) = context::screen(anchor)?;
         if let Some(overlay) = &mut self.overlay {
             if cfg.gesture.draw_trace {
                 overlay.draw_trace(
@@ -728,21 +833,22 @@ impl GestureEngine {
             if self.cancel_started.is_some() {
                 match ev {
                     GestureEvent::Cancel => self.cancel_visuals(),
-                    GestureEvent::Down(ctx, route) => {
+                    GestureEvent::Down(ctx, route, initial_fg) => {
                         self.cancel_visuals();
-                        self.pending_ctx = Some((ctx, route));
+                        self.pending_ctx = Some((ctx, route, initial_fg));
                     }
                     _ => {}
                 }
                 continue;
             }
             match ev {
-                GestureEvent::Down(ctx, route) => {
-                    self.pending_ctx = Some((ctx, route));
+                GestureEvent::Down(ctx, route, initial_fg) => {
+                    self.pending_ctx = Some((ctx, route, initial_fg));
                 }
                 GestureEvent::Start(start, pt) => {
                     on_draw_start();
-                    let (ctx, route) = self.pending_ctx.take().context("缺少按下时的手势目标")?;
+                    let (ctx, route, initial_fg) =
+                        self.pending_ctx.take().context("缺少按下时的手势目标")?;
                     self.color_seed = self.color_seed.wrapping_add(1);
                     let color = if cfg.gesture.random_color {
                         pick_random_color(now.wrapping_add(self.color_seed))
@@ -755,27 +861,37 @@ impl GestureEngine {
                             Color::from_rgba8(16, 185, 129, 255),
                         )
                     };
+                    let rules = resolve_for_stroke(cfg, &ctx, route);
                     self.active = Some(ActiveStroke {
                         ctx,
-                        route,
+                        initial_fg,
+                        rules,
                         points: vec![start, pt],
                         color,
                         last_paint_ms: 0,
+                        last_move: Instant::now(),
                     });
-                    self.arm_timeout(cfg);
+                    self.arm_watch();
                     self.paint_live(cfg, now, true)?;
                 }
                 GestureEvent::Move(pt) => {
                     if let Some(stroke) = &mut self.active {
+                        if !stroke.initial_fg.is_invalid()
+                            && unsafe { GetForegroundWindow() } != stroke.initial_fg
+                        {
+                            self.cancel();
+                            continue;
+                        }
                         if stroke.points.len() < 2048 {
                             stroke.points.push(pt);
                         }
-                        self.arm_timeout(cfg);
+                        stroke.last_move = Instant::now();
+                        self.arm_watch();
                         self.paint_live(cfg, now, false)?;
                     }
                 }
                 GestureEvent::Wheel(actions) => {
-                    let (ctx, _) = self
+                    let (ctx, _, _) = self
                         .pending_ctx
                         .clone()
                         .context("缺少右键按下时的滚轮目标")?;
@@ -788,11 +904,10 @@ impl GestureEngine {
                 GestureEvent::Finish => {
                     let finished = self.active.take();
                     self.cancel_visuals();
-                    if let Some(stroke) = finished
-                        && let Some(cand) = stroke.best_match(&mut self.templates, &cfg.gesture)
-                    {
-                        let rules = stroke.rules(cfg);
-                        if let Some(resolved) = rules.get(&cand.sign)
+                    if let Some(stroke) = finished {
+                        if let Some(cand) =
+                            stroke.best_bound_match(&mut self.templates, &cfg.gesture)
+                            && let Some(resolved) = resolver::get_rule(&stroke.rules, &cand.sign)
                             && !resolved.rule.actions.is_empty()
                         {
                             crate::diagnostics::record(crate::diagnostics::Event::GestureMatched);
@@ -801,7 +916,10 @@ impl GestureEngine {
                                 resolved.rule.actions.clone(),
                                 Source::gesture(&cand.sign, &resolved.rule.name),
                             ));
-                        } else {
+                        } else if stroke
+                            .best_any_match(&mut self.templates, &cfg.gesture)
+                            .is_some()
+                        {
                             crate::diagnostics::record(crate::diagnostics::Event::GestureUnbound);
                         }
                     }
@@ -836,26 +954,43 @@ mod tests {
         }
     }
 
-    fn start_hold(
+    fn start_hold_ex(
         engine: &mut GestureEngine,
         cfg: &Config,
         app: &str,
         fullscreen: bool,
+        elevated: bool,
+        dpi_scale: f32,
     ) -> HookResult {
         engine.sync_config(cfg);
         HOOK.with(|cell| {
             let mut state = cell.borrow_mut();
             state.enabled = true;
+            state.button = Button::Right;
+            state.route = Route::Auto;
+            state.phase = Phase::Idle;
+            state.events.clear();
             state.begin(
                 InvocationContext {
                     process_name: app.into(),
                     target_hwnd: HWND(123usize as _),
                     open_cursor_pos: POINT { x: 24, y: 42 },
                 },
+                HWND::default(),
                 fullscreen,
-                1.0,
+                elevated,
+                dpi_scale,
             )
         })
+    }
+
+    fn start_hold(
+        engine: &mut GestureEngine,
+        cfg: &Config,
+        app: &str,
+        fullscreen: bool,
+    ) -> HookResult {
+        start_hold_ex(engine, cfg, app, fullscreen, false, 1.0)
     }
 
     fn scroll(delta: i16) -> HookResult {
@@ -864,6 +999,14 @@ mod tests {
             ..Default::default()
         };
         on_mouse_hook(WM_MOUSEWHEEL, &info)
+    }
+
+    fn move_to(x: i32, y: i32) -> HookResult {
+        let info = MSLLHOOKSTRUCT {
+            pt: POINT { x, y },
+            ..Default::default()
+        };
+        on_mouse_hook(WM_MOUSEMOVE, &info)
     }
 
     #[test]
@@ -1062,15 +1205,19 @@ mod tests {
         let cfg = crate::config::load(&path)?;
         let mut engine = GestureEngine::default();
         engine.sync_config(&cfg);
+        let ctx = InvocationContext {
+            process_name: "test.exe".into(),
+            ..Default::default()
+        };
+        let rules = resolve_for_stroke(&cfg, &ctx, Route::Auto);
         engine.active = Some(ActiveStroke {
-            route: Route::Auto,
-            ctx: InvocationContext {
-                process_name: "test.exe".into(),
-                ..Default::default()
-            },
+            ctx,
+            initial_fg: HWND::default(),
+            rules,
             points: vec![POINT { x: 0, y: 100 }, POINT::default()],
             color: Color::BLACK,
             last_paint_ms: 0,
+            last_move: Instant::now(),
         });
         assert_eq!(on_mouse_hook(WM_RBUTTONUP, &up), HookResult::Consume);
         let actions = engine.drain(&cfg, 0, || {})?;
@@ -1105,11 +1252,18 @@ mod tests {
             cfg.gesture.app_groups[0].rules = rules;
             engine.sync_config(&cfg);
             HOOK.with_borrow_mut(|state| {
+                state.phase = Phase::Idle;
                 state.button = Button::X1;
                 state.route = state.policy.routes[Button::X1 as usize][0];
                 assert_eq!(state.route, Route::Group(1));
                 assert_eq!(
-                    state.begin(InvocationContext::default(), false, 1.0),
+                    state.begin(
+                        InvocationContext::default(),
+                        HWND::default(),
+                        false,
+                        false,
+                        1.0
+                    ),
                     HookResult::Continue
                 );
                 assert!(state.events.is_empty());
@@ -1119,12 +1273,18 @@ mod tests {
         engine.sync_config(&cfg);
         HOOK.with_borrow_mut(|state| {
             assert_eq!(
-                state.begin(InvocationContext::default(), false, 1.0),
+                state.begin(
+                    InvocationContext::default(),
+                    HWND::default(),
+                    false,
+                    false,
+                    1.0
+                ),
                 HookResult::Consume
             );
             assert!(matches!(
                 state.events.front(),
-                Some(GestureEvent::Down(_, Route::Group(1)))
+                Some(GestureEvent::Down(_, Route::Group(1), _))
             ));
         });
     }
@@ -1158,13 +1318,14 @@ mod tests {
                     enabled: true,
                     button,
                     phase: Phase::Tracking {
-                        start: POINT::default(),
+                        start: POINT { x: 11, y: 22 },
                         wheel_used: false,
                     },
                     ..Default::default()
                 };
             });
             let info = MSLLHOOKSTRUCT {
+                pt: POINT { x: 15, y: 26 },
                 mouseData: u32::from(data) << 16,
                 ..Default::default()
             };
@@ -1172,7 +1333,11 @@ mod tests {
             assert_eq!(on_mouse_hook(message, &info), HookResult::Consume);
             assert_eq!(on_mouse_hook(message, &info), HookResult::Continue);
             HOOK.with_borrow_mut(|state| {
-                assert!(matches!(state.events.pop_front(), Some(GestureEvent::ReplayClick(b, ..)) if b == button));
+                assert!(matches!(
+                    state.events.pop_front(),
+                    Some(GestureEvent::ReplayClick(b, pt, _))
+                        if b == button && pt == POINT { x: 11, y: 22 }
+                ));
                 assert!(state.events.is_empty());
             });
         }
@@ -1183,21 +1348,161 @@ mod tests {
         let mut engine = GestureEngine::default();
         let mut cfg = Config::default();
         let stroke = ActiveStroke {
-            route: Route::Auto,
             ctx: InvocationContext::default(),
+            initial_fg: HWND::default(),
+            rules: BTreeMap::new(),
             points: vec![POINT { x: 0, y: 100 }, POINT { x: 0, y: 0 }],
             color: Color::BLACK,
             last_paint_ms: 0,
+            last_move: Instant::now(),
         };
         for name in ["UP", "Custom"] {
             cfg.gesture.templates[0].sign = name.into();
             engine.sync_config(&cfg);
             let hit = stroke
-                .best_match(&mut engine.templates, &cfg.gesture)
+                .best_any_match(&mut engine.templates, &cfg.gesture)
                 .unwrap();
             assert_eq!(hit.sign, name);
         }
         engine.disable();
         assert!(engine.templates.is_none());
+    }
+
+    #[test]
+    fn elevated_window_passes_through_and_secondary_button_does_not_corrupt_phase() {
+        let mut cfg = Config::default();
+        cfg.modules.insert(ModuleId::MouseGesture, true);
+        cfg.gesture.global_rules = vec![wheel_rule("UP", "Ctrl+C")];
+        let mut engine = GestureEngine::default();
+        assert_eq!(
+            start_hold_ex(&mut engine, &cfg, "taskmgr.exe", false, true, 1.0),
+            HookResult::PassThrough
+        );
+        // 处于 PassThrough 时按下中键/侧键不得破坏主触发键状态。
+        assert_eq!(
+            on_mouse_hook(WM_MBUTTONDOWN, &MSLLHOOKSTRUCT::default()),
+            HookResult::Continue
+        );
+        assert_eq!(
+            on_mouse_hook(WM_RBUTTONUP, &MSLLHOOKSTRUCT::default()),
+            HookResult::PassThrough
+        );
+        HOOK.with_borrow(|state| {
+            assert!(state.phase == Phase::Idle);
+            assert!(state.events.is_empty());
+        });
+    }
+
+    #[test]
+    fn drawing_blocks_wheel_bleed_and_scales_threshold_and_step_by_dpi() -> Result<()> {
+        let mut cfg = Config::default();
+        cfg.modules.insert(ModuleId::MouseGesture, true);
+        cfg.gesture.draw_trace = false;
+        cfg.gesture.draw_result = false;
+        cfg.gesture.start_distance = 15;
+        cfg.gesture.global_rules = vec![wheel_rule("up", "Ctrl+W")];
+        let mut engine = GestureEngine::default();
+        assert_eq!(
+            start_hold_ex(&mut engine, &cfg, "app.exe", false, false, 2.0),
+            HookResult::Consume
+        );
+        // 200% DPI 下起笔阈值为 30px，移动 20px 不应进入 Drawing。
+        assert_eq!(move_to(24, 22), HookResult::Continue);
+        HOOK.with_borrow(|s| assert!(matches!(s.phase, Phase::Tracking { .. })));
+        // 移动 40px 进入 Drawing，随后滚动竖向/横向滚轮均被拦截，不穿透底层窗口。
+        assert_eq!(move_to(24, 2), HookResult::Continue);
+        HOOK.with_borrow(|s| assert!(matches!(s.phase, Phase::Drawing { .. })));
+        assert_eq!(scroll(120), HookResult::Consume);
+        assert_eq!(
+            on_mouse_hook(WM_MOUSEHWHEEL, &MSLLHOOKSTRUCT::default()),
+            HookResult::Consume
+        );
+        // 200% DPI 下采样步长为 6px，移动 4px 不应采样，移动 20px 应采样。
+        let before_events = HOOK.with_borrow(|s| s.events.len());
+        assert_eq!(move_to(24, -2), HookResult::Continue);
+        assert_eq!(HOOK.with_borrow(|s| s.events.len()), before_events);
+        assert_eq!(move_to(24, -80), HookResult::Continue);
+        assert_eq!(HOOK.with_borrow(|s| s.events.len()), before_events + 1);
+
+        assert_eq!(
+            on_mouse_hook(WM_RBUTTONUP, &MSLLHOOKSTRUCT::default()),
+            HookResult::Consume
+        );
+        let mut started = false;
+        let out = engine.drain(&cfg, 10, || started = true)?;
+        assert!(started);
+        assert_eq!(out.len(), 1);
+        // 规则 sign 小写 "up" 与模板 "UP" 大小写一致命中。
+        assert_eq!(out[0].1, cfg.gesture.global_rules[0].actions);
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_esc_and_foreground_switch_cancel_active_stroke_and_allow_reentry() -> Result<()> {
+        let mut cfg = Config::default();
+        cfg.modules.insert(ModuleId::MouseGesture, true);
+        cfg.gesture.draw_trace = false;
+        cfg.gesture.draw_result = false;
+        cfg.gesture.timeout_ms = 200;
+        cfg.gesture.global_rules = vec![wheel_rule("UP", "Ctrl+C")];
+        let mut engine = GestureEngine::default();
+        let fg = HWND(123usize as _);
+
+        // 1. Esc 取消
+        assert_eq!(
+            start_hold_ex(&mut engine, &cfg, "app.exe", false, false, 1.0),
+            HookResult::Consume
+        );
+        assert_eq!(move_to(24, 0), HookResult::Continue);
+        let _ = engine.drain(&cfg, 0, || {})?;
+        assert!(engine.active.is_some());
+        engine.timeout_with_state(&cfg, true, fg, Instant::now());
+        assert!(engine.active.is_none());
+        assert_eq!(
+            on_mouse_hook(WM_RBUTTONUP, &MSLLHOOKSTRUCT::default()),
+            HookResult::Consume
+        );
+        assert!(engine.drain(&cfg, 50, || {})?.is_empty());
+
+        // 2. 前台切换取消
+        assert_eq!(
+            start_hold_ex(&mut engine, &cfg, "app.exe", false, false, 1.0),
+            HookResult::Consume
+        );
+        assert_eq!(move_to(24, 0), HookResult::Continue);
+        let _ = engine.drain(&cfg, 100, || {})?;
+        assert!(engine.active.is_some());
+        engine.active.as_mut().unwrap().initial_fg = fg;
+        engine.timeout_with_state(&cfg, false, HWND(999usize as _), Instant::now());
+        assert!(engine.active.is_none());
+        assert_eq!(
+            on_mouse_hook(WM_RBUTTONUP, &MSLLHOOKSTRUCT::default()),
+            HookResult::Consume
+        );
+        assert!(engine.drain(&cfg, 120, || {})?.is_empty());
+
+        // 3. 停顿超时取消，并在新一笔按下时立刻打断淡出重新进入
+        assert_eq!(
+            start_hold_ex(&mut engine, &cfg, "app.exe", false, false, 1.0),
+            HookResult::Consume
+        );
+        assert_eq!(move_to(24, 0), HookResult::Continue);
+        let _ = engine.drain(&cfg, 200, || {})?;
+        let later = Instant::now() + std::time::Duration::from_millis(500);
+        engine.timeout_with_state(&cfg, false, fg, later);
+        assert!(engine.active.is_none());
+        // 新一笔手势仍可正常触发
+        assert_eq!(
+            start_hold_ex(&mut engine, &cfg, "app.exe", false, false, 1.0),
+            HookResult::Consume
+        );
+        assert_eq!(move_to(24, -100), HookResult::Continue);
+        assert_eq!(
+            on_mouse_hook(WM_RBUTTONUP, &MSLLHOOKSTRUCT::default()),
+            HookResult::Consume
+        );
+        let out = engine.drain(&cfg, 300, || {})?;
+        assert_eq!(out.len(), 1);
+        Ok(())
     }
 }

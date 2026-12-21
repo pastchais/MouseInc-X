@@ -1,7 +1,7 @@
 use super::Command;
 use crate::{
     config::Config,
-    gesture::overlay::{FontFile, draw_centered_text, rounded_rect},
+    gesture::overlay::{FontFile, draw_centered_text, measure_text, rounded_rect},
     modules::context,
     radial::overlay::Overlay,
     theme::{BrandPalette, hex_rgb},
@@ -68,13 +68,6 @@ fn area(p: POINT) -> Result<(RECT, f32)> {
 fn ink(color: u32) -> Color {
     let [r, g, b] = hex_rgb(color);
     Color::from_rgba8(r, g, b, 255)
-}
-
-fn approx_text_width(text: &str, px: f32) -> f32 {
-    text.chars()
-        .map(|ch| if ch.is_ascii() { 0.56 } else { 1.0 })
-        .sum::<f32>()
-        * px
 }
 
 fn rounded_subpath(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32) {
@@ -199,6 +192,10 @@ impl Surface {
         })
     }
 
+    pub fn visible(&self) -> bool {
+        self.rect.get().is_some()
+    }
+
     pub fn hide(&self) {
         self.buttons.set(None);
         self.hover.set(None);
@@ -259,8 +256,13 @@ impl Surface {
         } else {
             (1.0, false)
         };
-        if changed || animating || fade.is_some() {
+        if changed {
             self.paint_buttons(cfg, buttons, hover, alpha)?;
+        } else if (animating || fade.is_some())
+            && let Some(window_rect) = self.rect.get()
+        {
+            let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+            self.window.present(window_rect.left, window_rect.top, a)?;
         }
         Ok(())
     }
@@ -351,7 +353,7 @@ impl Surface {
             }
             let fg = if hovered { palette.accent } else { palette.fg };
             let label = command.label();
-            let text_w = approx_text_width(label, font_px);
+            let text_w = measure_text(&font, label, font_px);
             let icon_size = 16.0 * unit;
             let gap = 6.0 * unit;
             let content_w = icon_size + gap + text_w;

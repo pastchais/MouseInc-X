@@ -8,6 +8,7 @@ fn alpha(base: u8, fade: f32) -> u8 {
     (base as f32 * fade.clamp(0.0, 1.0)).round() as u8
 }
 
+#[cfg(feature = "settings-ui")]
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     window: &Overlay,
@@ -20,6 +21,34 @@ pub fn draw(
     effect: PointerEffect,
     monitor: RECT,
 ) -> Result<()> {
+    let mut temp = None;
+    draw_buffered(
+        window,
+        image,
+        pos,
+        scale,
+        dpi,
+        style,
+        halo_accent,
+        effect,
+        monitor,
+        &mut temp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_buffered(
+    window: &Overlay,
+    image: &Image,
+    pos: POINT,
+    scale: f32,
+    dpi: u32,
+    style: Style,
+    halo_accent: [u8; 4],
+    effect: PointerEffect,
+    monitor: RECT,
+    spotlight_buf: &mut Option<Pixmap>,
+) -> Result<()> {
     let unit = (dpi as f32 / 96.).max(1.);
     if style == Style::Spotlight {
         return draw_spotlight(
@@ -31,8 +60,10 @@ pub fn draw(
             halo_accent,
             effect,
             monitor,
+            spotlight_buf,
         );
     }
+    *spotlight_buf = None;
     let magnify = matches!(style, Style::MagnifyCursor | Style::MagnifyWithHalo);
     let halo = matches!(style, Style::HaloRing | Style::MagnifyWithHalo);
     let pad = if halo { (84. * unit).ceil() as i32 } else { 2 };
@@ -141,13 +172,21 @@ fn draw_spotlight(
     halo_accent: [u8; 4],
     effect: PointerEffect,
     monitor: RECT,
+    buf: &mut Option<Pixmap>,
 ) -> Result<()> {
     let w = monitor.right.saturating_sub(monitor.left);
     let h = monitor.bottom.saturating_sub(monitor.top);
     if w <= 0 || h <= 0 {
         return Ok(());
     }
-    let mut pix = Pixmap::new(w as u32, h as u32).context("聚光灯画布")?;
+    let (uw, uh) = (w as u32, h as u32);
+    if buf
+        .as_ref()
+        .is_none_or(|p| p.width() != uw || p.height() != uh)
+    {
+        *buf = Some(Pixmap::new(uw, uh).context("聚光灯画布")?);
+    }
+    let pix = buf.as_mut().unwrap();
     let fade = effect.fade.clamp(0.0, 1.0);
     let cx = (pos.x - monitor.left) as f32;
     let cy = (pos.y - monitor.top) as f32;
@@ -176,7 +215,8 @@ fn draw_spotlight(
     {
         let full = PathBuilder::from_rect(rect);
         let mut paint = Paint {
-            anti_alias: true,
+            anti_alias: false,
+            blend_mode: BlendMode::Source,
             shader,
             ..Default::default()
         };
@@ -211,6 +251,8 @@ fn draw_spotlight(
                 None,
             );
         }
+    } else {
+        pix.data_mut().fill(0);
     }
     let ix = cx - image.x * scale;
     let iy = cy - image.y * scale;
@@ -225,5 +267,5 @@ fn draw_spotlight(
         Transform::from_scale(scale, scale).post_translate(ix, iy),
         None,
     );
-    window.show(&pix, monitor.left, monitor.top, 255)
+    window.show(pix, monitor.left, monitor.top, 255)
 }

@@ -127,17 +127,6 @@ pub(super) fn routes(cfg: &GestureConfig) -> [[Route; 16]; 4] {
         };
         out[trigger.button as usize][trigger.modifiers as usize] = route;
     }
-    // 旧版允许按住修饰键画右键手势。明确添加的组合（包括停用项）优先。
-    let right = &mut out[Button::Right as usize];
-    for mask in 1..16 {
-        if !cfg
-            .triggers
-            .iter()
-            .any(|t| t.button == Button::Right && t.modifiers == mask)
-        {
-            right[mask as usize] = right[0];
-        }
-    }
     out
 }
 
@@ -146,13 +135,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_configs_use_right_only_and_explicit_combinations_override_it() -> Result<()> {
+    fn default_right_trigger_matches_plain_right_only_and_explicit_combos_work() -> Result<()> {
         let mut cfg: GestureConfig = serde_json::from_str("{}")?;
-        let old = routes(&cfg);
-        assert_eq!(old[Button::Right as usize], [Route::Auto; 16]);
-        assert_eq!(old[Button::Middle as usize], [Route::Native; 16]);
+        let default_routes = routes(&cfg);
+        assert_eq!(default_routes[Button::Right as usize][0], Route::Auto);
+        for (mask, route) in default_routes[Button::Right as usize]
+            .iter()
+            .enumerate()
+            .skip(1)
+        {
+            assert_eq!(
+                *route,
+                Route::Native,
+                "mask {mask} must not be implicitly captured"
+            );
+        }
+        assert_eq!(default_routes[Button::Middle as usize], [Route::Native; 16]);
         cfg.triggers.push(Trigger {
-            enabled: false,
+            enabled: true,
             modifiers: CTRL,
             ..Default::default()
         });
@@ -163,7 +163,10 @@ mod tests {
         });
         cfg.validate_triggers()?;
         let now = routes(&cfg);
-        assert_eq!(now[Button::Right as usize][CTRL as usize], Route::Native);
+        assert_eq!(now[Button::Right as usize][0], Route::Auto);
+        assert_eq!(now[Button::Right as usize][CTRL as usize], Route::Auto);
+        assert_eq!(now[Button::Right as usize][SHIFT as usize], Route::Native);
+        assert_eq!(now[Button::Right as usize][ALT as usize], Route::Native);
         assert_eq!(now[Button::X2 as usize][CTRL as usize], Route::Native);
         assert_eq!(
             now[Button::X2 as usize][(CTRL | SHIFT) as usize],

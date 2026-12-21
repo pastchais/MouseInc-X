@@ -56,10 +56,6 @@ fn send(target: HWND, events: &[INPUT]) -> Result<()> {
 pub fn chord(target: HWND, text: &str) -> Result<()> {
     let chord = parse(text)?;
     if chord.modifiers == 0 && volume::system_keys::is_volume_key(chord.key) {
-        ensure!(
-            !target.is_invalid() && unsafe { GetForegroundWindow() } == target,
-            "前台窗口已变化，取消发送"
-        );
         return volume::system_keys::adjust_key(chord.key);
     }
     let mut events = release_modifiers();

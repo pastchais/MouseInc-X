@@ -1,9 +1,7 @@
-//! 拖拽暂存舱：边缘停靠浮层、轻摇弹出、条目查看与右键操作。
-//! 只保存路径/链接/文本引用，缩略图与系统图标按需缓存并在清空、移除或卸载时释放。
-#[cfg(feature = "settings-ui")]
-use super::EVENT;
+//! 拖拽暂存舱：边缘停靠浮层、轻摇弹出、点按就地弹出、条目查看与右键操作。
+//! 只保存路径/链接/文本引用，缩略图与系统图标在后台线程按需加载并在清空、移除或卸载时释放。
 use super::{
-    Edge, drag_source,
+    EVENT, Edge, drag_source,
     stage::{ItemKind, Stage, StagedItem},
 };
 use crate::{
@@ -15,13 +13,13 @@ use crate::{
     theme::{BrandPalette, hex_rgb, system_animations_enabled},
 };
 use ab_glyph::{Font, FontRef, GlyphId, ScaleFont, point};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -31,25 +29,28 @@ use tiny_skia::{
     Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint,
     Stroke, Transform,
 };
-#[cfg(feature = "settings-ui")]
-use windows::Win32::{
-    Foundation::{LPARAM, WPARAM},
-    UI::WindowsAndMessaging::PostMessageW,
-};
 use windows::{
     Win32::{
-        Foundation::{HWND, POINT, RECT},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
-        System::Ole::DROPEFFECT_NONE,
+        System::{
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+            LibraryLoader::GetModuleHandleW,
+            Ole::DROPEFFECT_NONE,
+        },
         UI::WindowsAndMessaging::{
-            AppendMenuW, CreatePopupMenu, DestroyMenu, GetForegroundWindow, HMENU, MF_SEPARATOR,
-            MF_STRING, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-            TrackPopupMenu, WindowFromPoint,
+            AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+            GetForegroundWindow, HMENU, HTCLIENT, HTTRANSPARENT, IDC_ARROW, LoadCursorW,
+            MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW,
+            SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+            WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
         },
     },
-    core::PCWSTR,
+    core::{PCWSTR, w},
 };
 
+const BAY_CLASS: PCWSTR = w!("MouseIncX.DragBay");
 const MARGIN: f32 = 12.0;
 const PANEL_W: f32 = 248.0;
 const HEAD_H: f32 = 40.0;
@@ -60,11 +61,93 @@ const MAX_ROWS: usize = 6;
 const STRIP_W: f32 = 14.0;
 const STRIP_H: f32 = 96.0;
 const NEAR_EDGE: f32 = 48.0;
-const NEAR_LEAVE: f32 = 64.0;
+const EXPANDED_LEAVE_EXTRA: f32 = 32.0;
+const WINDOW_PAD_DP: f32 = 24.0;
+const APPROACH_START_MIN_DP: f32 = 64.0;
+const APPROACH_DELTA_MIN_DP: f32 = 24.0;
 const PREVIEW_W: f32 = 300.0;
 const ANIM_SECS: f32 = 0.16;
 const POLL: Duration = Duration::from_secs(2);
 const TITLE: &str = "拖拽暂存";
+
+unsafe extern "system" fn bay_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_NCHITTEST => {
+                let pt = POINT {
+                    x: (l.0 & 0xffff) as i16 as i32,
+                    y: ((l.0 >> 16) & 0xffff) as i16 as i32,
+                };
+                // 阴影透明边距直接透传，不吞底层窗口点击与右键。
+                let in_panel = HITS.with(|cell| {
+                    cell.try_borrow().ok().is_some_and(|hits| {
+                        hits.visible
+                            && hits.main == hwnd
+                            && hits.panel.is_some_and(|panel| contains(panel, pt))
+                    })
+                });
+                if in_panel {
+                    LRESULT(HTCLIENT as isize)
+                } else {
+                    LRESULT(HTTRANSPARENT as isize)
+                }
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+}
+
+fn ensure_bay_class() -> Result<()> {
+    static CLASS_INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    match CLASS_INIT.get_or_init(|| unsafe {
+        let hinst = match GetModuleHandleW(None) {
+            Ok(h) => h,
+            Err(e) => return Err(e.to_string()),
+        };
+        let cursor = match LoadCursorW(None, IDC_ARROW) {
+            Ok(c) => c,
+            Err(e) => return Err(e.to_string()),
+        };
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(bay_wnd_proc),
+            lpszClassName: BAY_CLASS,
+            hInstance: hinst.into(),
+            hCursor: cursor,
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return Err("拖拽暂存窗口类注册失败".into());
+        }
+        Ok(())
+    }) {
+        Ok(()) => Ok(()),
+        Err(msg) => anyhow::bail!("{msg}"),
+    }
+}
+
+fn create_bay_window() -> Result<HWND> {
+    ensure_bay_class()?;
+    let flags = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            flags,
+            BAY_CLASS,
+            w!("MouseInc-X 拖拽暂存"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(GetModuleHandleW(None)?.into()),
+            None,
+        )?
+    };
+    ensure!(!hwnd.is_invalid(), "创建暂存舱窗口失败");
+    Ok(hwnd)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum BayHit {
@@ -88,6 +171,7 @@ enum Mode {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Area {
+    pub screen: RECT,
     pub work: RECT,
     pub unit: f32,
     pub width: i32,
@@ -99,13 +183,19 @@ pub(super) fn area_at(point: POINT) -> Result<Area> {
     let (screen, dpi) = context::screen(point)?;
     let unit = (dpi as f32 / 96.0).clamp(0.75, 4.0);
     let width = (screen.right - screen.left).max(1);
-    Ok(Area { work, unit, width })
+    Ok(Area {
+        screen,
+        work,
+        unit,
+        width,
+    })
 }
 
 #[derive(Default)]
 struct HitState {
     main: HWND,
     bounds: Option<RECT>,
+    panel: Option<RECT>,
     entries: Vec<(BayHit, RECT)>,
     visible: bool,
     preview_open: bool,
@@ -119,11 +209,20 @@ fn contains(rect: RECT, point: POINT) -> bool {
     (rect.left..rect.right).contains(&point.x) && (rect.top..rect.bottom).contains(&point.y)
 }
 
-/// 只有指针落在暂存舱窗口且命中已登记热区时才算命中，避免遮挡后方窗口。
+fn inflate(rect: RECT, pad: i32) -> RECT {
+    RECT {
+        left: rect.left - pad,
+        top: rect.top - pad,
+        right: rect.right + pad,
+        bottom: rect.bottom + pad,
+    }
+}
+
+/// 只有指针落在暂存舱面板内且命中已登记热区时才算命中，避免阴影边距遮挡后方窗口。
 pub(super) fn hit_test(point: POINT) -> Option<BayHit> {
     HITS.with(|cell| {
         let hits = cell.borrow();
-        if !hits.visible || !hits.bounds.is_some_and(|bounds| contains(bounds, point)) {
+        if !hits.visible || !hits.panel.is_some_and(|panel| contains(panel, point)) {
             return None;
         }
         if unsafe { WindowFromPoint(point) } != hits.main {
@@ -141,7 +240,7 @@ pub(super) fn over(point: POINT) -> bool {
     HITS.with(|cell| {
         let hits = cell.borrow();
         hits.visible
-            && hits.bounds.is_some_and(|bounds| contains(bounds, point))
+            && hits.panel.is_some_and(|panel| contains(panel, point))
             && unsafe { WindowFromPoint(point) } == hits.main
     })
 }
@@ -155,18 +254,20 @@ fn clear_hits() {
         let mut hits = cell.borrow_mut();
         hits.main = HWND::default();
         hits.bounds = None;
+        hits.panel = None;
         hits.entries.clear();
         hits.visible = false;
         hits.preview_open = false;
     });
 }
 
-/// 缓存释放后可观测地递增代次，后台缩略图结果据此丢弃过期数据。
+/// 缓存释放后可观测地递增代次，后台图标/缩略图结果据此丢弃过期数据。
 #[derive(Default)]
 struct Caches {
     generation: u64,
     icons: HashMap<u64, Option<Pixmap>>,
     thumbs: HashMap<u64, Pixmap>,
+    pending_icons: HashSet<u64>,
     pending: HashSet<u64>,
 }
 
@@ -175,37 +276,67 @@ impl Caches {
         self.generation = self.generation.wrapping_add(1);
         self.icons.clear();
         self.thumbs.clear();
+        self.pending_icons.clear();
         self.pending.clear();
     }
 
     fn remove(&mut self, id: u64) {
         self.icons.remove(&id);
         self.thumbs.remove(&id);
+        self.pending_icons.remove(&id);
         self.pending.remove(&id);
     }
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        self.icons.is_empty() && self.thumbs.is_empty() && self.pending.is_empty()
+        self.icons.is_empty()
+            && self.thumbs.is_empty()
+            && self.pending_icons.is_empty()
+            && self.pending.is_empty()
     }
 }
 
-#[cfg_attr(not(feature = "settings-ui"), allow(dead_code))]
-struct ThumbRequest {
-    id: u64,
-    path: PathBuf,
-    generation: u64,
-    owner: isize,
+enum WorkerRequest {
+    Icon {
+        id: u64,
+        path: PathBuf,
+        generation: u64,
+        owner: isize,
+    },
+    #[cfg(feature = "settings-ui")]
+    Thumb {
+        id: u64,
+        path: PathBuf,
+        generation: u64,
+        owner: isize,
+    },
+    CheckMissing {
+        files: Vec<(u64, PathBuf)>,
+        generation: u64,
+        owner: isize,
+    },
 }
 
-struct ThumbResult {
-    id: u64,
-    generation: u64,
-    image: Option<(u32, u32, Vec<u8>)>,
+enum WorkerResult {
+    Icon {
+        id: u64,
+        generation: u64,
+        image: Option<Pixmap>,
+    },
+    #[cfg(feature = "settings-ui")]
+    Thumb {
+        id: u64,
+        generation: u64,
+        image: Option<(u32, u32, Vec<u8>)>,
+    },
+    Missing {
+        generation: u64,
+        statuses: Vec<(u64, bool)>,
+    },
 }
 
 #[cfg(feature = "settings-ui")]
-fn decode_thumb(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+fn decode_thumb(path: &std::path::Path) -> Option<(u32, u32, Vec<u8>)> {
     let mut reader = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
@@ -225,7 +356,8 @@ fn decode_thumb(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
     Some((width, height, rgba.into_raw()))
 }
 
-fn is_image_path(path: &Path) -> bool {
+#[cfg(feature = "settings-ui")]
+fn is_image_path(path: &std::path::Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
@@ -236,6 +368,7 @@ fn is_image_path(path: &Path) -> bool {
         })
 }
 
+#[cfg(any(feature = "settings-ui", test))]
 fn premultiply_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Pixmap> {
     let mut pix = Pixmap::new(width, height)?;
     let out = pix.data_mut();
@@ -324,15 +457,51 @@ fn footer_rects(panel: RECT, unit: f32) -> [(BayHit, RECT); 2] {
     ]
 }
 
+pub(super) fn approached_edge(
+    origin_start: POINT,
+    cursor: POINT,
+    work: RECT,
+    unit: f32,
+    edge: Edge,
+) -> bool {
+    let start_min = (APPROACH_START_MIN_DP * unit).round() as i32;
+    let delta_min = (APPROACH_DELTA_MIN_DP * unit).round() as i32;
+    match edge {
+        Edge::Right => {
+            work.right - origin_start.x > start_min || cursor.x - origin_start.x >= delta_min
+        }
+        Edge::Left => {
+            origin_start.x - work.left > start_min || origin_start.x - cursor.x >= delta_min
+        }
+    }
+}
+
+pub(super) fn expanded_keep_open(
+    cursor: POINT,
+    area: Area,
+    current_window: Option<RECT>,
+    edge: Edge,
+) -> bool {
+    let leave_dist = ((PANEL_W + EXPANDED_LEAVE_EXTRA) * area.unit).round() as i32;
+    let pad = (WINDOW_PAD_DP * area.unit).round() as i32;
+    let in_band = match edge {
+        Edge::Left => cursor.x >= area.work.left - pad && cursor.x < area.work.left + leave_dist,
+        Edge::Right => cursor.x <= area.work.right + pad && cursor.x > area.work.right - leave_dist,
+    };
+    let in_window = current_window.is_some_and(|w| contains(inflate(w, pad), cursor));
+    in_band || in_window
+}
+
 pub(super) struct Bay {
+    app_owner: HWND,
     main: Overlay,
     preview: Overlay,
     font: FontFile,
-    stage: Stage,
     caches: Caches,
     generation: Arc<AtomicU64>,
-    thumb_tx: Option<mpsc::Sender<ThumbRequest>>,
-    thumb_rx: mpsc::Receiver<ThumbResult>,
+    worker_tx: Option<mpsc::Sender<WorkerRequest>>,
+    worker_rx: mpsc::Receiver<WorkerResult>,
+    missing_pending: bool,
     mode: Mode,
     open: bool,
     pinned: bool,
@@ -347,53 +516,126 @@ pub(super) struct Bay {
     preview_fg: HWND,
     preview_rect: Option<RECT>,
     motion: Option<Motion>,
-    frame: Option<Pixmap>,
     current_window: Option<RECT>,
     last_poll: Instant,
 }
 
 impl Bay {
-    pub fn new(_owner: HWND) -> Result<Self> {
-        let main = Overlay::new(false)?;
+    pub fn new(owner: HWND) -> Result<Self> {
+        let main = Overlay::with_hwnd(create_bay_window()?);
         let preview = Overlay::new(true)?;
         let font = FontFile::load_system()?;
         let generation = Arc::new(AtomicU64::new(1));
-        #[cfg(feature = "settings-ui")]
-        let (request_tx, request_rx) = mpsc::channel::<ThumbRequest>();
-        let (result_tx, result_rx) = mpsc::channel::<ThumbResult>();
-        #[cfg(not(feature = "settings-ui"))]
-        drop(result_tx);
-        #[cfg(feature = "settings-ui")]
-        let thumb_tx = {
+        let (request_tx, request_rx) = mpsc::channel::<WorkerRequest>();
+        let (result_tx, result_rx) = mpsc::channel::<WorkerResult>();
+        let worker_tx = {
             let shared = generation.clone();
             let spawned = std::thread::Builder::new()
-                .name("mouseinc-thumbs".into())
+                .name("mouseinc-bay-worker".into())
                 .spawn(move || {
+                    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
                     while let Ok(request) = request_rx.recv() {
-                        if shared.load(Ordering::Relaxed) != request.generation {
-                            continue;
-                        }
-                        let image = decode_thumb(&request.path);
-                        if shared.load(Ordering::Relaxed) != request.generation {
-                            continue;
-                        }
-                        if result_tx
-                            .send(ThumbResult {
-                                id: request.id,
-                                generation: request.generation,
-                                image,
-                            })
-                            .is_ok()
-                        {
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(HWND(request.owner as _)),
-                                    EVENT,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
+                        match request {
+                            WorkerRequest::Icon {
+                                id,
+                                path,
+                                generation,
+                                owner,
+                            } => {
+                                if shared.load(Ordering::Relaxed) != generation {
+                                    continue;
+                                }
+                                let image =
+                                    crate::radial::icons::extract(&path.to_string_lossy()).ok();
+                                if shared.load(Ordering::Relaxed) != generation {
+                                    continue;
+                                }
+                                if result_tx
+                                    .send(WorkerResult::Icon {
+                                        id,
+                                        generation,
+                                        image,
+                                    })
+                                    .is_ok()
+                                {
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(HWND(owner as _)),
+                                            EVENT,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                }
+                            }
+                            #[cfg(feature = "settings-ui")]
+                            WorkerRequest::Thumb {
+                                id,
+                                path,
+                                generation,
+                                owner,
+                            } => {
+                                if shared.load(Ordering::Relaxed) != generation {
+                                    continue;
+                                }
+                                let image = decode_thumb(&path);
+                                if shared.load(Ordering::Relaxed) != generation {
+                                    continue;
+                                }
+                                if result_tx
+                                    .send(WorkerResult::Thumb {
+                                        id,
+                                        generation,
+                                        image,
+                                    })
+                                    .is_ok()
+                                {
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(HWND(owner as _)),
+                                            EVENT,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                }
+                            }
+                            WorkerRequest::CheckMissing {
+                                files,
+                                generation,
+                                owner,
+                            } => {
+                                if shared.load(Ordering::Relaxed) != generation {
+                                    continue;
+                                }
+                                let statuses = files
+                                    .into_iter()
+                                    .map(|(id, path)| (id, !path.exists()))
+                                    .collect();
+                                if shared.load(Ordering::Relaxed) != generation {
+                                    continue;
+                                }
+                                if result_tx
+                                    .send(WorkerResult::Missing {
+                                        generation,
+                                        statuses,
+                                    })
+                                    .is_ok()
+                                {
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(HWND(owner as _)),
+                                            EVENT,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                }
                             }
                         }
+                    }
+                    if com.is_ok() {
+                        unsafe { CoUninitialize() };
                     }
                 });
             if spawned.is_err() {
@@ -402,26 +644,22 @@ impl Bay {
                 Some(request_tx)
             }
         };
-        #[cfg(not(feature = "settings-ui"))]
-        let thumb_tx = {
-            let _ = _owner;
-            None
-        };
         let area = context::cursor_pos()
             .ok()
             .and_then(|point| area_at(point).ok());
         Ok(Self {
+            app_owner: owner,
             main,
             preview,
             font,
-            stage: Stage::new(),
             caches: Caches {
                 generation: 1,
                 ..Default::default()
             },
             generation,
-            thumb_tx,
-            thumb_rx: result_rx,
+            worker_tx,
+            worker_rx: result_rx,
+            missing_pending: false,
             mode: Mode::Hidden,
             open: false,
             pinned: false,
@@ -436,7 +674,6 @@ impl Bay {
             preview_fg: HWND::default(),
             preview_rect: None,
             motion: None,
-            frame: None,
             current_window: None,
             last_poll: Instant::now(),
         })
@@ -448,6 +685,20 @@ impl Bay {
 
     pub fn is_visible(&self) -> bool {
         self.mode != Mode::Hidden
+    }
+
+    pub fn is_expanded(&self) -> bool {
+        matches!(self.mode, Mode::Docked | Mode::Floating { .. })
+    }
+
+    pub fn near_expanded(&self, point: POINT, pad_dp: f32) -> bool {
+        if !self.is_expanded() {
+            return false;
+        }
+        let unit = self.area.map_or(1.0, |a| a.unit);
+        let pad = (pad_dp * unit).round() as i32;
+        self.current_window
+            .is_some_and(|w| contains(inflate(w, pad), point))
     }
 
     pub fn is_dragging_out(&self) -> bool {
@@ -466,14 +717,12 @@ impl Bay {
         self.preview_item.is_some()
     }
 
-    pub fn wants_poll(&self) -> bool {
-        self.is_visible()
-            && !self.stage.is_empty()
-            && self.stage.items().iter().any(StagedItem::is_file)
+    pub fn wants_poll(&self, stage: &Stage) -> bool {
+        self.is_visible() && !stage.is_empty() && stage.items().iter().any(StagedItem::is_file)
     }
 
-    pub fn snapshot(&self, id: Option<u64>) -> Vec<StagedItem> {
-        self.stage
+    pub fn snapshot(&self, stage: &Stage, id: Option<u64>) -> Vec<StagedItem> {
+        stage
             .items()
             .iter()
             .filter(|item| !item.missing && id.is_none_or(|target| item.id == target))
@@ -481,43 +730,45 @@ impl Bay {
             .collect()
     }
 
-    fn max_scroll(&self) -> usize {
-        self.stage.len().saturating_sub(MAX_ROWS)
+    fn max_scroll(stage: &Stage) -> usize {
+        stage.len().saturating_sub(MAX_ROWS)
     }
 
-    fn sync_missing(&mut self) -> bool {
-        let changed = self.stage.refresh_missing();
-        if changed {
-            let ids: Vec<u64> = self
-                .stage
-                .items()
-                .iter()
-                .filter(|item| item.missing)
-                .map(|item| item.id)
-                .collect();
-            for id in ids {
-                self.caches.remove(id);
-            }
+    pub fn request_missing_check(&mut self, stage: &Stage) {
+        if self.missing_pending {
+            return;
         }
-        changed
+        let files = stage.file_paths();
+        if files.is_empty() {
+            return;
+        }
+        let Some(tx) = &self.worker_tx else {
+            return;
+        };
+        let req = WorkerRequest::CheckMissing {
+            files,
+            generation: self.caches.generation,
+            owner: self.app_owner.0 as isize,
+        };
+        if tx.send(req).is_ok() {
+            self.missing_pending = true;
+        }
     }
 
-    pub fn refresh_missing(&mut self, cfg: &Config) -> Result<()> {
-        if !self.sync_missing() {
-            return Ok(());
+    /// 暂停/练习恢复后同步暂存区条目到新浮层并按需加载图标与缩略图。
+    pub fn restore_from_stage(&mut self, stage: &Stage, cfg: &Config) -> Result<()> {
+        for item in stage.items() {
+            self.prepare_item(stage, item.id);
         }
-        if let Some(id) = self.preview_item
-            && self.stage.get(id).is_some()
-        {
-            self.render_preview(cfg, id)?;
-        }
-        if self.is_visible() {
-            self.render(cfg, None)?;
+        if !stage.is_empty() && self.mode == Mode::Hidden {
+            self.mode = Mode::Collapsed;
+            self.open = false;
+            self.render(stage, cfg, None)?;
         }
         Ok(())
     }
 
-    fn compute_layout(&self, cfg: &Config) -> Option<Layout> {
+    fn compute_layout(&self, stage: &Stage, cfg: &Config) -> Option<Layout> {
         let area = self.area?;
         let unit = area.unit;
         let work = area.work;
@@ -529,8 +780,8 @@ impl Bay {
                 (STRIP_H * unit).round().max(24.0) as i32,
             ),
             Mode::Docked | Mode::Floating { .. } => {
-                let rows = self.stage.len().min(MAX_ROWS);
-                let body_h = if self.stage.is_empty() {
+                let rows = stage.len().min(MAX_ROWS);
+                let body_h = if stage.is_empty() {
                     EMPTY_H
                 } else {
                     ROW_H * rows as f32
@@ -544,10 +795,10 @@ impl Bay {
         let edge = cfg.drag_tools.edge;
         let (left, top) = match self.mode {
             Mode::Collapsed => {
-                let gap = (2.0 * unit).round() as i32;
+                // 收起贴边细条紧贴屏幕 0dp，方便光标靠边一碰即展开。
                 let left = match edge {
-                    Edge::Left => work.left + gap,
-                    Edge::Right => work.right - gap - panel_w,
+                    Edge::Left => work.left,
+                    Edge::Right => work.right - panel_w,
                 };
                 (left, (work.top + work.bottom - panel_h) / 2)
             }
@@ -598,14 +849,14 @@ impl Bay {
                     entries.push((hit, rect));
                 }
                 let body_top = top + (HEAD_H * unit).round() as i32;
-                if !self.stage.is_empty() {
-                    let visible = self.stage.len().min(MAX_ROWS);
+                if !stage.is_empty() {
+                    let visible = stage.len().min(MAX_ROWS);
                     rows = visible;
-                    let scroll = self.scroll.min(self.max_scroll());
+                    let scroll = self.scroll.min(Self::max_scroll(stage));
                     let row_h = (ROW_H * unit).round() as i32;
                     let inset = (4.0 * unit).round() as i32;
                     for i in 0..visible {
-                        let Some(item) = self.stage.items().get(scroll + i) else {
+                        let Some(item) = stage.items().get(scroll + i) else {
                             break;
                         };
                         let ry = body_top + i as i32 * row_h;
@@ -633,7 +884,7 @@ impl Bay {
             unit,
             entries,
             rows,
-            empty: self.stage.is_empty(),
+            empty: stage.is_empty(),
         })
     }
 
@@ -642,20 +893,23 @@ impl Bay {
             let mut hits = cell.borrow_mut();
             hits.main = self.main.0;
             hits.bounds = Some(layout.window);
+            hits.panel = Some(layout.panel);
             hits.entries = layout.entries.clone();
             hits.visible = true;
         });
     }
 
     fn show_frame(&self, (x, y): (i32, i32), alpha: f32) -> Result<()> {
-        let Some(frame) = &self.frame else {
-            return Ok(());
-        };
         let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-        self.main.show(frame, x, y, a)
+        self.main.present(x, y, a)
     }
 
-    fn render(&mut self, cfg: &Config, from: Option<((i32, i32), f32)>) -> Result<()> {
+    fn render(
+        &mut self,
+        stage: &Stage,
+        cfg: &Config,
+        from: Option<((i32, i32), f32)>,
+    ) -> Result<()> {
         if self.mode == Mode::Hidden {
             return self.hide();
         }
@@ -664,13 +918,13 @@ impl Bay {
         {
             self.area = area_at(point).ok();
         }
-        let Some(layout) = self.compute_layout(cfg) else {
+        let Some(layout) = self.compute_layout(stage, cfg) else {
             return Ok(());
         };
-        let pix = self.paint_main(cfg, &layout)?;
+        let pix = self.paint_main(stage, cfg, &layout)?;
         let (x, y) = (layout.window.left, layout.window.top);
         self.current_window = Some(layout.window);
-        self.frame = Some(pix);
+        self.main.upload(&pix)?;
         self.publish_hits(&layout);
         if let Some(((fx, fy), alpha)) = from
             && system_animations_enabled()
@@ -694,7 +948,6 @@ impl Bay {
         self.temporary = None;
         self.near_edge = false;
         self.motion = None;
-        self.frame = None;
         self.current_window = None;
         self.hover = None;
         self.main.hide();
@@ -703,8 +956,8 @@ impl Bay {
         Ok(())
     }
 
-    fn open_from_edge(&self, cfg: &Config, edge: Edge) -> Option<(i32, i32)> {
-        let layout = self.compute_layout(cfg)?;
+    fn open_from_edge(&self, stage: &Stage, cfg: &Config, edge: Edge) -> Option<(i32, i32)> {
+        let layout = self.compute_layout(stage, cfg)?;
         let width = layout.window.right - layout.window.left;
         Some(match edge {
             Edge::Left => (layout.window.left - width, layout.window.top),
@@ -716,63 +969,85 @@ impl Bay {
         self.during_drag = true;
     }
 
-    /// 拖拽过程中靠近配置边缘时滑出承接；离开且未投放则恢复拖拽前状态。
+    /// 拖拽过程中靠近虚拟桌面外侧边缘且具备横向接近意图时滑出承接；
+    /// 展开态保持 `panel_w + 32dp` 或 `current_window + 24dp` 宽容边界，移入投放区不消失；
+    /// 收起贴边细条在拖拽悬停时自动展开。
+    #[allow(clippy::too_many_arguments)]
     pub fn drag_near_edge(
         &mut self,
         area: Area,
         cursor: POINT,
+        origin_start: POINT,
         edge: Edge,
+        outer_edge: bool,
+        stage: &Stage,
         cfg: &Config,
     ) -> Result<()> {
         if self.dragging_out || matches!(self.mode, Mode::Floating { .. }) {
             return Ok(());
         }
-        self.area = Some(area);
         let near_dist = (NEAR_EDGE * area.unit).round() as i32;
-        let far_dist = (NEAR_LEAVE * area.unit).round() as i32;
-        let (dist, inside) = match edge {
-            Edge::Left => (
-                cursor.x - area.work.left,
-                cursor.x < area.work.left + far_dist,
-            ),
-            Edge::Right => (
-                area.work.right - cursor.x,
-                cursor.x > area.work.right - far_dist,
-            ),
+        let dist = match edge {
+            Edge::Left => cursor.x - area.work.left,
+            Edge::Right => area.work.right - cursor.x,
         };
-        let now_near = if self.near_edge {
-            inside
-        } else {
-            dist <= near_dist
-        };
-        if now_near == self.near_edge {
+        let hover_collapsed = self.mode == Mode::Collapsed
+            && self.current_window.is_some_and(|w| contains(w, cursor));
+        let trigger_here = hover_collapsed
+            || (outer_edge
+                && dist <= near_dist
+                && approached_edge(origin_start, cursor, area.work, area.unit, edge));
+
+        if self.mode == Mode::Docked && self.near_edge {
+            let active_area = self.area.unwrap_or(area);
+            if active_area == area {
+                if expanded_keep_open(cursor, active_area, self.current_window, edge) {
+                    return Ok(());
+                }
+            } else if trigger_here {
+                // 跨屏进入另一显示器外侧边缘时更新 area 并立即重绘，避免静默篡改造成瞬移。
+                self.area = Some(area);
+                let from = self.open_from_edge(stage, cfg, edge);
+                return self.render(stage, cfg, from.map(|p| (p, 0.0)));
+            } else if expanded_keep_open(cursor, active_area, self.current_window, edge) {
+                return Ok(());
+            }
+            self.near_edge = false;
+            if let Some(previous) = self.temporary.take() {
+                return self.restore_mode(previous, stage, cfg);
+            }
             return Ok(());
         }
-        self.near_edge = now_near;
-        if now_near {
-            match self.mode {
-                Mode::Hidden | Mode::Collapsed => {
-                    self.temporary = Some(self.mode);
-                    self.mode = Mode::Docked;
-                    self.open = true;
-                    let from = self.open_from_edge(cfg, edge);
-                    self.render(cfg, from.map(|p| (p, 0.0)))
-                }
-                Mode::Docked if !self.open => {
-                    self.open = true;
-                    self.render(cfg, None)
-                }
-                _ => Ok(()),
+
+        if !trigger_here {
+            return Ok(());
+        }
+        self.area = Some(area);
+        self.near_edge = true;
+        match self.mode {
+            Mode::Hidden | Mode::Collapsed => {
+                self.temporary = Some(self.mode);
+                self.mode = Mode::Docked;
+                self.open = true;
+                let from = self.open_from_edge(stage, cfg, edge);
+                self.render(stage, cfg, from.map(|p| (p, 0.0)))
             }
-        } else if let Some(previous) = self.temporary.take() {
-            self.restore_mode(previous, cfg)
-        } else {
-            Ok(())
+            Mode::Docked if !self.open => {
+                self.open = true;
+                self.render(stage, cfg, None)
+            }
+            _ => Ok(()),
         }
     }
 
-    /// 拖拽中轻摇唤出：在光标附近弹出，松手后由 end_drag 归位到配置边缘。
-    pub fn summon_floating(&mut self, cursor: POINT, area: Area, cfg: &Config) -> Result<()> {
+    /// 拖拽中轻摇或点按唤出：在光标附近弹出，松手后由 end_drag 归位到配置边缘。
+    pub fn summon_floating(
+        &mut self,
+        cursor: POINT,
+        area: Area,
+        stage: &Stage,
+        cfg: &Config,
+    ) -> Result<()> {
         if self.dragging_out || matches!(self.mode, Mode::Floating { .. }) {
             return Ok(());
         }
@@ -788,10 +1063,14 @@ impl Bay {
             y: cursor.y,
         };
         self.open = true;
-        self.render(cfg, Some((from, if was_visible { 1.0 } else { 0.0 })))
+        self.render(
+            stage,
+            cfg,
+            Some((from, if was_visible { 1.0 } else { 0.0 })),
+        )
     }
 
-    pub fn end_drag(&mut self, cfg: &Config) -> Result<()> {
+    pub fn end_drag(&mut self, stage: &Stage, cfg: &Config) -> Result<()> {
         let was_during = self.during_drag;
         self.during_drag = false;
         let floating = matches!(self.mode, Mode::Floating { .. });
@@ -801,17 +1080,17 @@ impl Bay {
         self.near_edge = false;
         if floating {
             let from = self.current_window.map(|rect| (rect.left, rect.top));
-            if self.stage.is_empty() && cfg.drag_tools.auto_hide_when_empty && !self.pinned {
+            if stage.is_empty() && cfg.drag_tools.auto_hide_when_empty && !self.pinned {
                 return self.hide();
             }
             self.mode = Mode::Docked;
             self.open = true;
-            return self.render(cfg, from.map(|p| (p, 1.0)));
+            return self.render(stage, cfg, from.map(|p| (p, 1.0)));
         }
         if let Some(previous) = self.temporary.take() {
-            return self.restore_mode(previous, cfg);
+            return self.restore_mode(previous, stage, cfg);
         }
-        if self.stage.is_empty()
+        if stage.is_empty()
             && cfg.drag_tools.auto_hide_when_empty
             && !self.pinned
             && self.mode == Mode::Docked
@@ -821,35 +1100,43 @@ impl Bay {
         Ok(())
     }
 
-    fn restore_mode(&mut self, previous: Mode, cfg: &Config) -> Result<()> {
+    fn restore_mode(&mut self, previous: Mode, stage: &Stage, cfg: &Config) -> Result<()> {
         match previous {
             Mode::Hidden => self.hide(),
             Mode::Collapsed => {
                 let from = self.current_window.map(|rect| (rect.left, rect.top));
                 self.mode = Mode::Collapsed;
                 self.open = false;
-                self.render(cfg, from.map(|p| (p, 1.0)))
+                self.render(stage, cfg, from.map(|p| (p, 1.0)))
             }
             Mode::Docked => {
                 let from = self.current_window.map(|rect| (rect.left, rect.top));
                 self.mode = Mode::Docked;
                 self.open = true;
-                self.render(cfg, from.map(|p| (p, 1.0)))
+                self.render(stage, cfg, from.map(|p| (p, 1.0)))
             }
             Mode::Floating { .. } => {
                 self.mode = Mode::Docked;
-                self.render(cfg, None)
+                self.render(stage, cfg, None)
             }
         }
     }
 
-    pub fn add_items(&mut self, kinds: Vec<ItemKind>, cfg: &Config) -> Result<()> {
-        let added = self.stage.push_many(kinds);
+    pub fn add_items(
+        &mut self,
+        stage: &mut Stage,
+        kinds: Vec<ItemKind>,
+        cfg: &Config,
+    ) -> Result<()> {
+        let added = stage.push_many_unchecked(kinds);
         for id in &added {
-            self.prepare_item(*id);
+            self.prepare_item(stage, *id);
+        }
+        if !added.is_empty() {
+            self.request_missing_check(stage);
         }
         self.temporary = None;
-        if self.stage.is_empty() {
+        if stage.is_empty() {
             return Ok(());
         }
         self.open = true;
@@ -858,17 +1145,17 @@ impl Bay {
             let was_hidden = self.mode == Mode::Hidden;
             self.mode = Mode::Docked;
             if was_hidden {
-                let from = self.open_from_edge(cfg, cfg.drag_tools.edge);
-                return self.render(cfg, from.map(|p| (p, 0.0)));
+                let from = self.open_from_edge(stage, cfg, cfg.drag_tools.edge);
+                return self.render(stage, cfg, from.map(|p| (p, 0.0)));
             }
         }
-        let max = self.max_scroll();
+        let max = Self::max_scroll(stage);
         self.scroll = self.scroll.min(max);
-        self.render(cfg, from.map(|p| (p, 1.0)))
+        self.render(stage, cfg, from.map(|p| (p, 1.0)))
     }
 
-    fn prepare_item(&mut self, id: u64) {
-        let Some(item) = self.stage.get(id).cloned() else {
+    fn prepare_item(&mut self, stage: &Stage, id: u64) {
+        let Some(item) = stage.get(id) else {
             return;
         };
         let ItemKind::File(path) = &item.kind else {
@@ -877,59 +1164,122 @@ impl Bay {
         if item.missing {
             return;
         }
-        let icon = crate::radial::icons::extract(&path.to_string_lossy()).ok();
-        self.caches.icons.insert(id, icon);
+        self.request_icon(id, path.clone());
+        #[cfg(feature = "settings-ui")]
         if is_image_path(path) {
             self.request_thumbnail(id, path.clone());
         }
     }
 
+    fn request_icon(&mut self, id: u64, path: PathBuf) {
+        if self.caches.pending_icons.contains(&id) || self.caches.icons.contains_key(&id) {
+            return;
+        }
+        let Some(tx) = &self.worker_tx else {
+            return;
+        };
+        let request = WorkerRequest::Icon {
+            id,
+            path,
+            generation: self.caches.generation,
+            owner: self.app_owner.0 as isize,
+        };
+        if tx.send(request).is_ok() {
+            self.caches.pending_icons.insert(id);
+        }
+    }
+
+    #[cfg(feature = "settings-ui")]
     fn request_thumbnail(&mut self, id: u64, path: PathBuf) {
         if self.caches.pending.contains(&id) || self.caches.thumbs.contains_key(&id) {
             return;
         }
-        let Some(tx) = &self.thumb_tx else {
+        let Some(tx) = &self.worker_tx else {
             return;
         };
-        let request = ThumbRequest {
+        let request = WorkerRequest::Thumb {
             id,
             path,
             generation: self.caches.generation,
-            owner: self.main.0.0 as isize,
+            owner: self.app_owner.0 as isize,
         };
         if tx.send(request).is_ok() {
             self.caches.pending.insert(id);
         }
     }
 
-    pub fn drain_thumbs(&mut self, cfg: &Config) -> Result<()> {
+    pub fn drain_worker(&mut self, stage: &mut Stage, cfg: &Config) -> Result<()> {
         let mut changed = false;
         let mut preview_dirty = false;
-        while let Ok(result) = self.thumb_rx.try_recv() {
-            if result.generation != self.caches.generation {
-                continue;
-            }
-            self.caches.pending.remove(&result.id);
-            if let Some((width, height, rgba)) = result.image
-                && let Some(pix) = premultiply_rgba(width, height, &rgba)
-            {
-                self.caches.thumbs.insert(result.id, pix);
-                changed = true;
-                if self.preview_item == Some(result.id) {
-                    preview_dirty = true;
+        while let Ok(result) = self.worker_rx.try_recv() {
+            match result {
+                WorkerResult::Icon {
+                    id,
+                    generation,
+                    image,
+                } => {
+                    if generation != self.caches.generation {
+                        continue;
+                    }
+                    self.caches.pending_icons.remove(&id);
+                    if stage.get(id).is_some() {
+                        self.caches.icons.insert(id, image);
+                        changed = true;
+                    }
+                }
+                #[cfg(feature = "settings-ui")]
+                WorkerResult::Thumb {
+                    id,
+                    generation,
+                    image,
+                } => {
+                    if generation != self.caches.generation {
+                        continue;
+                    }
+                    self.caches.pending.remove(&id);
+                    if stage.get(id).is_some()
+                        && let Some((width, height, rgba)) = image
+                        && let Some(pix) = premultiply_rgba(width, height, &rgba)
+                    {
+                        self.caches.thumbs.insert(id, pix);
+                        changed = true;
+                        if self.preview_item == Some(id) {
+                            preview_dirty = true;
+                        }
+                    }
+                }
+                WorkerResult::Missing {
+                    generation,
+                    statuses,
+                } => {
+                    self.missing_pending = false;
+                    if generation != self.caches.generation {
+                        continue;
+                    }
+                    if stage.apply_missing(&statuses) {
+                        for &(id, missing) in &statuses {
+                            if missing {
+                                self.caches.remove(id);
+                                if self.preview_item == Some(id) {
+                                    preview_dirty = true;
+                                }
+                            }
+                        }
+                        changed = true;
+                    }
                 }
             }
         }
         if preview_dirty && let Some(id) = self.preview_item {
-            self.render_preview(cfg, id)?;
+            self.render_preview(stage, cfg, id)?;
         }
         if changed && self.is_visible() {
-            self.render(cfg, None)?;
+            self.render(stage, cfg, None)?;
         }
         Ok(())
     }
 
-    pub fn set_hover(&mut self, hit: Option<BayHit>, cfg: &Config) -> Result<()> {
+    pub fn set_hover(&mut self, hit: Option<BayHit>, stage: &Stage, cfg: &Config) -> Result<()> {
         let hit = match hit {
             Some(BayHit::Panel) => None,
             other => other,
@@ -939,45 +1289,46 @@ impl Bay {
         }
         self.hover = hit;
         if self.is_visible() {
-            self.render(cfg, None)?;
+            self.render(stage, cfg, None)?;
         }
         Ok(())
     }
 
-    pub fn toggle_pin(&mut self, cfg: &Config) -> Result<()> {
+    pub fn toggle_pin(&mut self, stage: &Stage, cfg: &Config) -> Result<()> {
         self.pinned = !self.pinned;
         if self.is_visible() {
-            self.render(cfg, None)?;
+            self.render(stage, cfg, None)?;
         }
         Ok(())
     }
 
-    pub fn collapse(&mut self, cfg: &Config) -> Result<()> {
-        self.sync_missing();
+    pub fn collapse(&mut self, stage: &Stage, cfg: &Config) -> Result<()> {
+        self.request_missing_check(stage);
         self.close_preview();
         self.temporary = None;
         self.near_edge = false;
-        if self.stage.is_empty() && cfg.drag_tools.auto_hide_when_empty && !self.pinned {
+        if stage.is_empty() && cfg.drag_tools.auto_hide_when_empty && !self.pinned {
             return self.hide();
         }
         let from = self.current_window.map(|rect| (rect.left, rect.top));
         self.mode = Mode::Collapsed;
         self.open = false;
-        self.render(cfg, from.map(|p| (p, 1.0)))
+        self.render(stage, cfg, from.map(|p| (p, 1.0)))
     }
 
-    pub fn expand(&mut self, cfg: &Config) -> Result<()> {
-        self.sync_missing();
+    pub fn expand(&mut self, stage: &Stage, cfg: &Config) -> Result<()> {
+        self.request_missing_check(stage);
         let from = self.current_window.map(|rect| (rect.left, rect.top));
         self.mode = Mode::Docked;
         self.open = true;
         self.temporary = None;
-        self.render(cfg, from.map(|p| (p, 1.0)))
+        self.render(stage, cfg, from.map(|p| (p, 1.0)))
     }
 
-    pub fn clear(&mut self, cfg: &Config) -> Result<()> {
-        self.stage.clear();
+    pub fn clear(&mut self, stage: &mut Stage, cfg: &Config) -> Result<()> {
+        stage.clear();
         self.caches.clear();
+        self.missing_pending = false;
         self.generation
             .store(self.caches.generation, Ordering::Relaxed);
         self.close_preview();
@@ -992,30 +1343,30 @@ impl Bay {
                 self.mode = Mode::Docked;
                 self.open = true;
             }
-            self.render(cfg, None)?;
+            self.render(stage, cfg, None)?;
         }
         Ok(())
     }
 
-    pub fn remove(&mut self, id: u64, cfg: &Config) -> Result<()> {
-        self.stage.remove(id);
+    pub fn remove(&mut self, stage: &mut Stage, id: u64, cfg: &Config) -> Result<()> {
+        stage.remove(id);
         self.caches.remove(id);
         if self.preview_item == Some(id) {
             self.close_preview();
         }
-        let max = self.max_scroll();
+        let max = Self::max_scroll(stage);
         self.scroll = self.scroll.min(max);
-        if self.stage.is_empty() && cfg.drag_tools.auto_hide_when_empty && !self.pinned {
+        if stage.is_empty() && cfg.drag_tools.auto_hide_when_empty && !self.pinned {
             return self.hide();
         }
         if self.is_visible() {
-            self.render(cfg, None)?;
+            self.render(stage, cfg, None)?;
         }
         Ok(())
     }
 
-    pub fn scroll_by(&mut self, delta: i32, cfg: &Config) -> Result<()> {
-        let max = self.max_scroll();
+    pub fn scroll_by(&mut self, stage: &Stage, delta: i32, cfg: &Config) -> Result<()> {
+        let max = Self::max_scroll(stage);
         if max == 0 || delta == 0 {
             return Ok(());
         }
@@ -1028,21 +1379,22 @@ impl Bay {
         if next != self.scroll {
             self.scroll = next;
             if self.is_visible() {
-                self.render(cfg, None)?;
+                self.render(stage, cfg, None)?;
             }
         }
         Ok(())
     }
 
-    pub fn refresh(&mut self, cfg: &Config) -> Result<()> {
+    pub fn refresh(&mut self, stage: &Stage, cfg: &Config) -> Result<()> {
         if self.is_visible() {
-            self.render(cfg, None)?;
+            self.render(stage, cfg, None)?;
         }
         Ok(())
     }
 
     pub fn finish_drag_out(
         &mut self,
+        stage: &mut Stage,
         effect: windows::Win32::System::Ole::DROPEFFECT,
         ids: &[u64],
         cfg: &Config,
@@ -1050,33 +1402,33 @@ impl Bay {
         self.dragging_out = false;
         if effect.0 != DROPEFFECT_NONE.0 && !self.pinned && cfg.drag_tools.auto_remove_on_drag_out {
             for id in ids {
-                self.stage.remove(*id);
+                stage.remove(*id);
                 self.caches.remove(*id);
                 if self.preview_item == Some(*id) {
                     self.close_preview();
                 }
             }
-            let max = self.max_scroll();
+            let max = Self::max_scroll(stage);
             self.scroll = self.scroll.min(max);
         }
-        self.sync_missing();
+        self.request_missing_check(stage);
         let floating = matches!(self.mode, Mode::Floating { .. });
         let from = self.current_window.map(|rect| (rect.left, rect.top));
-        if self.stage.is_empty() && cfg.drag_tools.auto_hide_when_empty && !self.pinned {
+        if stage.is_empty() && cfg.drag_tools.auto_hide_when_empty && !self.pinned {
             return self.hide();
         }
         if floating {
             self.mode = Mode::Docked;
             self.open = true;
-            return self.render(cfg, from.map(|p| (p, 1.0)));
+            return self.render(stage, cfg, from.map(|p| (p, 1.0)));
         }
         if self.is_visible() {
-            self.render(cfg, None)?;
+            self.render(stage, cfg, None)?;
         }
         Ok(())
     }
 
-    pub fn tick(&mut self, cfg: &Config, now: Instant) -> Result<()> {
+    pub fn tick(&mut self, stage: &Stage, now: Instant) -> Result<()> {
         if let Some(motion) = self.motion {
             let t = motion.start.elapsed().as_secs_f32() / ANIM_SECS;
             if t >= 1.0 {
@@ -1096,9 +1448,9 @@ impl Bay {
         {
             self.close_preview();
         }
-        if self.wants_poll() && now.duration_since(self.last_poll) >= POLL {
+        if self.wants_poll(stage) && now.duration_since(self.last_poll) >= POLL {
             self.last_poll = now;
-            self.refresh_missing(cfg)?;
+            self.request_missing_check(stage);
         }
         Ok(())
     }
@@ -1110,17 +1462,17 @@ impl Bay {
         HITS.with(|cell| cell.borrow_mut().preview_open = false);
     }
 
-    pub fn show_preview(&mut self, id: u64, cfg: &Config) -> Result<()> {
-        self.refresh_missing(cfg)?;
-        if self.stage.get(id).is_none() {
+    pub fn show_preview(&mut self, stage: &Stage, id: u64, cfg: &Config) -> Result<()> {
+        self.request_missing_check(stage);
+        if stage.get(id).is_none() {
             return Ok(());
         }
         self.preview_fg = unsafe { GetForegroundWindow() };
-        self.render_preview(cfg, id)
+        self.render_preview(stage, cfg, id)
     }
 
-    fn render_preview(&mut self, cfg: &Config, id: u64) -> Result<()> {
-        let Some(item) = self.stage.get(id).cloned() else {
+    fn render_preview(&mut self, stage: &Stage, cfg: &Config, id: u64) -> Result<()> {
+        let Some(item) = stage.get(id).cloned() else {
             self.close_preview();
             return Ok(());
         };
@@ -1355,9 +1707,15 @@ impl Bay {
         Ok(())
     }
 
-    pub fn context_menu(&mut self, id: u64, owner: HWND, cfg: &Config) -> Result<()> {
-        self.refresh_missing(cfg)?;
-        let Some(item) = self.stage.get(id).cloned() else {
+    pub fn context_menu(
+        &mut self,
+        stage: &mut Stage,
+        id: u64,
+        owner: HWND,
+        cfg: &Config,
+    ) -> Result<()> {
+        self.request_missing_check(stage);
+        let Some(item) = stage.get(id).cloned() else {
             return Ok(());
         };
         let menu = unsafe { CreatePopupMenu()? };
@@ -1396,7 +1754,7 @@ impl Bay {
         let command = command.0 as usize;
         drop(guard);
         match command {
-            1 => self.show_preview(id, cfg)?,
+            1 => self.show_preview(stage, id, cfg)?,
             2 => {
                 self.close_preview();
                 drag_source::open_item(owner, &item)?;
@@ -1408,13 +1766,13 @@ impl Bay {
             }
             4 => drag_source::copy_items(owner, &[&item])?,
             5 => crate::actions::selection::copy_text(owner, &item.path_text())?,
-            6 => self.remove(id, cfg)?,
+            6 => self.remove(stage, id, cfg)?,
             _ => {}
         }
         Ok(())
     }
 
-    fn paint_main(&self, cfg: &Config, layout: &Layout) -> Result<Pixmap> {
+    fn paint_main(&self, stage: &Stage, cfg: &Config, layout: &Layout) -> Result<Pixmap> {
         let palette = BrandPalette::radial(cfg);
         let unit = layout.unit;
         let w = (layout.window.right - layout.window.left).max(1) as u32;
@@ -1468,11 +1826,11 @@ impl Bay {
         );
         let face = self.font.face()?;
         if collapsed {
-            let count = self.stage.len().clamp(1, 5);
+            let count = stage.len().clamp(1, 5);
             let cx = ox + pw / 2.0;
             let spacing = 8.0 * unit;
             let total = (count.saturating_sub(1)) as f32 * spacing;
-            let color = if self.stage.is_empty() {
+            let color = if stage.is_empty() {
                 palette.muted
             } else {
                 palette.accent
@@ -1551,9 +1909,9 @@ impl Bay {
         } else {
             let row_h = (ROW_H * unit).round();
             let inset = (4.0 * unit).round();
-            let scroll = self.scroll.min(self.max_scroll());
+            let scroll = self.scroll.min(Self::max_scroll(stage));
             for i in 0..layout.rows {
-                let Some(item) = self.stage.items().get(scroll + i) else {
+                let Some(item) = stage.items().get(scroll + i) else {
                     break;
                 };
                 let ry = body_top + i as f32 * row_h;
@@ -1609,7 +1967,7 @@ impl Bay {
             let fy = (rect.top - layout.window.top) as f32;
             let fw = (rect.right - rect.left) as f32;
             let fh = (rect.bottom - rect.top) as f32;
-            let enabled = !self.stage.is_empty();
+            let enabled = !stage.is_empty();
             if enabled
                 && self.hover == Some(hit)
                 && let Some(hl) = rounded_rect(
@@ -1685,10 +2043,9 @@ impl Bay {
 impl Drop for Bay {
     fn drop(&mut self) {
         self.generation.store(u64::MAX, Ordering::Relaxed);
-        self.thumb_tx = None;
+        self.worker_tx = None;
         self.close_preview();
         self.motion = None;
-        self.frame = None;
         self.caches.clear();
         clear_hits();
     }
@@ -2111,5 +2468,87 @@ mod tests {
         assert_eq!(data[2], 25);
         assert_eq!(data[3], 128);
         assert!(premultiply_rgba(1, 1, &[1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn expanded_leave_boundary_covers_entire_248dp_panel_and_padding() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let area = Area {
+            screen: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            work,
+            unit: 1.0,
+            width: 1920,
+        };
+        let window = RECT {
+            left: 1920 - 248 - 16,
+            top: 300,
+            right: 1920,
+            bottom: 700,
+        };
+        // 移入 248dp 投放区中部绝不缩回
+        assert!(expanded_keep_open(
+            POINT { x: 1750, y: 500 },
+            area,
+            Some(window),
+            Edge::Right
+        ));
+        // 位于 248+32=280dp 内保持展开
+        assert!(expanded_keep_open(
+            POINT { x: 1650, y: 500 },
+            area,
+            Some(window),
+            Edge::Right
+        ));
+        // 彻底远离面板后缩回
+        assert!(!expanded_keep_open(
+            POINT { x: 1200, y: 500 },
+            area,
+            Some(window),
+            Edge::Right
+        ));
+    }
+
+    #[test]
+    fn edge_approach_blocks_scrollbar_vertical_drag_and_allows_horizontal_pull() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        // 从右侧滚动条（距右边 12px）竖直拖动：起点距边 <= 64dp 且水平位移 < 24dp -> 拒绝
+        assert!(!approached_edge(
+            POINT { x: 1908, y: 200 },
+            POINT { x: 1912, y: 600 },
+            work,
+            1.0,
+            Edge::Right
+        ));
+        // 从窗内（距右边 > 64dp）拖到右边缘 -> 允许
+        assert!(approached_edge(
+            POINT { x: 1700, y: 300 },
+            POINT { x: 1915, y: 320 },
+            work,
+            1.0,
+            Edge::Right
+        ));
+        // 起点距右边缘 40dp，但主动向右拉动 >= 24dp -> 允许
+        assert!(approached_edge(
+            POINT { x: 1880, y: 300 },
+            POINT { x: 1910, y: 310 },
+            work,
+            1.0,
+            Edge::Right
+        ));
     }
 }

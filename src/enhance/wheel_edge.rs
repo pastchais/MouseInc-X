@@ -384,97 +384,118 @@ fn cycle(order: &mut Vec<HWND>, visible: Vec<HWND>, current: HWND, steps: i16) -
 }
 
 pub fn drain(cfg: &Config) -> Result<Vec<(InvocationContext, Vec<Action>)>> {
-    let (owner, reply) = STATE.with(|cell| {
+    let (owner, replies, events) = STATE.with(|cell| {
         let mut state = cell.borrow_mut();
-        (
-            state.hwnd,
-            state.worker.as_mut().and_then(device::Worker::take),
-        )
+        let owner = state.hwnd;
+        let mut replies = Vec::new();
+        while let Some(reply) = state.worker.as_mut().and_then(device::Worker::take) {
+            replies.push(reply);
+        }
+        let events: Vec<Event> = state.events.drain(..).collect();
+        (owner, replies, events)
     });
-    if let Some((point, title)) = reply {
-        volume::show_percent(owner, point, &title?, cfg)?;
-        return Ok(vec![]);
-    }
-    let event = STATE.with(|cell| cell.borrow_mut().events.pop_front());
-    let Some(event) = event else {
-        return Ok(vec![]);
-    };
-    let Event {
-        target,
-        input,
-        point,
-        foreground,
-        steps,
-    } = event;
-    let edge = match target {
-        Target::Taskbar => {
-            let visible = launcher::windows()?;
-            let current = unsafe { GetForegroundWindow() };
-            let next =
-                STATE.with(|cell| cycle(&mut cell.borrow_mut().windows, visible, current, steps));
-            if let Some(next) = next
-                && next != current
-            {
-                launcher::activate(next)?;
+    let mut first_err: Option<anyhow::Error> = None;
+    for (point, result) in replies {
+        match result {
+            Ok((title, progress)) => {
+                if let Err(err) = volume::show_percent(owner, point, &title, progress, cfg)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
             }
-            return Ok(vec![]);
-        }
-        Target::Application | Target::Brightness => {
-            let command = if target == Target::Application {
-                if foreground != unsafe { GetForegroundWindow() } {
-                    return Ok(vec![]);
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
                 }
-                let mut pid = 0;
-                unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)) };
-                device::Command::Volume(pid, cfg.wheel_edge.volume.step_percent)
-            } else {
-                device::brightness(point)?
-            };
-            STATE.with(|cell| {
-                let mut state = cell.borrow_mut();
-                if state.worker.is_none() {
-                    state.worker = Some(device::Worker::start(owner)?);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for event in events {
+        let Event {
+            target,
+            input,
+            point,
+            foreground,
+            steps,
+        } = event;
+        let edge = match target {
+            Target::Taskbar => {
+                let visible = launcher::windows()?;
+                let current = unsafe { GetForegroundWindow() };
+                let next = STATE
+                    .with(|cell| cycle(&mut cell.borrow_mut().windows, visible, current, steps));
+                if let Some(next) = next
+                    && next != current
+                {
+                    launcher::activate(next)?;
                 }
-                state.worker.as_mut().unwrap().submit(command, point, steps)
-            })?;
-            return Ok(vec![]);
+                continue;
+            }
+            Target::Application | Target::Brightness => {
+                let command = if target == Target::Application {
+                    if foreground != unsafe { GetForegroundWindow() } {
+                        continue;
+                    }
+                    let mut pid = 0;
+                    unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)) };
+                    device::Command::Volume(pid, cfg.wheel_edge.volume.step_percent)
+                } else {
+                    device::brightness(point)?
+                };
+                STATE.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    if state.worker.is_none() {
+                        state.worker = Some(device::Worker::start(owner)?);
+                    }
+                    state.worker.as_mut().unwrap().submit(command, point, steps)
+                })?;
+                continue;
+            }
+            Target::Binding(edge) => edge,
+        };
+        let steps = steps.abs();
+        let binding = match edge {
+            Edge::Left => &cfg.wheel_edge.left,
+            Edge::Right => &cfg.wheel_edge.right,
+            Edge::Top => &cfg.wheel_edge.top,
+            Edge::Bottom => &cfg.wheel_edge.bottom,
+        };
+        if !binding.valid {
+            continue;
         }
-        Target::Binding(edge) => edge,
-    };
-    let steps = steps.abs();
-    let binding = match edge {
-        Edge::Left => &cfg.wheel_edge.left,
-        Edge::Right => &cfg.wheel_edge.right,
-        Edge::Top => &cfg.wheel_edge.top,
-        Edge::Bottom => &cfg.wheel_edge.bottom,
-    };
-    if !binding.valid {
-        return Ok(vec![]);
+        let actions = match input {
+            EdgeInput::Up => &binding.up_actions,
+            EdgeInput::Down => &binding.down_actions,
+            EdgeInput::Press => &binding.press_actions,
+        };
+        if actions.is_empty() {
+            continue;
+        }
+        let mut ctx = InvocationContext::capture()?;
+        ctx.open_cursor_pos = point;
+        let actions = match actions.as_slice() {
+            [Action::SystemVolume { op: VolumeOp::Up }] if steps > 1 => {
+                vec![Action::SystemVolume {
+                    op: VolumeOp::WheelSteps(steps),
+                }]
+            }
+            [Action::SystemVolume { op: VolumeOp::Down }] if steps > 1 => {
+                vec![Action::SystemVolume {
+                    op: VolumeOp::WheelSteps(-steps),
+                }]
+            }
+            _ => actions.clone(),
+        };
+        out.push((ctx, actions));
     }
-    let actions = match input {
-        EdgeInput::Up => &binding.up_actions,
-        EdgeInput::Down => &binding.down_actions,
-        EdgeInput::Press => &binding.press_actions,
-    };
-    if actions.is_empty() {
-        return Ok(vec![]);
+    if let Some(err) = first_err
+        && out.is_empty()
+    {
+        return Err(err);
     }
-    let mut ctx = InvocationContext::capture()?;
-    ctx.open_cursor_pos = point;
-    let actions = match actions.as_slice() {
-        [Action::SystemVolume { op: VolumeOp::Up }] if steps > 1 => {
-            vec![Action::SystemVolume {
-                op: VolumeOp::WheelSteps(steps),
-            }]
-        }
-        [Action::SystemVolume { op: VolumeOp::Down }] if steps > 1 => {
-            vec![Action::SystemVolume {
-                op: VolumeOp::WheelSteps(-steps),
-            }]
-        }
-        _ => actions.clone(),
-    };
-    Ok(vec![(ctx, actions)])
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -631,5 +652,33 @@ mod tests {
         assert_eq!(detect_edge(-1915, 300, left_monitor, 8), Some(Edge::Left));
         assert_eq!(detect_edge(-1, 300, left_monitor, 8), Some(Edge::Right));
         assert_eq!(detect_edge(-960, 500, left_monitor, 8), None);
+    }
+
+    #[test]
+    fn drain_processes_all_queued_events_without_stranding() -> Result<()> {
+        let mut cfg = Config::default();
+        cfg.wheel_edge.volume.osd_mode = crate::config::VolumeOsdMode::Off;
+        sync(true, &cfg);
+        STATE.with_borrow_mut(|s| {
+            s.events.push_back(Event {
+                target: Target::Binding(Edge::Left),
+                input: EdgeInput::Up,
+                point: POINT { x: 2, y: 100 },
+                foreground: HWND::default(),
+                steps: 1,
+            });
+            s.events.push_back(Event {
+                target: Target::Binding(Edge::Left),
+                input: EdgeInput::Down,
+                point: POINT { x: 2, y: 100 },
+                foreground: HWND::default(),
+                steps: -2,
+            });
+        });
+        let drained = drain(&cfg)?;
+        assert_eq!(drained.len(), 2);
+        assert!(STATE.with_borrow(|s| s.events.is_empty()));
+        sync(false, &cfg);
+        Ok(())
     }
 }

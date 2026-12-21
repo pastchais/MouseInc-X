@@ -38,6 +38,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     unsafe {
         let event = match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_SETTINGCHANGE => {
+                crate::theme::invalidate_system_cache();
+                return DefWindowProcW(hwnd, msg, w, l);
+            }
             WM_CLOSE | WM_ENDSESSION => SHUTDOWN,
             tray::CALLBACK => NOTIFY,
             id if id >= 0xc000 && RESTART.with(|&restart| id == restart) => TASKBAR,
@@ -356,7 +360,7 @@ impl App {
             };
             let has_volume_hud = result.is_ok()
                 && matches!(action, Action::SystemVolume { .. })
-                && self.cfg.wheel_edge.volume.show_osd;
+                && self.cfg.wheel_edge.volume.effective_osd_mode() != VolumeOsdMode::Off;
             if self.presentation.active() && !has_volume_hud {
                 let op = Operation::from_action(&action, result.as_ref().ok().copied().flatten());
                 let outcome = if result.is_ok() {
@@ -916,7 +920,7 @@ pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
 }
 
 fn has_volume_feedback(actions: &[Action], cfg: &Config) -> bool {
-    cfg.wheel_edge.volume.show_osd
+    cfg.wheel_edge.volume.effective_osd_mode() != VolumeOsdMode::Off
         && actions.iter().any(|action| match action {
             Action::SystemVolume { .. } => true,
             Action::Sequence { steps } => has_volume_feedback(steps, cfg),

@@ -1,7 +1,10 @@
+use crate::pointer::down;
 use anyhow::{Context, Result, ensure};
 use std::{
     marker::PhantomData,
-    sync::{OnceLock, mpsc},
+    sync::{Arc, Condvar, Mutex, OnceLock},
+    thread,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -14,14 +17,18 @@ use windows::{
         System::Com::{
             CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
         },
+        UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+            KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+        },
     },
     core::PCSTR,
 };
 
-const VOLUME_UP: u16 = 175;
-const VOLUME_DOWN: u16 = 174;
-const VOLUME_MUTE: u16 = 173;
-const STEP: f32 = 0.02;
+pub(crate) const VOLUME_UP: u16 = 175;
+pub(crate) const VOLUME_DOWN: u16 = 174;
+pub(crate) const VOLUME_MUTE: u16 = 173;
+const MIN_FEEDBACK_GAP: Duration = Duration::from_millis(55);
 
 struct Apartment(PhantomData<*mut ()>);
 
@@ -43,23 +50,15 @@ impl Drop for Apartment {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Level {
-    scalar: f32,
-    percent: u8,
-    muted: bool,
+pub(crate) struct Level {
+    pub(crate) scalar: f32,
+    pub(crate) percent: u8,
+    pub(crate) muted: bool,
 }
 
 impl Level {
-    fn audible(self) -> bool {
-        !self.muted && self.scalar > 0.0
-    }
-}
-
-fn next_scalar(scalar: f32, vk: u16) -> Option<f32> {
-    match vk {
-        VOLUME_UP => Some((scalar + STEP).min(1.0)),
-        VOLUME_DOWN => Some((scalar - STEP).max(0.0)),
-        _ => None,
+    pub(crate) fn audible(self) -> bool {
+        !self.muted && self.percent > 0 && self.scalar > 0.0
     }
 }
 
@@ -100,9 +99,80 @@ fn read_level(endpoint: &IAudioEndpointVolume) -> Result<Level> {
     })
 }
 
+fn key_input(vk: u16, up: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS::default();
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    if matches!(vk, 173..=179 | 91 | 92 | 163 | 165) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// 注入原生媒体音量键，唤醒 Windows 原生音量变化条。
+/// 发送前先释放当前按下的修饰键，避免热键场景下壳层忽略带修饰的音量键。
+pub(crate) fn send_native_volume_key(vk: u16, repeat: usize) -> Result<()> {
+    ensure!(is_volume_key(vk), "无效的系统音量键");
+    let count = repeat.clamp(1, 25);
+    let mut events = Vec::with_capacity(8 + count * 2);
+    for (generic, left, right) in [(18, 164, 165), (17, 162, 163), (16, 160, 161), (0, 91, 92)] {
+        let start = events.len();
+        for mod_vk in [left, right] {
+            if down(mod_vk) {
+                events.push(key_input(mod_vk, true));
+            }
+        }
+        if generic != 0 && events.len() == start && down(generic) {
+            events.push(key_input(generic, true));
+        }
+    }
+    for _ in 0..count {
+        events.push(key_input(vk, false));
+        events.push(key_input(vk, true));
+    }
+    let sent = unsafe { SendInput(&events, size_of::<INPUT>() as i32) };
+    ensure!(sent as usize == events.len(), "发送系统音量按键失败");
+    Ok(())
+}
+
+fn expects_level_change(vk: u16, before: Level) -> bool {
+    match vk {
+        VOLUME_UP => before.percent < 100 || before.muted,
+        VOLUME_DOWN => before.percent > 0 || before.muted,
+        _ => false,
+    }
+}
+
+fn poll_after_level(endpoint: &IAudioEndpointVolume, vk: u16, before: Level) -> Result<Level> {
+    if !expects_level_change(vk, before) {
+        return read_level(endpoint);
+    }
+    let start = Instant::now();
+    loop {
+        let after = read_level(endpoint)?;
+        if after.percent != before.percent || after.muted != before.muted {
+            return Ok(after);
+        }
+        if start.elapsed() >= Duration::from_millis(24) {
+            return Ok(after);
+        }
+        thread::sleep(Duration::from_millis(4));
+    }
+}
+
 fn wav(percent: u8) -> Vec<u8> {
     const RATE: u32 = 24_000;
-    const SAMPLES: u32 = RATE / 12;
+    const SAMPLES: u32 = RATE / 15; // ~66ms 短促清脆单音
     const BYTES: u32 = SAMPLES * 2;
     let mut out = Vec::with_capacity(44 + BYTES as usize);
     out.extend(b"RIFF");
@@ -118,10 +188,11 @@ fn wav(percent: u8) -> Vec<u8> {
     out.extend(b"data");
     out.extend(BYTES.to_le_bytes());
     let gain = 0.25 + f32::from(percent) / 100.0 * 0.75;
+    let duration = SAMPLES as f32 / RATE as f32;
     for index in 0..SAMPLES {
         let time = index as f32 / RATE as f32;
-        let envelope = (time / 0.006).min(1.0) * (1.0 - time / 0.12).max(0.0).powi(2);
-        let sample = (std::f32::consts::TAU * 660.0 * time).sin() * envelope * gain * 8200.0;
+        let envelope = (time / 0.004).min(1.0) * (1.0 - time / duration).max(0.0).powi(2);
+        let sample = (std::f32::consts::TAU * 680.0 * time).sin() * envelope * gain * 8200.0;
         out.extend((sample as i16).to_le_bytes());
     }
     out
@@ -138,41 +209,82 @@ fn play(bytes: &[u8]) -> bool {
     }
 }
 
-fn enqueue(sender: &mpsc::Sender<u8>, percent: u8) -> Result<()> {
-    sender.send(percent).context("音量反馈播放线程已退出")
+/// 单槽最新值合并：连续滚动覆盖旧帧，绝不积压拖尾连响。
+struct FeedbackSlot {
+    latest: Mutex<Option<u8>>,
+    wake: Condvar,
 }
 
-fn playback_sender() -> Result<&'static mpsc::Sender<u8>> {
-    static PLAYBACK: OnceLock<std::result::Result<mpsc::Sender<u8>, String>> = OnceLock::new();
+impl FeedbackSlot {
+    fn new() -> Self {
+        Self {
+            latest: Mutex::new(None),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn push(&self, percent: u8) -> Result<()> {
+        let mut slot = self
+            .latest
+            .lock()
+            .map_err(|_| anyhow::anyhow!("音量反馈锁异常"))?;
+        *slot = Some(percent);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    fn take_blocking(&self) -> Option<u8> {
+        let mut slot = self.latest.lock().ok()?;
+        while slot.is_none() {
+            slot = self.wake.wait(slot).ok()?;
+        }
+        slot.take()
+    }
+
+    fn try_take(&self) -> Option<u8> {
+        self.latest.lock().ok()?.take()
+    }
+}
+
+fn playback_slot() -> Result<&'static Arc<FeedbackSlot>> {
+    static PLAYBACK: OnceLock<std::result::Result<Arc<FeedbackSlot>, String>> = OnceLock::new();
     match PLAYBACK.get_or_init(|| {
-        let (sender, receiver) = mpsc::channel();
-        std::thread::Builder::new()
+        let slot = Arc::new(FeedbackSlot::new());
+        let worker_slot = slot.clone();
+        thread::Builder::new()
             .name("MouseInc-X volume feedback".into())
             .spawn(move || {
-                while let Ok(percent) = receiver.recv() {
+                let mut last_played: Option<Instant> = None;
+                while let Some(mut percent) = worker_slot.take_blocking() {
+                    if let Some(last) = last_played {
+                        let elapsed = last.elapsed();
+                        if elapsed < MIN_FEEDBACK_GAP {
+                            thread::sleep(MIN_FEEDBACK_GAP - elapsed);
+                            if let Some(newer) = worker_slot.try_take() {
+                                percent = newer;
+                            }
+                        }
+                    }
                     let bytes = wav(percent);
+                    last_played = Some(Instant::now());
                     if !play(&bytes) {
                         crate::diagnostics::record(crate::diagnostics::Event::DispatchFailed);
                     }
                 }
             })
             .map_err(|error| error.to_string())?;
-        Ok(sender)
+        Ok(slot)
     }) {
-        Ok(sender) => Ok(sender),
+        Ok(slot) => Ok(slot),
         Err(error) => anyhow::bail!("无法启动音量反馈播放线程：{error}"),
     }
-}
-
-fn queue_play(percent: u8) -> Result<()> {
-    enqueue(playback_sender()?, percent)
 }
 
 pub(crate) fn queue_target(percent: u8) -> Result<()> {
     if percent == 0 {
         return Ok(());
     }
-    queue_play(percent)
+    playback_slot()?.push(percent)
 }
 
 pub(crate) fn adjust_key(vk: u16) -> Result<()> {
@@ -180,20 +292,10 @@ pub(crate) fn adjust_key(vk: u16) -> Result<()> {
     let _apartment = Apartment::enter()?;
     let endpoint = endpoint()?;
     let before = read_level(&endpoint)?;
-    if let Some(scalar) = next_scalar(before.scalar, vk) {
-        unsafe { endpoint.SetMasterVolumeLevelScalar(scalar, std::ptr::null()) }.context(
-            if vk == VOLUME_UP {
-                "增大系统音量失败"
-            } else {
-                "减小系统音量失败"
-            },
-        )?;
-    } else {
-        unsafe { endpoint.SetMute(!before.muted, std::ptr::null()) }.context("切换系统静音失败")?;
-    }
-    let after = read_level(&endpoint)?;
+    send_native_volume_key(vk, 1)?;
+    let after = poll_after_level(&endpoint, vk, before)?;
     if should_play(vk, before, after) {
-        queue_play(after.percent)?;
+        queue_target(after.percent)?;
     }
     Ok(())
 }
@@ -298,15 +400,19 @@ mod tests {
                 ..normal
             }
         ));
-    }
-
-    #[test]
-    fn volume_steps_clamp_at_zero_and_one() {
-        assert!((next_scalar(0.4, VOLUME_UP).unwrap() - 0.42).abs() < f32::EPSILON);
-        assert_eq!(next_scalar(1.0, VOLUME_UP), Some(1.0));
-        assert_eq!(next_scalar(0.0, VOLUME_DOWN), Some(0.0));
-        assert_eq!(next_scalar(0.5, VOLUME_MUTE), None);
-        assert_eq!(next_scalar(0.5, 179), None);
+        assert!(!should_play(
+            VOLUME_UP,
+            Level {
+                scalar: 0.4,
+                percent: 40,
+                muted: true,
+            },
+            Level {
+                scalar: 0.42,
+                percent: 42,
+                muted: true,
+            }
+        ));
     }
 
     #[test]
@@ -326,12 +432,13 @@ mod tests {
     }
 
     #[test]
-    fn playback_requests_keep_fifo_order() -> Result<()> {
-        let (sender, receiver) = mpsc::channel();
-        for percent in [22, 24, 26] {
-            enqueue(&sender, percent)?;
+    fn single_slot_coalesces_rapid_requests_to_latest_value() -> Result<()> {
+        let slot = FeedbackSlot::new();
+        for percent in [22, 24, 26, 28] {
+            slot.push(percent)?;
         }
-        assert_eq!(receiver.try_iter().collect::<Vec<_>>(), [22, 24, 26]);
+        assert_eq!(slot.try_take(), Some(28));
+        assert_eq!(slot.try_take(), None);
         Ok(())
     }
 }

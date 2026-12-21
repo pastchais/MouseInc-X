@@ -6,12 +6,14 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Mutex, OnceLock, mpsc},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const LIMIT: u64 = 1024 * 1024;
 const WEEK: u64 = 7 * 86400;
+const OPTIONS_TTL: Duration = Duration::from_secs(2);
+const LOG_QUEUE_CAP: usize = 256;
 const FILES: [&str; 5] = [
     "runtime.jsonl",
     "runtime.1.jsonl",
@@ -19,6 +21,30 @@ const FILES: [&str; 5] = [
     "runtime.3.jsonl",
     "runtime.4.jsonl",
 ];
+
+static OPTIONS_CACHE: Mutex<Option<(Instant, LogOptions)>> = Mutex::new(None);
+
+fn cached_log_options() -> Result<LogOptions> {
+    let now = Instant::now();
+    if let Ok(guard) = OPTIONS_CACHE.lock()
+        && let Some((at, ref opts)) = *guard
+        && now.duration_since(at) <= OPTIONS_TTL
+    {
+        return Ok(opts.clone());
+    }
+    let opts: LogOptions = load("logging.json")?;
+    if let Ok(mut guard) = OPTIONS_CACHE.lock() {
+        *guard = Some((now, opts.clone()));
+    }
+    Ok(opts)
+}
+
+#[cfg(feature = "settings-ui")]
+fn invalidate_options_cache() {
+    if let Ok(mut guard) = OPTIONS_CACHE.lock() {
+        *guard = None;
+    }
+}
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -56,6 +82,9 @@ pub fn store(name: &str, value: &impl Serialize) -> Result<()> {
     serde_json::to_writer(&mut file, value)?;
     file.as_file().sync_all()?;
     file.persist(dir.join(name))?;
+    if name == "logging.json" {
+        invalidate_options_cache();
+    }
     Ok(())
 }
 
@@ -185,11 +214,10 @@ fn rotate(dir: &Path, bytes: u64, time: u64, clear: bool) -> Result<()> {
     Ok(())
 }
 
-fn write(event: Event) -> Result<()> {
+fn write(event: Event, time: u64) -> Result<()> {
     static COUNTS: Mutex<Counts> = Mutex::new(Counts(BTreeMap::new()));
-    let time = now();
     let level = event.level();
-    let options: LogOptions = load("logging.json")?;
+    let options = cached_log_options()?;
     if !options.installed
         || !options.enabled
         || (level == Level::Diagnostic && options.until <= time)
@@ -227,10 +255,49 @@ fn write(event: Event) -> Result<()> {
     Ok(())
 }
 
+fn log_worker() -> Option<&'static mpsc::SyncSender<(Event, u64)>> {
+    static WORKER: OnceLock<Option<mpsc::SyncSender<(Event, u64)>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<(Event, u64)>(LOG_QUEUE_CAP);
+            std::thread::Builder::new()
+                .name("MouseInc-X diagnostics".into())
+                .spawn(move || {
+                    while let Ok((event, time)) = rx.recv() {
+                        if let Err(e) = write(event, time) {
+                            eprintln!("写入日志失败 · {e:#}");
+                        }
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
 pub fn record(event: Event) {
-    if !cfg!(test)
-        && let Err(e) = write(event)
+    if cfg!(test) {
+        return;
+    }
+    let time = now();
+    // 快速预过滤：使用短 TTL 缓存跳过未启用或过期的诊断级日志，避免唤醒后台线程。
+    if let Ok(options) = cached_log_options()
+        && (!options.installed
+            || !options.enabled
+            || (event.level() == Level::Diagnostic && options.until <= time))
     {
+        return;
+    }
+    // 崩溃或启动失败事件需同步落盘，确保进程退出前不丢日志。
+    if matches!(event, Event::Panic | Event::StartupFailed) {
+        if let Err(e) = write(event, time) {
+            eprintln!("写入日志失败 · {e:#}");
+        }
+        return;
+    }
+    if let Some(tx) = log_worker() {
+        let _ = tx.try_send((event, time));
+    } else if let Err(e) = write(event, time) {
         eprintln!("写入日志失败 · {e:#}");
     }
 }

@@ -14,6 +14,30 @@ pub struct ResolvedRule {
     pub same_scope_conflicts: Vec<String>,
 }
 
+/// 按符号查找已解析规则，兼容历史或手动配置中的大小写差异。
+pub fn get_rule<'a>(
+    rules: &'a BTreeMap<String, ResolvedRule>,
+    sign: &str,
+) -> Option<&'a ResolvedRule> {
+    rules.get(sign).or_else(|| {
+        rules
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(sign))
+            .map(|(_, value)| value)
+    })
+}
+
+pub fn remove_rule(rules: &mut BTreeMap<String, ResolvedRule>, sign: &str) -> Option<ResolvedRule> {
+    if let Some(removed) = rules.remove(sign) {
+        return Some(removed);
+    }
+    let key = rules
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(sign))?
+        .clone();
+    rules.remove(&key)
+}
+
 fn push_scope_rules(
     out: &mut BTreeMap<String, ResolvedRule>,
     scope: usize,
@@ -21,7 +45,14 @@ fn push_scope_rules(
     rules: &[GestureRule],
 ) {
     for (index, rule) in rules.iter().enumerate().filter(|(_, rule)| rule.valid) {
-        match out.get_mut(&rule.sign) {
+        let existing_key = if out.contains_key(&rule.sign) {
+            Some(rule.sign.clone())
+        } else {
+            out.keys()
+                .find(|key| key.eq_ignore_ascii_case(&rule.sign))
+                .cloned()
+        };
+        match existing_key.and_then(|key| out.get_mut(&key)) {
             None => {
                 out.insert(
                     rule.sign.clone(),
@@ -222,5 +253,36 @@ mod tests {
         assert_eq!(scope_browser["UP"].rule.name, "页面顶部");
         let scope_global = resolve_scope(&c, 0);
         assert_eq!(scope_global["UP"].rule.name, "复制");
+        assert_eq!(get_rule(&scope_global, "up").unwrap().rule.name, "复制");
+    }
+
+    #[test]
+    fn resolver_unifies_sign_case_across_overrides_and_conflicts() {
+        let mut c = Config::default();
+        c.modules.insert(ModuleId::MouseGesture, true);
+        c.gesture.global_rules.push(GestureRule {
+            sign: "up".into(),
+            name: "全局向上".into(),
+            valid: true,
+            actions: vec![],
+        });
+        c.gesture.app_groups.push(GestureAppGroup {
+            name: "浏览器".into(),
+            match_apps: vec!["chrome.exe".into()],
+            ignore_global: false,
+            rules: vec![GestureRule {
+                sign: "UP".into(),
+                name: "浏览器向上".into(),
+                valid: true,
+                actions: vec![],
+            }],
+        });
+        let resolved = resolve(&c, Some("chrome.exe"));
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(get_rule(&resolved, "up").unwrap().rule.name, "浏览器向上");
+        assert_eq!(
+            get_rule(&resolved, "UP").unwrap().overridden,
+            ["全局 · 全局向上"]
+        );
     }
 }

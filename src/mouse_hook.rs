@@ -48,6 +48,16 @@ unsafe extern "system" fn shared_hook_proc(code: i32, w: WPARAM, l: LPARAM) -> L
         return unsafe { CallNextHookEx(None, code, w, l) };
     }
 
+    // Priority 0: DragTools Bay / SelectionBar hit priority & click-summon during drag
+    match crate::drag_tools::on_mouse_hook(msg, info) {
+        crate::drag_tools::HookAction::Consume => return LRESULT(1),
+        crate::drag_tools::HookAction::BypassToTarget => {
+            echo::observe_mouse(msg, info);
+            return unsafe { CallNextHookEx(None, code, w, l) };
+        }
+        crate::drag_tools::HookAction::Continue => {}
+    }
+
     // Priority 1: WindowEnhance Alt+Drag / Alt+Resize
     if enhance::window_enhance::on_drag_hook(msg, info) {
         return LRESULT(1);

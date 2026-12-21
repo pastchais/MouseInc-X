@@ -1,14 +1,45 @@
 use crate::config::{AppPolicy, Config};
 use anyhow::{Context, Result};
+use std::{
+    cell::RefCell,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::Threading::*,
+        Security::{
+            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+            TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+        },
+        System::{SystemServices::SECURITY_MANDATORY_HIGH_RID, Threading::*},
         UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
     },
     core::PWSTR,
 };
+
+const PROCESS_CACHE_TTL: Duration = Duration::from_millis(500);
+const ELEVATED_CACHE_TTL: Duration = Duration::from_secs(2);
+const CACHE_CAPACITY: usize = 32;
+
+struct ProcessCacheEntry {
+    hwnd: isize,
+    pid: u32,
+    path: Option<String>,
+    at: Instant,
+}
+
+struct ElevatedCacheEntry {
+    pid: u32,
+    elevated: bool,
+    at: Instant,
+}
+
+thread_local! {
+    static PROCESS_CACHE: RefCell<Vec<ProcessCacheEntry>> = const { RefCell::new(Vec::new()) };
+    static ELEVATED_CACHE: RefCell<Vec<ElevatedCacheEntry>> = const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Clone, Default)]
 pub struct InvocationContext {
@@ -40,24 +71,90 @@ pub fn cursor_pos() -> Result<POINT> {
     unsafe { GetCursorPos(&mut p)? };
     Ok(p)
 }
-pub fn process_path(hwnd: HWND) -> Result<String> {
+
+fn query_process_path_by_pid(pid: u32) -> Result<String> {
+    anyhow::ensure!(pid != 0, "无效进程 ID");
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
-        let mut buf = vec![0; 32768];
-        let mut len = buf.len() as u32;
+        let mut stack = [0u16; 512];
+        let mut len = stack.len() as u32;
         let result = QueryFullProcessImageNameW(
             process,
             PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
+            PWSTR(stack.as_mut_ptr()),
             &mut len,
         );
+        if result.is_ok() {
+            let _ = CloseHandle(process);
+            return Ok(String::from_utf16_lossy(&stack[..len as usize]));
+        }
+        let err = result.unwrap_err();
+        if err.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult() {
+            let _ = CloseHandle(process);
+            return Err(err.into());
+        }
+        let mut heap = vec![0u16; 32768];
+        let mut heap_len = heap.len() as u32;
+        let fallback = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(heap.as_mut_ptr()),
+            &mut heap_len,
+        );
         let _ = CloseHandle(process);
-        result?;
-        Ok(String::from_utf16_lossy(&buf[..len as usize]))
+        fallback?;
+        Ok(String::from_utf16_lossy(&heap[..heap_len as usize]))
     }
 }
+
+pub fn process_path(hwnd: HWND) -> Result<String> {
+    if hwnd.is_invalid() {
+        anyhow::bail!("无效窗口句柄");
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        anyhow::bail!("无法获取窗口所属进程");
+    }
+    let now = Instant::now();
+    let key_hwnd = hwnd.0 as isize;
+    let cached = PROCESS_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        cache
+            .iter()
+            .find(|e| {
+                e.hwnd == key_hwnd && e.pid == pid && now.duration_since(e.at) <= PROCESS_CACHE_TTL
+            })
+            .map(|e| e.path.clone())
+    });
+    if let Some(hit) = cached {
+        return hit.ok_or_else(|| anyhow::anyhow!("无法访问目标进程路径"));
+    }
+    let queried = query_process_path_by_pid(pid);
+    let stored = queried.as_ref().ok().cloned();
+    PROCESS_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(entry) = cache
+            .iter_mut()
+            .find(|e| e.hwnd == key_hwnd && e.pid == pid)
+        {
+            entry.path = stored;
+            entry.at = now;
+        } else {
+            if cache.len() >= CACHE_CAPACITY {
+                cache.remove(0);
+            }
+            cache.push(ProcessCacheEntry {
+                hwnd: key_hwnd,
+                pid,
+                path: stored,
+                at: now,
+            });
+        }
+    });
+    queried
+}
+
 pub fn process_name(hwnd: HWND) -> String {
     // Protected system windows can deny PROCESS_QUERY_LIMITED_INFORMATION.
     process_path(hwnd)
@@ -65,6 +162,101 @@ pub fn process_name(hwnd: HWND) -> String {
         .and_then(|p| p.rsplit('\\').next().map(str::to_lowercase))
         .unwrap_or_default()
 }
+
+fn token_integrity_rid(process: HANDLE) -> Result<u32, windows::core::Error> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
+        let mut buf = vec![0u8; (needed as usize).max(size_of::<TOKEN_MANDATORY_LABEL>())];
+        let res = GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr().cast()),
+            buf.len() as u32,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        res?;
+        let label = &*(buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>());
+        let sid = label.Label.Sid;
+        let count = *GetSidSubAuthorityCount(sid);
+        if count == 0 {
+            return Ok(0);
+        }
+        Ok(*GetSidSubAuthority(sid, u32::from(count - 1)))
+    }
+}
+
+fn current_integrity_rid() -> u32 {
+    static CURRENT_RID: OnceLock<u32> = OnceLock::new();
+    *CURRENT_RID
+        .get_or_init(|| token_integrity_rid(unsafe { GetCurrentProcess() }).unwrap_or(0x2000))
+}
+
+fn query_pid_elevated(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let self_rid = current_integrity_rid();
+    let access_denied = ERROR_ACCESS_DENIED.to_hresult();
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(process) => {
+                let res = token_integrity_rid(process);
+                let _ = CloseHandle(process);
+                match res {
+                    Ok(target_rid) => target_rid > self_rid,
+                    Err(err) => {
+                        err.code() == access_denied && self_rid < SECURITY_MANDATORY_HIGH_RID as u32
+                    }
+                }
+            }
+            Err(err) => err.code() == access_denied,
+        }
+    }
+}
+
+/// 检测目标窗口所属进程的完整性级别是否高于当前进程（UIPI 提权窗口）。
+pub fn is_elevated(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let now = Instant::now();
+    if let Some(hit) = ELEVATED_CACHE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|e| e.pid == pid && now.duration_since(e.at) <= ELEVATED_CACHE_TTL)
+            .map(|e| e.elevated)
+    }) {
+        return hit;
+    }
+    let elevated = query_pid_elevated(pid);
+    ELEVATED_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(entry) = cache.iter_mut().find(|e| e.pid == pid) {
+            entry.elevated = elevated;
+            entry.at = now;
+        } else {
+            if cache.len() >= CACHE_CAPACITY {
+                cache.remove(0);
+            }
+            cache.push(ElevatedCacheEntry {
+                pid,
+                elevated,
+                at: now,
+            });
+        }
+    });
+    elevated
+}
+
 pub fn window_at_point(point: POINT, fallback: HWND) -> HWND {
     let window = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
     if window.is_invalid() {
@@ -121,6 +313,28 @@ pub fn fullscreen(hwnd: HWND) -> bool {
     }
 }
 
+/// 按指针所在显示器判断目标窗口是否在该屏处于全屏状态，避免多屏场景下误暂停副屏功能。
+pub fn fullscreen_on(hwnd: HWND, point: POINT) -> bool {
+    if hwnd.is_invalid() || shell_window(hwnd) {
+        return false;
+    }
+    unsafe {
+        let point_monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let win_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if win_monitor == point_monitor {
+            return fullscreen(hwnd);
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return false;
+        }
+        let Ok(info) = monitor_info(point_monitor) else {
+            return false;
+        };
+        covers_monitor(r, info.rcMonitor, IsZoomed(hwnd).as_bool())
+    }
+}
+
 fn covers_monitor(window: RECT, monitor: RECT, maximized: bool) -> bool {
     !maximized
         && window.left <= monitor.left
@@ -153,5 +367,20 @@ mod tests {
             monitor,
             false
         ));
+    }
+
+    #[test]
+    fn own_process_is_not_elevated_relative_to_self() {
+        assert!(!query_pid_elevated(0));
+        assert!(!query_pid_elevated(std::process::id()));
+        assert!(!is_elevated(HWND::default()));
+        assert!(current_integrity_rid() > 0);
+    }
+
+    #[test]
+    fn stack_buffer_queries_current_executable_path() {
+        let path = query_process_path_by_pid(std::process::id()).unwrap();
+        assert!(!path.is_empty());
+        assert!(path.to_ascii_lowercase().ends_with(".exe"));
     }
 }

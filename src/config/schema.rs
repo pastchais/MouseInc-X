@@ -731,12 +731,23 @@ impl Default for EdgeBinding {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VolumeOsdMode {
+    #[default]
+    Native,
+    Compact,
+    Off,
+}
+
+/// 音量调节配置。保留 `show_osd` 兼容既有 JSON 与设置页；
+/// 实际生效模式由 `effective_osd_mode()` 解析。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct VolumeConfig {
     pub step_percent: u8,
     pub preview_sound: bool,
     pub show_osd: bool,
+    #[serde(default)]
+    pub osd_mode: VolumeOsdMode,
 }
 
 impl Default for VolumeConfig {
@@ -745,7 +756,53 @@ impl Default for VolumeConfig {
             step_percent: 2,
             preview_sound: true,
             show_osd: true,
+            osd_mode: VolumeOsdMode::Native,
         }
+    }
+}
+
+impl VolumeConfig {
+    pub fn effective_osd_mode(&self) -> VolumeOsdMode {
+        match self.osd_mode {
+            VolumeOsdMode::Off => VolumeOsdMode::Off,
+            VolumeOsdMode::Native if !self.show_osd => VolumeOsdMode::Off,
+            mode => mode,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for VolumeConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        struct RawVolumeConfig {
+            step_percent: u8,
+            preview_sound: bool,
+            show_osd: bool,
+            osd_mode: Option<VolumeOsdMode>,
+        }
+        impl Default for RawVolumeConfig {
+            fn default() -> Self {
+                Self {
+                    step_percent: 2,
+                    preview_sound: true,
+                    show_osd: true,
+                    osd_mode: None,
+                }
+            }
+        }
+        let raw = RawVolumeConfig::deserialize(deserializer)?;
+        let osd_mode = match raw.osd_mode {
+            Some(mode) => mode,
+            None if !raw.show_osd => VolumeOsdMode::Off,
+            None => VolumeOsdMode::Native,
+        };
+        Ok(Self {
+            step_percent: raw.step_percent,
+            preview_sound: raw.preview_sound,
+            show_osd: raw.show_osd,
+            osd_mode,
+        })
     }
 }
 
@@ -1147,7 +1204,30 @@ impl Default for Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{PointerConfig, PointerSensitivityPreset};
+    use super::{PointerConfig, PointerSensitivityPreset, VolumeConfig, VolumeOsdMode};
+
+    #[test]
+    fn volume_config_preserves_legacy_show_osd_and_supports_osd_mode() {
+        let legacy_off: VolumeConfig = serde_json::from_str(r#"{"show_osd":false}"#).unwrap();
+        assert!(!legacy_off.show_osd);
+        assert_eq!(legacy_off.osd_mode, VolumeOsdMode::Off);
+        assert_eq!(legacy_off.effective_osd_mode(), VolumeOsdMode::Off);
+
+        let legacy_on: VolumeConfig = serde_json::from_str(r#"{"show_osd":true}"#).unwrap();
+        assert_eq!(legacy_on.osd_mode, VolumeOsdMode::Native);
+        assert_eq!(legacy_on.effective_osd_mode(), VolumeOsdMode::Native);
+
+        let compact: VolumeConfig = serde_json::from_str(r#"{"osd_mode":"Compact"}"#).unwrap();
+        assert_eq!(compact.effective_osd_mode(), VolumeOsdMode::Compact);
+
+        let toggled = VolumeConfig {
+            show_osd: false,
+            ..Default::default()
+        };
+        assert_eq!(toggled.effective_osd_mode(), VolumeOsdMode::Off);
+
+        assert!(serde_json::from_str::<VolumeConfig>(r#"{"unknown":1}"#).is_err());
+    }
 
     #[test]
     fn sensitivity_presets_distinguish_custom_thresholds_and_shake_windows() {

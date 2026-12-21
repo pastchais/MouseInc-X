@@ -7,7 +7,7 @@ use crate::{
     config::Config,
     gesture::overlay::FontFile,
     modules::{ModuleId, context},
-    presentation::shortcuts::{Chord, Filter},
+    presentation::shortcuts::{Chord, Filter, Label},
     radial::overlay::Overlay,
     theme::BrandPalette,
 };
@@ -151,6 +151,88 @@ pub(crate) fn dismiss_mouse() {
     input::dismiss_mouse();
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum KeysRenderKey {
+    #[cfg(feature = "settings-ui")]
+    Sample {
+        point: (i32, i32),
+        style: EchoStyle,
+        font: EchoFont,
+        position: EchoPosition,
+        size: u16,
+        accent: u32,
+        dark: bool,
+    },
+    Action {
+        point: (i32, i32),
+        title: String,
+        success: bool,
+        style: EchoStyle,
+        position: EchoPosition,
+        size: u16,
+        accent: u32,
+        dark: bool,
+    },
+    Chord {
+        point: (i32, i32),
+        label: Label,
+        modifiers: u8,
+        pressed: u8,
+        count: u8,
+        key_released: bool,
+        mod_released: [bool; 4],
+        style: EchoStyle,
+        font: EchoFont,
+        position: EchoPosition,
+        size: u16,
+        accent: u32,
+        dark: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MouseRenderKey {
+    text: &'static str,
+    point: (i32, i32),
+    modifiers: u8,
+    count: u8,
+    pressed: bool,
+    style: EchoStyle,
+    size: u16,
+    accent: u32,
+    dark: bool,
+}
+
+struct CachedSlot<K> {
+    key: Option<K>,
+    origin: POINT,
+    alpha: u8,
+    visible: bool,
+}
+
+impl<K> Default for CachedSlot<K> {
+    fn default() -> Self {
+        Self {
+            key: None,
+            origin: POINT::default(),
+            alpha: 0,
+            visible: false,
+        }
+    }
+}
+
+impl<K> CachedSlot<K> {
+    fn hide(&mut self, overlay: &Option<Overlay>) {
+        if self.visible
+            && let Some(win) = overlay
+        {
+            win.hide();
+        }
+        self.visible = false;
+        self.key = None;
+    }
+}
+
 #[derive(Default)]
 pub struct Echo {
     owner: HWND,
@@ -160,6 +242,8 @@ pub struct Echo {
     input: input::Input,
     keys: Option<Overlay>,
     mouse: Option<Overlay>,
+    keys_cache: CachedSlot<KeysRenderKey>,
+    mouse_cache: CachedSlot<MouseRenderKey>,
     font: Fonts,
     keyboard_origin: Option<POINT>,
     notice: Option<Notice>,
@@ -207,7 +291,7 @@ impl Echo {
         if !self.enabled || (!force && window == self.foreground) {
             return Ok(());
         }
-        self.clear_view(self.owner);
+        self.hide_view(self.owner);
         self.foreground = window;
         self.allowed = false;
         let allowed = !window.is_invalid() && {
@@ -232,7 +316,7 @@ impl Echo {
         }
         if !self.enabled {
             if window.is_invalid() || window != self.foreground {
-                self.clear_view(owner);
+                self.hide_view(owner);
                 return Ok(());
             }
         } else if !self.allowed && self.notice.is_none() {
@@ -315,35 +399,69 @@ impl Echo {
         let motion = self.motion && !cfg.live_echo.reduce_motion;
         let options = &cfg.live_echo;
         let palette = BrandPalette::radial(cfg);
+        let accent_key = options.accent_rgb()?.unwrap_or(palette.accent);
         let mut wait = Wait::default();
-        let mut keys = None;
-        let mut mouse = None;
+        let mut keys_active = false;
         if let Some(notice) = &self.notice {
             if let Some(alpha) = wait.opacity(now, Some(notice.ends), motion, options.opacity) {
-                let canvas = Canvas::new(notice.point, options, palette)?;
-                let frame = match &notice.kind {
+                keys_active = true;
+                let key = match &notice.kind {
                     #[cfg(feature = "settings-ui")]
-                    NoticeKind::Sample => canvas.keys(
-                        self.font.get(options.font)?,
-                        Chord::sample(),
-                        options.position,
-                        motion,
-                        now,
-                    )?,
-                    NoticeKind::Action { title, success } => canvas.notice(
-                        self.font.get(EchoFont::System)?,
-                        title,
-                        *success,
-                        options.position,
-                    )?,
+                    NoticeKind::Sample => KeysRenderKey::Sample {
+                        point: (notice.point.x, notice.point.y),
+                        style: options.style,
+                        font: options.font,
+                        position: options.position,
+                        size: options.size,
+                        accent: accent_key,
+                        dark: palette.dark,
+                    },
+                    NoticeKind::Action { title, success } => KeysRenderKey::Action {
+                        point: (notice.point.x, notice.point.y),
+                        title: title.clone(),
+                        success: *success,
+                        style: options.style,
+                        position: options.position,
+                        size: options.size,
+                        accent: accent_key,
+                        dark: palette.dark,
+                    },
                 };
-                keys = Some((frame, alpha));
+                if self.keys_cache.key.as_ref() == Some(&key) {
+                    present_cached(&self.keys, &mut self.keys_cache, alpha)?;
+                } else {
+                    let canvas = Canvas::new(notice.point, options, palette)?;
+                    let frame = match &notice.kind {
+                        #[cfg(feature = "settings-ui")]
+                        NoticeKind::Sample => canvas.keys(
+                            self.font.get(options.font)?,
+                            Chord::sample(),
+                            options.position,
+                            motion,
+                            now,
+                        )?,
+                        NoticeKind::Action { title, success } => canvas.notice(
+                            self.font.get(EchoFont::System)?,
+                            title,
+                            *success,
+                            options.position,
+                        )?,
+                    };
+                    upload_and_present(
+                        &mut self.keys,
+                        &mut self.keys_cache,
+                        Some(key),
+                        frame,
+                        alpha,
+                    )?;
+                }
             } else {
                 self.notice = None;
             }
         } else if let Some(chord) = input.keys
             && let Some(alpha) = wait.keys(now, chord, motion, options)
         {
+            keys_active = true;
             let point = match self.keyboard_origin {
                 Some(point) => point,
                 None => {
@@ -352,16 +470,55 @@ impl Echo {
                     point
                 }
             };
-            let canvas = Canvas::new(point, options, palette)?;
-            let frame = canvas.keys(
-                self.font.get(options.font)?,
-                chord,
-                options.position,
-                motion,
-                now,
-            )?;
-            keys = Some((frame, alpha));
+            let rebounding = motion
+                && chord
+                    .modifier_up
+                    .into_iter()
+                    .chain([chord.key_up])
+                    .flatten()
+                    .any(|at| now.saturating_duration_since(at) < REBOUND);
+            let key = KeysRenderKey::Chord {
+                point: (point.x, point.y),
+                label: chord.label,
+                modifiers: chord.modifiers,
+                pressed: chord.pressed,
+                count: chord.count,
+                key_released: chord.key_up.is_some(),
+                mod_released: chord.modifier_up.map(|o| o.is_some()),
+                style: options.style,
+                font: options.font,
+                position: options.position,
+                size: options.size,
+                accent: accent_key,
+                dark: palette.dark,
+            };
+            // 静态停留与淡出阶段直接复用已上传 DIB，仅更新不透明度，零字形重绘。
+            if !rebounding && self.keys_cache.key.as_ref() == Some(&key) {
+                present_cached(&self.keys, &mut self.keys_cache, alpha)?;
+            } else {
+                let canvas = Canvas::new(point, options, palette)?;
+                let frame = canvas.keys(
+                    self.font.get(options.font)?,
+                    chord,
+                    options.position,
+                    motion,
+                    now,
+                )?;
+                upload_and_present(
+                    &mut self.keys,
+                    &mut self.keys_cache,
+                    (!rebounding).then_some(key),
+                    frame,
+                    alpha,
+                )?;
+            }
         }
+        if !keys_active {
+            self.keyboard_origin = None;
+            self.keys_cache.hide(&self.keys);
+        }
+
+        let mut mouse_active = false;
         if let Some(cursor) = input.mouse.filter(|cursor| cursor.count > 0)
             && let Some(alpha) = wait.opacity(
                 now,
@@ -370,18 +527,41 @@ impl Echo {
                 options.opacity,
             )
         {
-            if motion && now.saturating_duration_since(cursor.first) < RIPPLE {
+            mouse_active = true;
+            let rippling =
+                motion && cursor.ripple() && now.saturating_duration_since(cursor.first) < RIPPLE;
+            if rippling {
                 wait.frame();
             }
-            let canvas = Canvas::new(cursor.point, options, palette)?;
-            let frame = canvas.mouse(self.font.get(EchoFont::System)?, cursor, motion, now)?;
-            mouse = Some((frame, alpha));
+            let key = MouseRenderKey {
+                text: cursor.text(),
+                point: (cursor.point.x, cursor.point.y),
+                modifiers: cursor.modifiers,
+                count: cursor.count,
+                pressed: cursor.pressed(),
+                style: options.style,
+                size: options.size,
+                accent: accent_key,
+                dark: palette.dark,
+            };
+            if !rippling && self.mouse_cache.key == Some(key) {
+                present_cached(&self.mouse, &mut self.mouse_cache, alpha)?;
+            } else {
+                let canvas = Canvas::new(cursor.point, options, palette)?;
+                let frame = canvas.mouse(self.font.get(EchoFont::System)?, cursor, motion, now)?;
+                upload_and_present(
+                    &mut self.mouse,
+                    &mut self.mouse_cache,
+                    (!rippling).then_some(key),
+                    frame,
+                    alpha,
+                )?;
+            }
         }
-        if keys.is_none() {
-            self.keyboard_origin = None;
+        if !mouse_active {
+            self.mouse_cache.hide(&self.mouse);
         }
-        show(&mut self.keys, keys)?;
-        show(&mut self.mouse, mouse)?;
+
         if let Some(delay) = wait.0 {
             let ms = delay.as_nanos().div_ceil(1_000_000).max(1) as u32;
             ensure!(
@@ -390,21 +570,28 @@ impl Echo {
             );
             self.timer = true;
         } else {
-            self.clear_view(owner);
+            self.hide_view(owner);
         }
         Ok(())
     }
 
-    fn clear_view(&mut self, owner: HWND) {
+    /// 隐藏视图但保留 Overlay 窗口与 DIB，下次按键零开销复用。
+    fn hide_view(&mut self, owner: HWND) {
         if std::mem::take(&mut self.timer) {
             unsafe {
                 let _ = KillTimer(Some(owner), TIMER);
             }
         }
-        self.keys = None;
-        self.mouse = None;
+        self.keys_cache.hide(&self.keys);
+        self.mouse_cache.hide(&self.mouse);
         self.notice = None;
         self.keyboard_origin = None;
+    }
+
+    fn clear_view(&mut self, owner: HWND) {
+        self.hide_view(owner);
+        self.keys = None;
+        self.mouse = None;
     }
 
     pub fn reset(&mut self, owner: HWND) {
@@ -442,18 +629,7 @@ fn foreground() -> HWND {
 }
 
 fn animations_enabled(options: &EchoConfig) -> bool {
-    let mut allowed = BOOL::default();
-    !options.reduce_motion
-        && unsafe {
-            SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                Some((&raw mut allowed).cast()),
-                Default::default(),
-            )
-        }
-        .is_ok()
-        && allowed.as_bool()
+    !options.reduce_motion && crate::theme::system_animations_enabled()
 }
 
 #[derive(Default)]
@@ -489,17 +665,38 @@ impl Fonts {
     }
 }
 
-fn show(overlay: &mut Option<Overlay>, next: Option<(Frame, u8)>) -> Result<()> {
-    if let Some((frame, alpha)) = next {
-        if overlay.is_none() {
-            *overlay = Some(Overlay::new(true)?);
-        }
-        overlay
-            .as_ref()
-            .unwrap()
-            .show(&frame.pixels, frame.origin.x, frame.origin.y, alpha)?;
-    } else {
-        *overlay = None;
+fn upload_and_present<K>(
+    overlay: &mut Option<Overlay>,
+    cache: &mut CachedSlot<K>,
+    key: Option<K>,
+    frame: Frame,
+    alpha: u8,
+) -> Result<()> {
+    if overlay.is_none() {
+        *overlay = Some(Overlay::new(true)?);
+    }
+    let win = overlay.as_ref().unwrap();
+    win.upload(&frame.pixels)?;
+    win.present(frame.origin.x, frame.origin.y, alpha)?;
+    cache.key = key;
+    cache.origin = frame.origin;
+    cache.alpha = alpha;
+    cache.visible = true;
+    Ok(())
+}
+
+fn present_cached<K>(
+    overlay: &Option<Overlay>,
+    cache: &mut CachedSlot<K>,
+    alpha: u8,
+) -> Result<()> {
+    if cache.visible && cache.alpha == alpha {
+        return Ok(());
+    }
+    if let Some(win) = overlay {
+        win.present(cache.origin.x, cache.origin.y, alpha)?;
+        cache.alpha = alpha;
+        cache.visible = true;
     }
     Ok(())
 }

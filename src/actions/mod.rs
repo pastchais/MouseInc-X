@@ -7,11 +7,55 @@ pub mod volume;
 pub(crate) mod window_ops;
 use crate::{
     config::*,
-    modules::{ModuleId, context::InvocationContext},
+    modules::{
+        ModuleId,
+        context::{self, InvocationContext},
+    },
 };
 use anyhow::Result;
-use std::{os::windows::process::CommandExt, process::Command};
-use windows::Win32::{Foundation::HWND, System::Threading::CREATE_NO_WINDOW};
+use std::{
+    os::windows::process::CommandExt,
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Foundation::HWND,
+    System::Threading::CREATE_NO_WINDOW,
+    UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow},
+};
+
+/// 双屏/分屏在非前景窗口上画手势时，先激活目标窗再发送按键或粘贴片段。
+fn ensure_foreground(target: HWND) -> Result<()> {
+    if target.is_invalid() || context::shell_window(target) {
+        return Ok(());
+    }
+    unsafe {
+        if !IsWindow(Some(target)).as_bool() || GetForegroundWindow() == target {
+            return Ok(());
+        }
+    }
+    launcher::activate(target)?;
+    let start = Instant::now();
+    while unsafe { GetForegroundWindow() } != target && start.elapsed() < Duration::from_millis(40)
+    {
+        thread::sleep(Duration::from_millis(4));
+    }
+    Ok(())
+}
+
+fn plain_volume_op(keys: &str) -> Option<VolumeOp> {
+    let chord = hotkey_parse::parse(keys).ok()?;
+    if chord.modifiers != 0 {
+        return None;
+    }
+    match chord.key {
+        volume::system_keys::VOLUME_UP => Some(VolumeOp::Up),
+        volume::system_keys::VOLUME_DOWN => Some(VolumeOp::Down),
+        volume::system_keys::VOLUME_MUTE => Some(VolumeOp::ToggleMute),
+        _ => None,
+    }
+}
 
 pub fn dynamic(
     kind: DynamicMenuKind,
@@ -63,18 +107,31 @@ pub fn execute(
     match a {
         Action::LaunchOrSwitch { .. } => launcher::launch(a),
         Action::OpenUrl { url } => {
+            if url.contains("%selection%") {
+                ensure_foreground(target)?;
+            }
             launcher::shell(&selection::expand(owner, target, url)?, "", "", false)
         }
-        Action::SendKeys { keys } => input_sim::chord(target, keys),
+        Action::SendKeys { keys } => {
+            if let Some(op) = plain_volume_op(keys) {
+                return volume::adjust(owner, ctx.open_cursor_pos, op, cfg).map(Some);
+            }
+            ensure_foreground(target)?;
+            input_sim::chord(target, keys)
+        }
         Action::SystemVolume { op } => {
             return volume::adjust(owner, ctx.open_cursor_pos, *op, cfg).map(Some);
         }
-        Action::PasteSnippet { text } => selection::paste(owner, target, text),
+        Action::PasteSnippet { text } => {
+            ensure_foreground(target)?;
+            selection::paste(owner, target, text)
+        }
         Action::WindowOp { op } => window_ops::run(target, *op),
         Action::Switch { hwnd } => launcher::activate(HWND(*hwnd as _)),
         Action::RunCommand { command, hidden } => {
             let mut cmd = Command::new("cmd.exe");
             let selection = if command.contains("%selection%") {
+                ensure_foreground(target)?;
                 selection::selected_text(owner, target)?
             } else {
                 String::new()
