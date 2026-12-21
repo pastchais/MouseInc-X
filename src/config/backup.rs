@@ -4,7 +4,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 #[cfg(test)]
 #[test]
 fn retains_ten_valid_snapshots_and_restores() -> Result<()> {
-    let dir = env::temp_dir().join(format!("mx-history-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mx-history-{}", std::process::id()));
     let path = dir.join(NAME);
     let mut cfg = load(&path)?;
     for i in 1..=13 {

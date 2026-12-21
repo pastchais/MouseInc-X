@@ -1393,13 +1393,6 @@ impl Settings {
                                     s.draft.gesture.wheel_switch = v
                                 }))
                                 .child("右键滚轮切换"),
-                        )
-                        .child(
-                            row()
-                                .child(toggle(cx, "g-full", g.pause_in_fullscreen, |s, v| {
-                                    s.draft.gesture.pause_in_fullscreen = v
-                                }))
-                                .child("全屏暂停"),
                         ),
                 )
                 .child(

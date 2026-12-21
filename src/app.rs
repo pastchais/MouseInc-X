@@ -9,6 +9,7 @@ use crate::{
     modules::{
         FeatureModule, ModuleId,
         context::{self, InvocationContext},
+        pause::PauseState,
     },
     mouse_hook::{self, MouseHook},
     pointer::{self, Pointer},
@@ -18,21 +19,124 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
     time::Instant,
 };
 use windows::{
-    Win32::{Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*},
-    core::w,
+    Win32::{
+        Foundation::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{BOOL, w},
 };
 
 const CLASS: windows::core::PCWSTR = w!("MouseIncX.MVP");
 const DELAY: usize = 13;
+const FULLSCREEN_TIMER: usize = 26;
 const TASKBAR: u32 = WM_APP + 14;
 const SHUTDOWN: u32 = WM_APP + 15;
 const NOTIFY: u32 = WM_APP + 16;
-thread_local! {static RESTART:u32=unsafe{RegisterWindowMessageW(w!("TaskbarCreated"))};}
+const FULLSCREEN_CHECK: u32 = WM_APP + 26;
+thread_local! {
+    static RESTART: u32 = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    static FULLSCREEN_OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static FULLSCREEN_QUEUED: Cell<bool> = const { Cell::new(false) };
+}
+
+unsafe extern "system" fn fullscreen_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let relevant = match event {
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND => true,
+        EVENT_OBJECT_LOCATIONCHANGE => {
+            id_object == OBJID_WINDOW.0
+                && !hwnd.is_invalid()
+                && hwnd == unsafe { GetForegroundWindow() }
+        }
+        _ => false,
+    };
+    if !relevant {
+        return;
+    }
+    let owner = FULLSCREEN_OWNER.get();
+    if owner.is_invalid() || FULLSCREEN_QUEUED.replace(true) {
+        return;
+    }
+    let _ = unsafe { PostMessageW(Some(owner), FULLSCREEN_CHECK, WPARAM(0), LPARAM(0)) };
+}
+
+struct FullscreenMonitor {
+    hooks: Vec<HWINEVENTHOOK>,
+}
+
+impl FullscreenMonitor {
+    fn start(owner: HWND) -> Self {
+        FULLSCREEN_OWNER.set(owner);
+        FULLSCREEN_QUEUED.set(false);
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let mut hooks = Vec::with_capacity(2);
+        for (min, max) in [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+        ] {
+            let hook = unsafe {
+                SetWinEventHook(min, max, None, Some(fullscreen_event_proc), 0, 0, flags)
+            };
+            if !hook.is_invalid() {
+                hooks.push(hook);
+            }
+        }
+        Self { hooks }
+    }
+}
+
+impl Drop for FullscreenMonitor {
+    fn drop(&mut self) {
+        for hook in self.hooks.drain(..) {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+        FULLSCREEN_OWNER.set(HWND::default());
+        FULLSCREEN_QUEUED.set(false);
+    }
+}
+
+unsafe extern "system" fn collect_bongocat_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return TRUE;
+        }
+        if context::process_name(hwnd).eq_ignore_ascii_case("bongocat-app.exe") {
+            let list = &mut *(lparam.0 as *mut Vec<HWND>);
+            list.push(hwnd);
+        }
+        TRUE
+    }
+}
+
+fn visible_bongocat_windows() -> Vec<HWND> {
+    let mut windows = Vec::new();
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_bongocat_windows),
+            LPARAM((&raw mut windows) as isize),
+        );
+    }
+    windows
+}
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
@@ -87,8 +191,10 @@ struct App {
     hwnd: HWND,
     path: PathBuf,
     cfg: Config,
-    paused: bool,
-    practice_owner: Option<u64>,
+    pause: PauseState,
+    fullscreen_timer: bool,
+    hidden_bongocat: Vec<HWND>,
+    _fullscreen_monitor: FullscreenMonitor,
     preview: Option<(u64, Config)>,
     hotkey_error: Option<String>,
     clock: Instant,
@@ -106,7 +212,88 @@ struct App {
     picker: Option<(tray::ExtensionPicker, InvocationContext, u32, Source)>,
     pending: Option<(InvocationContext, VecDeque<Action>, Source)>,
 }
+impl Drop for App {
+    fn drop(&mut self) {
+        self.restore_bongocat_windows();
+    }
+}
 impl App {
+    fn cancel_interactions(&mut self) {
+        let _ = self.radial.close();
+        mouse_hook::set_radial_visible(false);
+        self.gesture.cancel();
+        crate::drag_tools::cancel();
+        enhance::window_enhance::cancel();
+        self.pointer.interrupt();
+    }
+    fn restore_bongocat_windows(&mut self) {
+        for hwnd in self.hidden_bongocat.drain(..) {
+            unsafe {
+                if IsWindow(Some(hwnd)).as_bool() {
+                    let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+        }
+    }
+    fn sync_bongocat_visibility(&mut self) {
+        let should_hide = self.cfg.fullscreen_pause.enabled
+            && self.cfg.fullscreen_pause.hide_bongocat
+            && self.pause.fullscreen;
+        if should_hide {
+            for hwnd in visible_bongocat_windows() {
+                if !self.hidden_bongocat.contains(&hwnd) {
+                    unsafe {
+                        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                    }
+                    self.hidden_bongocat.push(hwnd);
+                }
+            }
+        } else {
+            self.restore_bongocat_windows();
+        }
+    }
+    fn sync_fullscreen_timer(&mut self) {
+        let want = self.cfg.fullscreen_pause.enabled && self.pause.fullscreen;
+        if want && !self.fullscreen_timer {
+            if unsafe { SetTimer(Some(self.hwnd), FULLSCREEN_TIMER, 1000, None) } != 0 {
+                self.fullscreen_timer = true;
+            }
+        } else if !want && self.fullscreen_timer {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), FULLSCREEN_TIMER);
+            }
+            self.fullscreen_timer = false;
+        }
+    }
+    fn current_fullscreen_window(&self) -> (isize, bool) {
+        let fg = unsafe { GetForegroundWindow() };
+        let fs = self.cfg.fullscreen_pause.enabled
+            && context::fullscreen_matches(fg, &self.cfg.fullscreen_pause.excluded_apps);
+        (fg.0 as isize, fs)
+    }
+    fn refresh_fullscreen(&mut self) -> Result<()> {
+        let (fg_raw, is_fs) = self.current_fullscreen_window();
+        let was_fullscreen = self.pause.fullscreen;
+        let changed = self.pause.update_fullscreen(
+            self.cfg.fullscreen_pause.enabled,
+            self.cfg.fullscreen_pause.auto_resume,
+            fg_raw,
+            is_fs,
+        );
+        if changed {
+            if self.pause.interactive_paused() {
+                self.cancel_interactions();
+                self.cancel_pending();
+            }
+            self.sync()?;
+        } else if was_fullscreen != self.pause.fullscreen {
+            self.sync_bongocat_visibility();
+            self.sync_fullscreen_timer();
+            self.tray
+                .update_tooltip(self.pause.manual, self.pause.fullscreen);
+        }
+        Ok(())
+    }
     fn cancel_pending(&mut self) {
         if self.pending.take().is_some() {
             unsafe {
@@ -130,13 +317,17 @@ impl App {
         self.hotkeys.disable();
         self.hotkey_error = None;
         self.gesture.sync_config(&self.cfg);
+        let interactive_paused = self.pause.interactive_paused();
         for id in ModuleId::builtins() {
             use crate::diagnostics::{Event, record};
             let running = self.modules.get(&id).is_some_and(|m| m.running);
             let mut enabled = self.cfg.needs_listener(id);
-            // Practice takes over mouse input, but must not clear the clipboard history.
-            let suspended =
-                self.paused || (self.practice_owner.is_some() && id != ModuleId::ClipboardTools);
+            // 剪贴板仅在手动暂停时停用；全屏暂停和桌面练习绝不清空用户的剪贴板历史。
+            let suspended = if id == ModuleId::ClipboardTools {
+                self.pause.clipboard_paused()
+            } else {
+                interactive_paused
+            };
             if id == ModuleId::PointerLocator {
                 enabled &= self.cfg.pointer.fast_move_enabled || self.cfg.pointer.shake_enabled;
             }
@@ -180,14 +371,20 @@ impl App {
         }
         // Always refresh live configs for modules that stayed running across a preview/save.
         let hotkeys_running = self.modules[&ModuleId::Hotkeys].running;
-        self.hotkeys.sync(hotkeys_running, &self.cfg);
+        let pause_hotkey_only = !hotkeys_running
+            && self.cfg.needs_listener(ModuleId::Hotkeys)
+            && self.pause.practice_owner.is_none();
+        self.hotkeys.sync(
+            hotkeys_running || pause_hotkey_only,
+            pause_hotkey_only,
+            &self.cfg,
+        );
         enhance::wheel_edge::sync(self.modules[&ModuleId::WheelEdge].running, &self.cfg);
         enhance::window_enhance::sync(self.modules[&ModuleId::WindowEnhance].running, &self.cfg);
         self.clipboard.trim_to(self.cfg.clipboard.max_items);
-        let suspended = self.paused || self.practice_owner.is_some();
-        self.drag_tools.sync(&self.cfg, suspended)?;
+        self.drag_tools.sync(&self.cfg, interactive_paused)?;
 
-        let need_mouse_hook = !self.paused
+        let need_mouse_hook = !interactive_paused
             && (self.modules[&ModuleId::MouseGesture].running
                 || self.modules[&ModuleId::WheelEdge].running
                 || self.modules[&ModuleId::WindowEnhance].running
@@ -197,6 +394,10 @@ impl App {
         self.mouse_hook.sync(need_mouse_hook)?;
         self.presentation
             .sync(&self.cfg, self.modules[&ModuleId::LiveEcho].running)?;
+        self.sync_bongocat_visibility();
+        self.sync_fullscreen_timer();
+        self.tray
+            .update_tooltip(self.pause.manual, self.pause.fullscreen);
         Ok(())
     }
     fn configure(&mut self, new: Config, persist: bool) -> Result<()> {
@@ -224,6 +425,13 @@ impl App {
                     .unwrap()
                     .sync(false, false, |_| self.radial.disable())?;
             }
+            let (fg_raw, is_fs) = self.current_fullscreen_window();
+            self.pause.update_fullscreen(
+                self.cfg.fullscreen_pause.enabled,
+                self.cfg.fullscreen_pause.auto_resume,
+                fg_raw,
+                is_fs,
+            );
             self.sync()?;
             if previous.theme != self.cfg.theme {
                 self.tray.update_icon(&self.cfg);
@@ -299,19 +507,16 @@ impl App {
                 Ok(())
             }
             Internal::PauseAll => {
-                self.radial.close()?;
-                mouse_hook::set_radial_visible(false);
-                self.gesture.cancel();
-                crate::drag_tools::cancel();
-                enhance::window_enhance::cancel();
-                self.pointer.interrupt();
-                self.paused = !self.paused;
+                self.cancel_interactions();
+                let before = self.pause;
+                let (fg_raw, is_fs) = self.current_fullscreen_window();
+                self.pause.toggle_manual(is_fs.then_some(fg_raw));
                 if let Err(e) = self.sync() {
-                    self.paused = !self.paused;
+                    self.pause = before;
                     self.sync()?;
                     return Err(e);
                 }
-                if self.paused {
+                if self.pause.interactive_paused() {
                     self.cancel_pending();
                 }
                 Ok(())
@@ -329,8 +534,16 @@ impl App {
         source: Source,
     ) -> Result<()> {
         ensure!(self.pending.is_none(), "上一动作序列仍在等待");
+        let is_pause_command = queue.len() == 1
+            && matches!(
+                queue.front(),
+                Some(Action::Internal {
+                    command: Internal::PauseAll
+                })
+            );
         ensure!(
-            !self.paused && self.practice_owner.is_none(),
+            (!self.pause.interactive_paused() && self.pause.practice_owner.is_none())
+                || (is_pause_command && self.pause.practice_owner.is_none()),
             "动作执行已暂停"
         );
         while let Some(action) = queue.pop_front() {
@@ -376,7 +589,7 @@ impl App {
                 }
             }
             result?;
-            if self.paused
+            if self.pause.interactive_paused()
                 || matches!(
                     action,
                     Action::Internal {
@@ -391,8 +604,11 @@ impl App {
     }
     fn open(&mut self, ctx: InvocationContext, preview: bool) -> Result<()> {
         self.cfg.require_installed(ModuleId::RadialMenu)?;
-        ensure!(self.practice_owner.is_none(), "请先退出桌面练习");
-        ensure!(!self.paused, "请先恢复全部模块");
+        ensure!(self.pause.practice_owner.is_none(), "请先退出桌面练习");
+        if !preview {
+            self.refresh_fullscreen()?;
+        }
+        ensure!(!self.pause.interactive_paused(), "请先恢复全部模块");
         if self.radial.visible() {
             return self.radial.close();
         }
@@ -429,7 +645,7 @@ impl App {
         crate::drag_tools::cancel();
         enhance::window_enhance::cancel();
         self.pointer.interrupt();
-        let suspended = self.paused || self.practice_owner.is_some();
+        let suspended = self.pause.is_paused();
         match self.tray.menu(&self.cfg, suspended)? {
             Some(Command::Settings) => self.settings(),
             Some(Command::OpenConfig) => self.internal(Internal::OpenConfigFile),
@@ -526,29 +742,36 @@ impl App {
         } else if msg.hwnd == self.hwnd {
             match msg.message {
                 WM_INPUT => self.raw(msg, now)?,
-                WM_HOTKEY
-                    if !self.paused
-                        && self.practice_owner.is_none()
-                        && w == radial::ID as usize =>
-                {
-                    let was_visible = self.radial.visible();
-                    self.open(InvocationContext::capture()?, false)?;
-                    if self.cfg.live_echo.actions && (was_visible || self.radial.visible()) {
-                        self.claim_hotkey(msg.lParam);
+                FULLSCREEN_CHECK => {
+                    FULLSCREEN_QUEUED.set(false);
+                    self.refresh_fullscreen()?;
+                }
+                WM_TIMER if w == FULLSCREEN_TIMER => self.refresh_fullscreen()?,
+                WM_HOTKEY if self.pause.practice_owner.is_none() && w == radial::ID as usize => {
+                    self.refresh_fullscreen()?;
+                    if !self.pause.interactive_paused() {
+                        let was_visible = self.radial.visible();
+                        self.open(InvocationContext::capture()?, false)?;
+                        if self.cfg.live_echo.actions && (was_visible || self.radial.visible()) {
+                            self.claim_hotkey(msg.lParam);
+                        }
                     }
                 }
                 WM_HOTKEY
-                    if !self.paused
-                        && self.practice_owner.is_none()
-                        && w >= hotkeys::BASE_ID as usize =>
+                    if self.pause.practice_owner.is_none() && w >= hotkeys::BASE_ID as usize =>
                 {
+                    self.refresh_fullscreen()?;
                     if let Some((ctx, list)) = self.hotkeys.handle(w as i32, &self.cfg) {
-                        if self.pending.is_none()
-                            && (self.cfg.live_echo.actions || has_volume_feedback(&list, &self.cfg))
-                        {
-                            self.claim_hotkey(msg.lParam);
+                        let pause_hotkey = hotkeys::actions_contain_pause_all(&list);
+                        if pause_hotkey || !self.pause.interactive_paused() {
+                            if self.pending.is_none()
+                                && (self.cfg.live_echo.actions
+                                    || has_volume_feedback(&list, &self.cfg))
+                            {
+                                self.claim_hotkey(msg.lParam);
+                            }
+                            self.execute(ctx, VecDeque::from(list), Source::Hotkey)?;
                         }
-                        self.execute(ctx, VecDeque::from(list), Source::Hotkey)?;
                     }
                 }
                 radial::KEY => choice = self.radial.key(w, &self.cfg)?,
@@ -637,7 +860,7 @@ impl App {
                 "另一个连接正在预览"
             );
         }
-        if self.practice_owner.is_some() {
+        if self.pause.practice_owner.is_some() {
             ensure!(
                 matches!(
                     request,
@@ -662,7 +885,9 @@ impl App {
             GetStatus => {
                 return Ok(Reply::Status {
                     version: env!("CARGO_PKG_VERSION").into(),
-                    paused: self.paused || self.practice_owner.is_some(),
+                    paused: self.pause.is_paused(),
+                    manual_paused: self.pause.manual,
+                    fullscreen_paused: self.pause.fullscreen,
                     preview_active: self.preview.is_some(),
                     config_path: self.path.display().to_string(),
                     module_switches: self
@@ -708,6 +933,18 @@ impl App {
                 self.preview = None;
             }
             ReloadConfig => self.internal(Internal::ReloadConfig)?,
+            RelocateConfig(new_path) => {
+                ensure!(self.preview.is_none(), "请先保存或取消设置中心预览");
+                let resolved = config::resolve(Some(new_path))?;
+                let loaded = config::load(&resolved)?;
+                let previous_path = std::mem::replace(&mut self.path, resolved.clone());
+                config::storage::sync_active_for_config(&resolved);
+                if let Err(err) = self.apply(loaded, false) {
+                    self.path = previous_path;
+                    config::storage::sync_active_for_config(&self.path);
+                    return Err(err);
+                }
+            }
             SetModule(id, enabled) => {
                 let mut cfg = self.cfg.clone();
                 cfg.set_enabled(id, enabled)?;
@@ -718,42 +955,48 @@ impl App {
                 }
             }
             SetPaused(paused) => {
-                if self.paused != paused {
-                    self.internal(Internal::PauseAll)?
+                let before = self.pause;
+                let (fg_raw, is_fs) = self.current_fullscreen_window();
+                self.pause.set_manual(paused, is_fs.then_some(fg_raw));
+                if self.pause != before {
+                    self.cancel_interactions();
+                    if let Err(err) = self.sync() {
+                        self.pause = before;
+                        self.sync()?;
+                        return Err(err);
+                    }
+                    if self.pause.interactive_paused() {
+                        self.cancel_pending();
+                    }
                 }
             }
             SetPractice(true) => {
                 ensure!(self.pending.is_none(), "请等待当前动作完成");
-                self.radial.close()?;
-                mouse_hook::set_radial_visible(false);
-                self.gesture.cancel();
-                crate::drag_tools::cancel();
-                enhance::window_enhance::cancel();
-                self.pointer.interrupt();
-                self.practice_owner = Some(owner);
+                self.cancel_interactions();
+                self.pause.set_practice(Some(owner));
                 if let Err(err) = self.sync() {
-                    self.practice_owner = None;
+                    self.pause.set_practice(None);
                     self.sync()?;
                     return Err(err);
                 }
             }
             SetPractice(false) => {
                 ensure!(
-                    self.practice_owner.is_none_or(|id| id == owner),
+                    self.pause.practice_owner.is_none_or(|id| id == owner),
                     "其他窗口正在练习"
                 );
-                self.practice_owner = None;
+                self.pause.set_practice(None);
                 self.sync()?;
             }
             TriggerPointerPreview => {
                 self.cfg.require_installed(ModuleId::PointerLocator)?;
-                ensure!(!self.paused, "请先恢复全部模块");
+                ensure!(!self.pause.interactive_paused(), "请先恢复全部模块");
                 self.radial.close()?;
                 self.pointer.preview(now, &self.cfg)?;
             }
             #[cfg(feature = "settings-ui")]
             TriggerEchoPreview => {
-                ensure!(!self.paused, "请先恢复全部模块");
+                ensure!(!self.pause.interactive_paused(), "请先恢复全部模块");
                 self.presentation.preview(&self.cfg)?;
             }
             TriggerRadialPreview {
@@ -761,7 +1004,7 @@ impl App {
                 page_index,
             } => {
                 self.cfg.require_installed(ModuleId::RadialMenu)?;
-                ensure!(!self.paused, "请先恢复全部模块");
+                ensure!(!self.pause.interactive_paused(), "请先恢复全部模块");
                 self.radial.close()?;
                 self.pointer.interrupt();
                 self.radial
@@ -872,12 +1115,15 @@ pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
     enhance::wheel_edge::init(hwnd);
     enhance::window_enhance::init(hwnd);
     let tray = Tray::new(hwnd, &cfg)?;
+    let fullscreen_monitor = FullscreenMonitor::start(hwnd);
     let mut app = App {
         hwnd,
         path,
         cfg,
-        paused: false,
-        practice_owner: None,
+        pause: PauseState::default(),
+        fullscreen_timer: false,
+        hidden_bongocat: Vec::new(),
+        _fullscreen_monitor: fullscreen_monitor,
         preview: None,
         hotkey_error: None,
         clock: Instant::now(),
@@ -896,6 +1142,13 @@ pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
         pending: None,
     };
     let result = app.pump();
+    app.restore_bongocat_windows();
+    if app.fullscreen_timer {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), FULLSCREEN_TIMER);
+        }
+        app.fullscreen_timer = false;
+    }
     app.mouse_hook.disable();
     enhance::wheel_edge::sync(false, &app.cfg);
     app.hotkeys.disable();

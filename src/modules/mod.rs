@@ -1,4 +1,5 @@
 pub mod context;
+pub mod pause;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

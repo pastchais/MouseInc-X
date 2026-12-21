@@ -184,6 +184,7 @@ pub fn helper() -> Result<()> {
     );
     let mut args = env::args_os().skip(2);
     let config = crate::config::resolve(Some(PathBuf::from(args.next().context("缺少配置路径")?)))?;
+    crate::config::storage::sync_active_for_config(&config);
     let hash = args.next().context("缺少校验值")?;
     let daemon = args.next().context("缺少启动模式")? == "daemon";
     let next = sibling(&exe, ".next");

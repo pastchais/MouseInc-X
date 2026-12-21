@@ -84,17 +84,6 @@ impl Settings {
                     .child(
                         row()
                             .justify_between()
-                            .child(heading("全屏暂停"))
-                            .child(toggle(
-                                cx,
-                                "drag-fullscreen",
-                                options.pause_in_fullscreen,
-                                |s, on| s.draft.drag_tools.pause_in_fullscreen = on,
-                            )),
-                    )
-                    .child(
-                        row()
-                            .justify_between()
                             .child(heading("拖出后自动移出"))
                             .child(toggle(
                                 cx,

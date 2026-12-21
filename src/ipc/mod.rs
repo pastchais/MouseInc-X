@@ -48,6 +48,7 @@ pub enum Request {
     CancelPreview,
     SaveConfig(Box<Config>),
     ReloadConfig,
+    RelocateConfig(std::path::PathBuf),
     SetModule(ModuleId, bool),
     SetPaused(bool),
     SetPractice(bool),
@@ -69,6 +70,10 @@ pub enum Reply {
     Status {
         version: String,
         paused: bool,
+        #[serde(default)]
+        manual_paused: bool,
+        #[serde(default)]
+        fullscreen_paused: bool,
         preview_active: bool,
         config_path: String,
         #[serde(deserialize_with = "read_running_modules")]
@@ -262,7 +267,11 @@ mod tests {
         ));
         assert!(matches!(
             observer.request(Request::GetStatus)?,
-            Reply::Status { paused: true, .. }
+            Reply::Status {
+                paused: true,
+                manual_paused: true,
+                ..
+            }
         ));
         assert!(matches!(
             observer.request(Request::SetPaused(false))?,
@@ -273,6 +282,24 @@ mod tests {
             Reply::Ok
         ));
         assert!(config::load(&path)? == draft);
+        // 验证常驻核心支持运行中切换数据目录而不中断服务。
+        let relocated_dir = dir.join("中文 数据目录");
+        let relocated_path = relocated_dir.join("MouseInc-X.json");
+        let mut relocated_cfg = draft.clone();
+        relocated_cfg.pointer.max_scale = 3.25;
+        config::save(&relocated_path, &relocated_cfg)?;
+        assert!(matches!(
+            observer.request(Request::RelocateConfig(relocated_path.clone()))?,
+            Reply::Ok
+        ));
+        assert!(matches!(
+            observer.request(Request::GetConfig)?,
+            Reply::Config(c) if c.pointer.max_scale == 3.25
+        ));
+        assert!(matches!(
+            observer.request(Request::GetStatus)?,
+            Reply::Status { config_path, .. } if config_path.ends_with(r"中文 数据目录\MouseInc-X.json")
+        ));
         assert!(matches!(
             observer.request(Request::ExitForUpdate("other.exe".into()))?,
             Reply::Error(_)

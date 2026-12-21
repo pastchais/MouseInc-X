@@ -15,6 +15,35 @@ pub(super) fn upgrade(value: &mut Value) {
     if let Some(drag) = config.get_mut("drag_tools").and_then(Value::as_object_mut) {
         drag.remove("translation");
     }
+    // 将 v0.2.1 及更早版本分散在各子模块的 pause_in_fullscreen 平滑收敛到顶层 fullscreen_pause。
+    let mut legacy_fullscreen_flags = Vec::new();
+    for section in [
+        "pointer",
+        "gesture",
+        "hotkeys",
+        "wheel_edge",
+        "hot_corner",
+        "window_enhance",
+        "drag_tools",
+    ] {
+        if let Some(obj) = config.get_mut(section).and_then(Value::as_object_mut)
+            && let Some(flag) = obj.remove("pause_in_fullscreen").and_then(|v| v.as_bool())
+        {
+            legacy_fullscreen_flags.push(flag);
+        }
+    }
+    if !config.contains_key("fullscreen_pause") && !legacy_fullscreen_flags.is_empty() {
+        let enabled = legacy_fullscreen_flags.iter().any(|&flag| flag);
+        config.insert(
+            "fullscreen_pause".into(),
+            json!({
+                "enabled": enabled,
+                "auto_resume": true,
+                "excluded_apps": [],
+                "hide_bongocat": true
+            }),
+        );
+    }
     if let Some(modules) = config.get_mut("modules").and_then(Value::as_object_mut) {
         clean_switches(modules);
         if !modules.contains_key("BongoCat") && config.get("bongocat").is_none_or(Value::is_null) {
@@ -589,6 +618,39 @@ mod tests {
         old["hotkeys"]["rules"][0]["actions"][0]["extra"] = true.into();
         upgrade(&mut old);
         assert!(serde_json::from_value::<Config>(old).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_legacy_per_module_fullscreen_flags_to_global_config() -> Result<()> {
+        let mut all_off = serde_json::to_value(Config::default())?;
+        all_off.as_object_mut().unwrap().remove("fullscreen_pause");
+        for section in [
+            "pointer",
+            "gesture",
+            "hotkeys",
+            "wheel_edge",
+            "hot_corner",
+            "window_enhance",
+            "drag_tools",
+        ] {
+            all_off[section]["pause_in_fullscreen"] = false.into();
+        }
+        upgrade(&mut all_off);
+        let cfg_off: Config = serde_json::from_value(all_off)?;
+        assert!(!cfg_off.fullscreen_pause.enabled);
+        assert!(cfg_off.fullscreen_pause.auto_resume);
+        assert!(cfg_off.fullscreen_pause.hide_bongocat);
+        let roundtrip = serde_json::to_value(&cfg_off)?;
+        assert!(!roundtrip.to_string().contains("pause_in_fullscreen"));
+
+        let mut mixed = serde_json::to_value(Config::default())?;
+        mixed.as_object_mut().unwrap().remove("fullscreen_pause");
+        mixed["pointer"]["pause_in_fullscreen"] = false.into();
+        mixed["gesture"]["pause_in_fullscreen"] = true.into();
+        upgrade(&mut mixed);
+        let cfg_mixed: Config = serde_json::from_value(mixed)?;
+        assert!(cfg_mixed.fullscreen_pause.enabled);
         Ok(())
     }
 }

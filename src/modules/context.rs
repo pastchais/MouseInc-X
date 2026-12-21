@@ -288,11 +288,40 @@ pub fn screen(p: POINT) -> Result<(RECT, u32)> {
     unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.context("显示器 DPI")?;
     Ok((monitor_info(m)?.rcMonitor, x))
 }
-pub fn fullscreen(hwnd: HWND) -> bool {
+pub fn process_excluded(process: &str, excluded_apps: &[String]) -> bool {
+    if process.is_empty() {
+        return false;
+    }
+    let stem = process
+        .strip_suffix(".exe")
+        .or_else(|| process.strip_suffix(".EXE"))
+        .unwrap_or(process);
+    excluded_apps.iter().any(|entry| {
+        let trimmed = entry.trim();
+        !trimmed.is_empty()
+            && (trimmed.eq_ignore_ascii_case(process) || trimmed.eq_ignore_ascii_case(stem))
+    })
+}
+
+pub fn fullscreen_matches(hwnd: HWND, excluded_apps: &[String]) -> bool {
     if hwnd.is_invalid() || shell_window(hwnd) {
         return false;
     }
     unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id() {
+            return false;
+        }
+        if !excluded_apps.is_empty() {
+            let name = process_name(hwnd);
+            if process_excluded(&name, excluded_apps) {
+                return false;
+            }
+        }
         let state = SHQueryUserNotificationState();
         if hwnd == GetForegroundWindow()
             && matches!(
@@ -302,6 +331,10 @@ pub fn fullscreen(hwnd: HWND) -> bool {
         {
             return true;
         }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ex_style & WS_EX_TOOLWINDOW.0 != 0 {
+            return false;
+        }
         let mut r = RECT::default();
         if GetWindowRect(hwnd, &mut r).is_err() {
             return false;
@@ -309,38 +342,18 @@ pub fn fullscreen(hwnd: HWND) -> bool {
         let Ok(info) = monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) else {
             return false;
         };
-        covers_monitor(r, info.rcMonitor, IsZoomed(hwnd).as_bool())
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+        covers_monitor(r, info.rcMonitor, IsZoomed(hwnd).as_bool(), has_caption)
     }
 }
 
-/// 按指针所在显示器判断目标窗口是否在该屏处于全屏状态，避免多屏场景下误暂停副屏功能。
-pub fn fullscreen_on(hwnd: HWND, point: POINT) -> bool {
-    if hwnd.is_invalid() || shell_window(hwnd) {
-        return false;
-    }
-    unsafe {
-        let point_monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-        let win_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if win_monitor == point_monitor {
-            return fullscreen(hwnd);
-        }
-        let mut r = RECT::default();
-        if GetWindowRect(hwnd, &mut r).is_err() {
-            return false;
-        }
-        let Ok(info) = monitor_info(point_monitor) else {
-            return false;
-        };
-        covers_monitor(r, info.rcMonitor, IsZoomed(hwnd).as_bool())
-    }
-}
-
-fn covers_monitor(window: RECT, monitor: RECT, maximized: bool) -> bool {
-    !maximized
-        && window.left <= monitor.left
+fn covers_monitor(window: RECT, monitor: RECT, maximized: bool, has_caption: bool) -> bool {
+    let covers = window.left <= monitor.left
         && window.top <= monitor.top
         && window.right >= monitor.right
-        && window.bottom >= monitor.bottom
+        && window.bottom >= monitor.bottom;
+    covers && (!maximized || !has_caption)
 }
 
 #[cfg(test)]
@@ -348,15 +361,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fullscreen_geometry_requires_unmaximized_monitor_coverage() {
+    fn fullscreen_geometry_distinguishes_normal_maximized_from_borderless_fullscreen() {
         let monitor = RECT {
             left: 0,
             top: 0,
             right: 1920,
             bottom: 1080,
         };
-        assert!(covers_monitor(monitor, monitor, false));
-        assert!(!covers_monitor(monitor, monitor, true));
+        // 普通无边框全屏或 F11 全屏。
+        assert!(covers_monitor(monitor, monitor, false, false));
+        assert!(covers_monitor(monitor, monitor, false, true));
+        // 带 WS_MAXIMIZE 但无标题栏的无边框全屏游戏 / 播放器。
+        assert!(covers_monitor(monitor, monitor, true, false));
+        // 普通最大化桌面窗口（含标题栏）不应误判为全屏。
+        assert!(!covers_monitor(monitor, monitor, true, true));
         assert!(!covers_monitor(
             RECT {
                 left: 0,
@@ -365,8 +383,18 @@ mod tests {
                 bottom: 1080,
             },
             monitor,
+            false,
             false
         ));
+    }
+
+    #[test]
+    fn fullscreen_exception_matching_is_case_and_extension_tolerant() {
+        let excluded = vec!["mpv.exe".into(), "Code".into()];
+        assert!(process_excluded("MPV.EXE", &excluded));
+        assert!(process_excluded("code.exe", &excluded));
+        assert!(!process_excluded("chrome.exe", &excluded));
+        assert!(!process_excluded("", &excluded));
     }
 
     #[test]

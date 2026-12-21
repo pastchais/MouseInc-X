@@ -54,10 +54,7 @@ pub fn now() -> u64 {
 }
 
 fn root() -> Result<PathBuf> {
-    Ok(
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("缺少 LOCALAPPDATA")?)
-            .join("MouseInc-X"),
-    )
+    crate::config::storage::active_data_root()
 }
 
 pub fn directory() -> Result<PathBuf> {

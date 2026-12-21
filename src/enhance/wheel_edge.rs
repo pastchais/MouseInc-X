@@ -148,6 +148,7 @@ struct EdgeHookState {
     taskbar_switch: bool,
     edge_width_dp: u32,
     pause_in_fullscreen: bool,
+    fullscreen_excluded: Vec<String>,
     app_policies: Vec<(String, bool)>,
     left: EdgeMask,
     right: EdgeMask,
@@ -171,6 +172,7 @@ impl Default for EdgeHookState {
             taskbar_switch: false,
             edge_width_dp: 8,
             pause_in_fullscreen: true,
+            fullscreen_excluded: vec![],
             app_policies: vec![],
             left: EdgeMask::default(),
             right: EdgeMask::default(),
@@ -247,7 +249,8 @@ pub fn sync(enabled: bool, cfg: &Config) {
         s.monitor_brightness = cfg.wheel_edge.monitor_brightness;
         s.taskbar_switch = cfg.wheel_edge.taskbar_switch;
         s.edge_width_dp = cfg.wheel_edge.edge_width_dp;
-        s.pause_in_fullscreen = cfg.wheel_edge.pause_in_fullscreen;
+        s.pause_in_fullscreen = cfg.fullscreen_pause.enabled;
+        s.fullscreen_excluded = cfg.fullscreen_pause.excluded_apps.clone();
         s.app_policies = cfg.application_policies(ModuleId::WheelEdge);
         s.left = EdgeMask::from_binding(&cfg.wheel_edge.left);
         s.right = EdgeMask::from_binding(&cfg.wheel_edge.right);
@@ -315,7 +318,7 @@ pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
             return false;
         };
         let fg = context::window_at_point(info.pt, unsafe { GetForegroundWindow() });
-        if s.pause_in_fullscreen && context::fullscreen(fg) {
+        if s.pause_in_fullscreen && context::fullscreen_matches(fg, &s.fullscreen_excluded) {
             s.wheel = WheelDelta::default();
             return false;
         }

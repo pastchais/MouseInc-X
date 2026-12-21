@@ -94,6 +94,22 @@ impl Tray {
         }
     }
 
+    pub fn update_tooltip(&mut self, manual_paused: bool, fullscreen_paused: bool) {
+        let tip = if manual_paused {
+            "MouseInc-X（已暂停）"
+        } else if fullscreen_paused {
+            "MouseInc-X（全屏自动暂停）"
+        } else {
+            "MouseInc-X"
+        };
+        copy(&mut self.data.szTip, tip);
+        let mut next = self.data;
+        next.uFlags = NIF_TIP;
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &next);
+        }
+    }
+
     fn replace_icon(&mut self, cfg: &Config) -> Result<()> {
         let mut next = self.data;
         next.hIcon = crate::theme::create_hicon(32, &cfg.theme)?;

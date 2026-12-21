@@ -7,11 +7,12 @@ mod migrate;
 #[cfg(feature = "settings-ui")]
 pub(crate) use migrate::upgrade_share;
 pub mod schema;
+pub mod storage;
 use crate::{actions::hotkey_parse::parse, modules::ModuleId};
 use anyhow::{Context, Result, ensure};
 pub use schema::*;
 use std::{
-    env, fs,
+    fs,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -203,24 +204,7 @@ impl Config {
     }
 }
 pub fn resolve(path: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(path) = path {
-        check_path(&path)?;
-        return Ok(std::path::absolute(path)?);
-    }
-    let portable = env::current_exe()?.with_file_name(NAME);
-    let probe = portable.with_extension(format!("probe-{}", std::process::id()));
-    if let Ok(file) = fs::File::create_new(&probe) {
-        drop(file);
-        fs::remove_file(probe)?;
-        if !portable.exists() || !portable.metadata()?.permissions().readonly() {
-            return Ok(portable);
-        }
-    }
-    Ok(
-        PathBuf::from(env::var_os("LOCALAPPDATA").context("缺少 LOCALAPPDATA")?)
-            .join("MouseInc-X")
-            .join(NAME),
-    )
+    storage::resolve_config_path(path)
 }
 
 fn check_path(path: &Path) -> Result<()> {
@@ -328,6 +312,19 @@ pub fn validate(cfg: &Config) -> Result<()> {
         matches!(cfg.wheel_edge.volume.step_percent, 1 | 2 | 5),
         "音量步长应为 1、2 或 5 个百分点"
     );
+    if let Some(sound_path) = &cfg.wheel_edge.volume.custom_sound_path {
+        let text = sound_path.to_string_lossy();
+        ensure!(
+            !text.trim().is_empty() && !text.contains('\0'),
+            "自定义提示音路径无效"
+        );
+    }
+    for app in &cfg.fullscreen_pause.excluded_apps {
+        ensure!(
+            !app.trim().is_empty() && !app.chars().any(char::is_control),
+            "全屏例外进程名无效"
+        );
+    }
     ensure!(
         cfg.extensions.len() <= MAX_EXTENSIONS,
         "最多可添加 {MAX_EXTENSIONS} 个扩展"
@@ -900,7 +897,7 @@ mod tests {
     }
     #[test]
     fn creates_and_replaces() {
-        let dir = env::temp_dir().join(format!("MouseInc-X-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("MouseInc-X-test-{}", std::process::id()));
         let path = dir.join(NAME);
         let mut c = load(&path).unwrap();
         assert!(c.setup_pending);

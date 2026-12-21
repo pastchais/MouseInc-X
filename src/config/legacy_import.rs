@@ -21,6 +21,8 @@ pub struct LegacySuite {
     pub wheel_edge: WheelEdgeConfig,
     pub hot_corner: HotCornerConfig,
     pub window_enhance: WindowEnhanceConfig,
+    #[cfg_attr(not(feature = "settings-ui"), allow(dead_code))]
+    pub fullscreen_pause_enabled: bool,
     pub report: ImportReport,
 }
 #[derive(Deserialize)]
@@ -49,6 +51,13 @@ struct Legacy {
     wheel_through: bool,
     #[serde(rename = "IgnoreFullScreen", default = "yes")]
     ignore_fullscreen: bool,
+    #[serde(rename = "VolumeControlSound", default = "yes")]
+    volume_control_sound: bool,
+    #[serde(rename = "VolumeSoundIndex", default = "default_volume_sound_index")]
+    volume_sound_index: u8,
+}
+fn default_volume_sound_index() -> u8 {
+    1
 }
 #[derive(Deserialize)]
 struct LegacyHotkey {
@@ -445,7 +454,6 @@ pub fn import_suite(path: &Path) -> Result<LegacySuite> {
         gesture.timeout_ms = s.timeout
     }
     gesture.wheel_switch = s.wheel;
-    gesture.pause_in_fullscreen = legacy.ignore_fullscreen;
     ensure!(!gesture.templates.is_empty(), "导入文件没有有效手势模板");
 
     let mut hk_report = ImportReport::default();
@@ -471,16 +479,20 @@ pub fn import_suite(path: &Path) -> Result<LegacySuite> {
     report.rejected_hotkeys = total_hotkeys - report.hotkeys;
     let hotkeys = HotkeysConfig {
         rules: hk_rules,
-        pause_in_fullscreen: legacy.ignore_fullscreen,
         excluded_apps: legacy.excludes.clone(),
+        ..HotkeysConfig::default()
     };
-    let we_def = WheelEdgeConfig::default();
+    let mut we_def = WheelEdgeConfig::default();
+    we_def.volume.preview_sound = legacy.volume_control_sound;
+    we_def.volume.sound_style = match legacy.volume_sound_index {
+        0 => VolumeSoundStyle::Crisp,
+        _ => VolumeSoundStyle::Bubble,
+    };
     let wheel_edge = WheelEdgeConfig {
         left: convert_edge(legacy.wheel_edge.left, we_def.left, &mut hk_report),
         right: convert_edge(legacy.wheel_edge.right, we_def.right, &mut hk_report),
         top: convert_edge(legacy.wheel_edge.top, we_def.top, &mut hk_report),
         bottom: convert_edge(legacy.wheel_edge.bottom, we_def.bottom, &mut hk_report),
-        pause_in_fullscreen: legacy.ignore_fullscreen,
         excluded_apps: legacy.excludes.clone(),
         ..we_def
     };
@@ -505,8 +517,8 @@ pub fn import_suite(path: &Path) -> Result<LegacySuite> {
         corner_size_dp: hc_def.corner_size_dp,
         dwell_ms: hc_def.dwell_ms,
         cooldown_ms: hc_def.cooldown_ms,
-        pause_in_fullscreen: legacy.ignore_fullscreen,
         excluded_apps: legacy.excludes.clone(),
+        ..hc_def
     };
     let window_enhance = WindowEnhanceConfig {
         snap: Default::default(),
@@ -514,8 +526,8 @@ pub fn import_suite(path: &Path) -> Result<LegacySuite> {
         alt_resize: true,
         wheel_through: legacy.wheel_through,
         wheel_natural: legacy.wheel_natural,
-        pause_in_fullscreen: legacy.ignore_fullscreen,
         excluded_apps: legacy.excludes,
+        ..WindowEnhanceConfig::default()
     };
 
     report.unsupported_enhancements = hk_report.unsupported.len();
@@ -525,6 +537,7 @@ pub fn import_suite(path: &Path) -> Result<LegacySuite> {
         wheel_edge,
         hot_corner,
         window_enhance,
+        fullscreen_pause_enabled: legacy.ignore_fullscreen,
         report,
     })
 }

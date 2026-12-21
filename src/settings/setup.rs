@@ -173,6 +173,7 @@ pub fn import_settings(cfg: &mut Config, suite: LegacySuite) -> Result<String> {
     next.wheel_edge = suite.wheel_edge;
     next.hot_corner = suite.hot_corner;
     next.window_enhance = suite.window_enhance;
+    next.fullscreen_pause.enabled = suite.fullscreen_pause_enabled;
     config::validate(&next)?;
     *cfg = next;
     let mut summary = format!(

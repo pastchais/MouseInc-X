@@ -2,6 +2,8 @@ mod apartment;
 mod feedback;
 pub(crate) mod system_keys;
 
+#[cfg(feature = "settings-ui")]
+use crate::config::VolumeConfig;
 use crate::{
     config::{Config, VolumeOp, VolumeOsdMode},
     gesture::overlay::{HudOverlay, HudSpec},
@@ -11,19 +13,11 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use apartment::Apartment;
 use feedback::Level;
-#[cfg(feature = "settings-ui")]
-use std::sync::OnceLock;
 use std::{
     cell::RefCell,
-    thread,
     time::{Duration, Instant},
 };
 use tiny_skia::Color;
-#[cfg(feature = "settings-ui")]
-use windows::{
-    Win32::Media::Audio::{PlaySoundA, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_SYNC},
-    core::PCSTR,
-};
 use windows::{
     Win32::{
         Foundation::{HWND, POINT},
@@ -143,15 +137,23 @@ impl Endpoint {
         }
     }
 
-    fn level(&self) -> Result<Level> {
+    fn raw_level(&self) -> Result<(f32, Level)> {
         let scalar =
             unsafe { self.volume.GetMasterVolumeLevelScalar() }.context("读取输出音量失败")?;
         let mute = unsafe { self.volume.GetMute() }.context("读取静音状态失败")?;
-        Ok(Level {
-            device: self.id.clone(),
-            percent: (scalar * 100.0).round() as u8,
-            muted: mute.as_bool(),
-        })
+        let clamped = scalar.clamp(0.0, 1.0);
+        Ok((
+            clamped,
+            Level {
+                device: self.id.clone(),
+                percent: (clamped * 100.0).round() as u8,
+                muted: mute.as_bool(),
+            },
+        ))
+    }
+
+    fn level(&self) -> Result<Level> {
+        Ok(self.raw_level()?.1)
     }
 
     fn change(&self, op: VolumeOp, step_percent: u8) -> Result<(u8, Level)> {
@@ -178,83 +180,81 @@ impl Endpoint {
         Ok((before.percent, self.level()?))
     }
 
-    fn change_native(&self, op: VolumeOp) -> Result<(Level, Level)> {
-        let before = self.level()?;
-        let (vk, repeat) = match op {
-            VolumeOp::Up => (system_keys::VOLUME_UP, 1),
-            VolumeOp::Down => (system_keys::VOLUME_DOWN, 1),
-            VolumeOp::ToggleMute => (system_keys::VOLUME_MUTE, 1),
+    /// 注入系统原生音量按键，绝不在主线程阻塞等待音量回读；实际变化校验与提示音由后台音频线程异步完成。
+    fn trigger_native(&self, op: VolumeOp) -> Result<(system_keys::Level, Change, bool)> {
+        let (scalar, before) = self.raw_level()?;
+        let before_key = system_keys::Level {
+            scalar,
+            percent: before.percent,
+            muted: before.muted,
+        };
+        let (vk, repeat, predicted_after, predicted_muted, expects_change) = match op {
+            VolumeOp::Up => (
+                system_keys::VOLUME_UP,
+                1,
+                before.stepped(1, 2),
+                false,
+                before.percent < 100 || before.muted,
+            ),
+            VolumeOp::Down => (
+                system_keys::VOLUME_DOWN,
+                1,
+                before.stepped(-1, 2),
+                before.muted && before.percent == 0,
+                before.percent > 0 || before.muted,
+            ),
+            VolumeOp::ToggleMute => (
+                system_keys::VOLUME_MUTE,
+                1,
+                before.percent,
+                !before.muted,
+                true,
+            ),
             VolumeOp::WheelSteps(steps) if steps > 0 => (
                 system_keys::VOLUME_UP,
                 steps.unsigned_abs().min(25) as usize,
+                before.stepped(steps, 2),
+                false,
+                before.percent < 100 || before.muted,
             ),
             VolumeOp::WheelSteps(steps) if steps < 0 => (
                 system_keys::VOLUME_DOWN,
                 steps.unsigned_abs().min(25) as usize,
+                before.stepped(steps, 2),
+                before.muted && before.percent == 0,
+                before.percent > 0 || before.muted,
             ),
-            VolumeOp::WheelSteps(_) => return Ok((before.clone(), before)),
+            VolumeOp::WheelSteps(_) => {
+                return Ok((
+                    before_key,
+                    Change {
+                        before: before.percent,
+                        after: before.percent,
+                        muted: before.muted,
+                    },
+                    false,
+                ));
+            }
         };
         system_keys::send_native_volume_key(vk, repeat)?;
-        let expects_change = match op {
-            VolumeOp::Up | VolumeOp::WheelSteps(1..) => before.percent < 100 || before.muted,
-            VolumeOp::Down | VolumeOp::WheelSteps(..=-1) => before.percent > 0 || before.muted,
-            _ => false,
-        };
-        if !expects_change {
-            let mut after = self.level()?;
-            if op == VolumeOp::ToggleMute && after.muted == before.muted {
-                after.muted = !before.muted;
-            }
-            return Ok((before, after));
-        }
-        let start = Instant::now();
-        loop {
-            let after = self.level()?;
-            if after.percent != before.percent || after.muted != before.muted {
-                return Ok((before, after));
-            }
-            if start.elapsed() >= Duration::from_millis(24) {
-                return Ok((before, after));
-            }
-            thread::sleep(Duration::from_millis(4));
-        }
+        Ok((
+            before_key,
+            Change {
+                before: before.percent,
+                after: predicted_after,
+                muted: predicted_muted,
+            },
+            expects_change,
+        ))
     }
 }
 
 #[cfg(feature = "settings-ui")]
-fn play() -> Result<()> {
-    // 异步播放期间 WinMM 保留内存指针，同一段 PCM 只生成一次。
-    static SAMPLE: OnceLock<Vec<u8>> = OnceLock::new();
-    let bytes = SAMPLE.get_or_init(feedback::wav);
-    let playing = unsafe {
-        PlaySoundA(
-            PCSTR(bytes.as_ptr()),
-            None,
-            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-        )
-    };
-    ensure!(
-        playing.as_bool(),
-        "试听播放失败，请检查默认输出设备和音频服务"
-    );
-    Ok(())
-}
-
-#[cfg(feature = "settings-ui")]
-fn stop_playback() {
-    // WinMM 的空声音请求仅停止本进程启动的异步播放。
-    unsafe {
-        let _ = PlaySoundA(PCSTR::null(), None, SND_SYNC);
-    }
-}
-
-#[cfg(feature = "settings-ui")]
-pub fn preview_once() -> Result<u8> {
-    stop_playback();
+pub fn preview_once(options: &VolumeConfig) -> Result<u8> {
     let level = Endpoint::current()?.level()?;
     ensure!(!level.muted, "默认输出已静音，解除静音后可再次试听");
     ensure!(level.percent > 0, "默认输出音量为 0%，调高后可再次试听");
-    play()?;
+    system_keys::play_preview_immediate(options)?;
     Ok(level.percent)
 }
 
@@ -343,34 +343,51 @@ impl Feedback {
     }
 }
 
-fn should_play_tone(op: VolumeOp, before: u8, after: &Level, preview_sound: bool) -> bool {
-    preview_sound && op != VolumeOp::ToggleMute && before != after.percent && after.audible()
+fn should_play_tone(
+    op: VolumeOp,
+    before: u8,
+    after: &Level,
+    preview_sound: bool,
+    mute_sound: bool,
+) -> bool {
+    if !preview_sound {
+        return false;
+    }
+    if op == VolumeOp::ToggleMute {
+        return mute_sound && after.audible();
+    }
+    before != after.percent && (after.audible() || (mute_sound && after.muted && after.percent > 0))
 }
 
 pub fn adjust(owner: HWND, point: POINT, op: VolumeOp, cfg: &Config) -> Result<Change> {
-    let options = cfg.wheel_edge.volume;
+    let options = &cfg.wheel_edge.volume;
     let osd_mode = options.effective_osd_mode();
     let use_native = osd_mode == VolumeOsdMode::Native
         && (op == VolumeOp::ToggleMute || options.step_percent == 2);
     let result = STATE.with(|cell| {
         let endpoint = Endpoint::current()?;
         if use_native {
-            let (before, after) = endpoint.change_native(op)?;
-            if should_play_tone(op, before.percent, &after, options.preview_sound) {
-                system_keys::queue_target(after.percent)?;
+            let (before_key, change, expects_change) = endpoint.trigger_native(op)?;
+            if options.preview_sound
+                && expects_change
+                && (op != VolumeOp::ToggleMute || options.mute_sound)
+            {
+                system_keys::queue_native_verify(op, before_key, options)?;
             }
             let mut state = cell.borrow_mut();
             state.hide_now();
             state.schedule(owner)?;
-            return Ok(Change {
-                before: before.percent,
-                after: after.percent,
-                muted: after.muted,
-            });
+            return Ok(change);
         }
         let (before, level) = endpoint.change(op, options.step_percent)?;
-        if should_play_tone(op, before, &level, options.preview_sound) {
-            system_keys::queue_target(level.percent)?;
+        if should_play_tone(
+            op,
+            before,
+            &level,
+            options.preview_sound,
+            options.mute_sound,
+        ) {
+            system_keys::queue_feedback(options)?;
         }
         let mut state = cell.borrow_mut();
         if osd_mode != VolumeOsdMode::Off {
@@ -451,17 +468,68 @@ mod tests {
     }
 
     #[test]
-    fn tone_triggers_only_on_real_audible_non_mute_change() {
-        assert!(should_play_tone(VolumeOp::Up, 50, &lvl(52, false), true));
-        assert!(!should_play_tone(VolumeOp::Up, 50, &lvl(52, false), false));
-        assert!(!should_play_tone(VolumeOp::Up, 100, &lvl(100, false), true));
-        assert!(!should_play_tone(VolumeOp::Down, 0, &lvl(0, false), true));
-        assert!(!should_play_tone(VolumeOp::Down, 2, &lvl(0, false), true));
-        assert!(!should_play_tone(VolumeOp::Up, 50, &lvl(52, true), true));
+    fn tone_triggers_only_on_real_audible_change_or_explicit_mute_sound() {
+        assert!(should_play_tone(
+            VolumeOp::Up,
+            50,
+            &lvl(52, false),
+            true,
+            false
+        ));
+        assert!(!should_play_tone(
+            VolumeOp::Up,
+            50,
+            &lvl(52, false),
+            false,
+            false
+        ));
+        assert!(!should_play_tone(
+            VolumeOp::Up,
+            100,
+            &lvl(100, false),
+            true,
+            false
+        ));
+        assert!(!should_play_tone(
+            VolumeOp::Down,
+            0,
+            &lvl(0, false),
+            true,
+            false
+        ));
+        assert!(!should_play_tone(
+            VolumeOp::Down,
+            2,
+            &lvl(0, false),
+            true,
+            false
+        ));
+        assert!(!should_play_tone(
+            VolumeOp::Up,
+            50,
+            &lvl(52, true),
+            true,
+            false
+        ));
+        assert!(should_play_tone(
+            VolumeOp::Up,
+            50,
+            &lvl(52, true),
+            true,
+            true
+        ));
         assert!(!should_play_tone(
             VolumeOp::ToggleMute,
             50,
             &lvl(52, false),
+            true,
+            false
+        ));
+        assert!(should_play_tone(
+            VolumeOp::ToggleMute,
+            50,
+            &lvl(52, false),
+            true,
             true
         ));
     }

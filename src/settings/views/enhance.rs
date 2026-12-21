@@ -124,23 +124,11 @@ impl Settings {
     fn tab_hotkeys(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
         let on = self.draft.modules[&ModuleId::Hotkeys];
         let mut head = card(cx).gap_2().child(
-            row()
-                .justify_between()
-                .child(
-                    row()
-                        .child(module_switch(cx, ModuleId::Hotkeys, on))
-                        .child(heading("全局热键")),
-                )
-                .child(
-                    row()
-                        .child(toggle(
-                            cx,
-                            "hk-full",
-                            self.draft.hotkeys.pause_in_fullscreen,
-                            |s, v| s.draft.hotkeys.pause_in_fullscreen = v,
-                        ))
-                        .child(note("全屏暂停", cx)),
-                ),
+            row().justify_between().child(
+                row()
+                    .child(module_switch(cx, ModuleId::Hotkeys, on))
+                    .child(heading("全局热键")),
+            ),
         );
         if !self.status.hotkey_conflicts.is_empty() {
             head = head.child(
@@ -295,7 +283,7 @@ impl Settings {
     }
 
     pub(super) fn volume_controls(&self, cx: &Context<Self>) -> Div {
-        let volume = self.draft.wheel_edge.volume;
+        let volume = &self.draft.wheel_edge.volume;
         let mut steps = segment_group(cx);
         for step in [1, 2, 5] {
             steps = steps.child(segment(
@@ -346,7 +334,8 @@ impl Settings {
                             .child("变化提示音"),
                     )
                     .child(button(cx, "volume-preview", "试听一次", |s| {
-                        let percent = crate::actions::volume::preview_once()?;
+                        let percent =
+                            crate::actions::volume::preview_once(&s.draft.wheel_edge.volume)?;
                         s.toast(format!("默认输出音量 {percent}%"));
                         Ok(())
                     })),
@@ -382,11 +371,7 @@ impl Settings {
                                     s.numbers.insert("边缘宽度", v);
                                 }
                             },
-                        )))
-                        .child(toggle(cx, "we-full", we.pause_in_fullscreen, |s, v| {
-                            s.draft.wheel_edge.pause_in_fullscreen = v;
-                        }))
-                        .child(note("全屏暂停", cx)),
+                        ))),
                 ),
         );
 
@@ -672,11 +657,7 @@ impl Settings {
                                     s.numbers.insert("停留毫秒", v);
                                 }
                             },
-                        )))
-                        .child(toggle(cx, "hc-full", hc.pause_in_fullscreen, |s, v| {
-                            s.draft.hot_corner.pause_in_fullscreen = v;
-                        }))
-                        .child(note("全屏暂停", cx)),
+                        ))),
                 ),
         );
 
@@ -896,21 +877,12 @@ impl Settings {
             .gap_3()
             .child(
                 card(cx).gap_3().child(
-                    row()
-                        .justify_between()
-                        .child(
-                            row()
-                                .child(module_switch(cx, ModuleId::WindowEnhance, on))
-                                .child(heading("窗口与滚轮增强"))
-                                .child(practice_button(cx, practice::Kind::Window)),
-                        )
-                        .child(
-                            row()
-                                .child(toggle(cx, "winenh-full", we.pause_in_fullscreen, |s, v| {
-                                    s.draft.window_enhance.pause_in_fullscreen = v;
-                                }))
-                                .child(note("全屏暂停", cx)),
-                        ),
+                    row().justify_between().child(
+                        row()
+                            .child(module_switch(cx, ModuleId::WindowEnhance, on))
+                            .child(heading("窗口与滚轮增强"))
+                            .child(practice_button(cx, practice::Kind::Window)),
+                    ),
                 ),
             )
             .child(

@@ -48,6 +48,8 @@ pub struct Config {
     #[serde(default)]
     pub theme: ThemeConfig,
     #[serde(default)]
+    pub fullscreen_pause: FullscreenPauseConfig,
+    #[serde(default)]
     pub agent: AgentConfig,
     #[serde(default)]
     pub app_profiles: BTreeMap<String, AppPolicy>,
@@ -173,6 +175,26 @@ impl Default for ThemeConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct FullscreenPauseConfig {
+    pub enabled: bool,
+    pub auto_resume: bool,
+    pub excluded_apps: Vec<String>,
+    pub hide_bongocat: bool,
+}
+
+impl Default for FullscreenPauseConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_resume: true,
+            excluded_apps: Vec::new(),
+            hide_bongocat: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     pub mcp_enabled: bool,
     pub strict_background_only: bool,
@@ -278,7 +300,9 @@ pub struct PointerConfig {
     pub shrink_ms: u64,
     pub max_scale: f32,
     pub style: Style,
-    pub pause_in_fullscreen: bool,
+    // 旧版模块级全屏暂停已收敛至顶层 fullscreen_pause；保留字段仅用于兼容直接反序列化，保存时不再写出。
+    #[serde(default, skip_serializing)]
+    pub pause_in_fullscreen: Option<bool>,
     pub excluded_apps: Vec<String>,
 }
 
@@ -297,7 +321,7 @@ impl Default for PointerConfig {
             shrink_ms: 160,
             max_scale: 2.5,
             style: Style::MagnifyCursor,
-            pause_in_fullscreen: true,
+            pause_in_fullscreen: None,
             excluded_apps: vec![],
         }
     }
@@ -547,7 +571,8 @@ pub struct GestureConfig {
     pub start_distance: u32,
     pub timeout_ms: u64,
     pub wheel_switch: bool,
-    pub pause_in_fullscreen: bool,
+    #[serde(default, skip_serializing)]
+    pub pause_in_fullscreen: Option<bool>,
     pub excluded_apps: Vec<String>,
     pub templates: Vec<GestureTemplate>,
     pub global_rules: Vec<GestureRule>,
@@ -569,7 +594,7 @@ impl Default for GestureConfig {
             start_distance: 15,
             timeout_ms: 1000,
             wheel_switch: true,
-            pause_in_fullscreen: true,
+            pause_in_fullscreen: None,
             excluded_apps: vec![],
             templates: default_gesture_templates(),
             global_rules: common_gesture_rules(),
@@ -716,7 +741,8 @@ pub struct HotkeyRule {
 #[serde(default, deny_unknown_fields)]
 pub struct HotkeysConfig {
     pub rules: Vec<HotkeyRule>,
-    pub pause_in_fullscreen: bool,
+    #[serde(default, skip_serializing)]
+    pub pause_in_fullscreen: Option<bool>,
     pub excluded_apps: Vec<String>,
 }
 
@@ -749,7 +775,7 @@ impl Default for HotkeysConfig {
                     }],
                 },
             ],
-            pause_in_fullscreen: true,
+            pause_in_fullscreen: None,
             excluded_apps: vec![],
         }
     }
@@ -785,12 +811,41 @@ pub enum VolumeOsdMode {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VolumeSoundStyle {
+    #[default]
+    Bubble,
+    Crisp,
+    System,
+    Custom,
+}
+
+impl VolumeSoundStyle {
+    #[cfg(any(feature = "settings-ui", test))]
+    pub const ALL: [Self; 4] = [Self::Bubble, Self::Crisp, Self::System, Self::Custom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bubble => "泡泡",
+            Self::Crisp => "清脆",
+            Self::System => "系统默认",
+            Self::Custom => "自定义",
+        }
+    }
+}
+
 /// 音量调节配置。保留 `show_osd` 兼容既有 JSON 与设置页；
 /// 实际生效模式由 `effective_osd_mode()` 解析。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VolumeConfig {
     pub step_percent: u8,
     pub preview_sound: bool,
+    #[serde(default)]
+    pub sound_style: VolumeSoundStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_sound_path: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub mute_sound: bool,
     pub show_osd: bool,
     #[serde(default)]
     pub osd_mode: VolumeOsdMode,
@@ -801,6 +856,9 @@ impl Default for VolumeConfig {
         Self {
             step_percent: 2,
             preview_sound: true,
+            sound_style: VolumeSoundStyle::Bubble,
+            custom_sound_path: None,
+            mute_sound: false,
             show_osd: true,
             osd_mode: VolumeOsdMode::Native,
         }
@@ -824,6 +882,9 @@ impl<'de> Deserialize<'de> for VolumeConfig {
         struct RawVolumeConfig {
             step_percent: u8,
             preview_sound: bool,
+            sound_style: VolumeSoundStyle,
+            custom_sound_path: Option<std::path::PathBuf>,
+            mute_sound: bool,
             show_osd: bool,
             osd_mode: Option<VolumeOsdMode>,
         }
@@ -832,6 +893,9 @@ impl<'de> Deserialize<'de> for VolumeConfig {
                 Self {
                     step_percent: 2,
                     preview_sound: true,
+                    sound_style: VolumeSoundStyle::Bubble,
+                    custom_sound_path: None,
+                    mute_sound: false,
                     show_osd: true,
                     osd_mode: None,
                 }
@@ -846,6 +910,9 @@ impl<'de> Deserialize<'de> for VolumeConfig {
         Ok(Self {
             step_percent: raw.step_percent,
             preview_sound: raw.preview_sound,
+            sound_style: raw.sound_style,
+            custom_sound_path: raw.custom_sound_path,
+            mute_sound: raw.mute_sound,
             show_osd: raw.show_osd,
             osd_mode,
         })
@@ -864,7 +931,8 @@ pub struct WheelEdgeConfig {
     pub top: EdgeBinding,
     pub bottom: EdgeBinding,
     pub edge_width_dp: u32,
-    pub pause_in_fullscreen: bool,
+    #[serde(default, skip_serializing)]
+    pub pause_in_fullscreen: Option<bool>,
     pub excluded_apps: Vec<String>,
 }
 
@@ -907,7 +975,7 @@ impl Default for WheelEdgeConfig {
                 press_actions: keys("Space"),
             },
             edge_width_dp: 8,
-            pause_in_fullscreen: true,
+            pause_in_fullscreen: None,
             excluded_apps: vec![],
         }
     }
@@ -968,7 +1036,8 @@ pub struct HotCornerConfig {
     pub corner_size_dp: u32,
     pub dwell_ms: u64,
     pub cooldown_ms: u64,
-    pub pause_in_fullscreen: bool,
+    #[serde(default, skip_serializing)]
+    pub pause_in_fullscreen: Option<bool>,
     pub excluded_apps: Vec<String>,
 }
 
@@ -999,7 +1068,7 @@ impl Default for HotCornerConfig {
             corner_size_dp: 8,
             dwell_ms: 180,
             cooldown_ms: 800,
-            pause_in_fullscreen: true,
+            pause_in_fullscreen: None,
             excluded_apps: vec![],
         }
     }
@@ -1013,7 +1082,8 @@ pub struct WindowEnhanceConfig {
     pub alt_resize: bool,
     pub wheel_through: bool,
     pub wheel_natural: bool,
-    pub pause_in_fullscreen: bool,
+    #[serde(default, skip_serializing)]
+    pub pause_in_fullscreen: Option<bool>,
     pub excluded_apps: Vec<String>,
 }
 
@@ -1025,7 +1095,7 @@ impl Default for WindowEnhanceConfig {
             alt_resize: true,
             wheel_through: false,
             wheel_natural: false,
-            pause_in_fullscreen: true,
+            pause_in_fullscreen: None,
             excluded_apps: vec![],
         }
     }
@@ -1236,6 +1306,7 @@ impl Default for Config {
             tray_pins: Vec::new(),
             bongocat: None,
             theme: ThemeConfig::default(),
+            fullscreen_pause: FullscreenPauseConfig::default(),
             agent: AgentConfig::default(),
             app_profiles: BTreeMap::from([(
                 "msedge.exe".into(),

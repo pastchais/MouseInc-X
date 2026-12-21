@@ -690,10 +690,7 @@ fn part_path_in(root: &Path, identity: &str, source: &str) -> PathBuf {
 }
 
 fn part_path(identity: &str, source: &str) -> Result<PathBuf> {
-    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("缺少 LOCALAPPDATA")?)
-        .join("MouseInc-X")
-        .join("updates");
-    fs::create_dir_all(&root)?;
+    let root = crate::config::storage::updates_cache_dir()?;
     Ok(part_path_in(&root, identity, source))
 }
 

@@ -111,12 +111,6 @@ impl Settings {
                         "shake",
                         p.shake_enabled,
                         |s, v| s.draft.pointer.shake_enabled = v,
-                    )))
-                    .child(row().justify_between().child("全屏自动暂停").child(toggle(
-                        cx,
-                        "full",
-                        p.pause_in_fullscreen,
-                        |s, v| s.draft.pointer.pause_in_fullscreen = v,
                     ))),
             );
 

@@ -119,7 +119,8 @@ impl Pointer {
         if !self.previewing && !policy.effective {
             return false;
         }
-        !cfg.pointer.pause_in_fullscreen || !context::fullscreen(fg)
+        !cfg.fullscreen_pause.enabled
+            || !context::fullscreen_matches(fg, &cfg.fullscreen_pause.excluded_apps)
     }
     pub fn input(&mut self, flags: u16, now: u64, cfg: &Config) -> Result<()> {
         // Inspect every packet before coalescing motion, including horizontal wheels.

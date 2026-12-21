@@ -141,6 +141,7 @@ struct WindowEnhanceState {
     wheel_through: bool,
     wheel_natural: bool,
     pause_in_fullscreen: bool,
+    fullscreen_excluded: Vec<String>,
     app_policies: Vec<(String, bool)>,
     drag: Option<DragSession>,
     pending_drag: Option<(DragSession, POINT)>,
@@ -163,6 +164,7 @@ impl Default for WindowEnhanceState {
             wheel_through: false,
             wheel_natural: false,
             pause_in_fullscreen: true,
+            fullscreen_excluded: vec![],
             app_policies: vec![],
             drag: None,
             pending_drag: None,
@@ -253,7 +255,8 @@ pub fn sync(enabled: bool, cfg: &Config) {
         s.accent = crate::theme::hex_rgb(crate::theme::BrandPalette::resolve(&cfg.theme).accent);
         s.wheel_through = cfg.window_enhance.wheel_through;
         s.wheel_natural = cfg.window_enhance.wheel_natural;
-        s.pause_in_fullscreen = cfg.window_enhance.pause_in_fullscreen;
+        s.pause_in_fullscreen = cfg.fullscreen_pause.enabled;
+        s.fullscreen_excluded = cfg.fullscreen_pause.excluded_apps.clone();
         s.app_policies = cfg.application_policies(ModuleId::WindowEnhance);
         if !enabled {
             s.events.clear();
@@ -328,7 +331,8 @@ pub fn on_drag_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
                     return false;
                 }
                 let fg = unsafe { GetForegroundWindow() };
-                if s.pause_in_fullscreen && context::fullscreen(fg) {
+                if s.pause_in_fullscreen && context::fullscreen_matches(fg, &s.fullscreen_excluded)
+                {
                     return false;
                 }
                 let Some((target, rect, thread, process, started_maximized)) =
@@ -445,7 +449,7 @@ pub fn on_wheel_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
             return false;
         }
         let fg = unsafe { GetForegroundWindow() };
-        if s.pause_in_fullscreen && context::fullscreen(fg) {
+        if s.pause_in_fullscreen && context::fullscreen_matches(fg, &s.fullscreen_excluded) {
             return false;
         }
         let raw_delta = (info.mouseData >> 16) as i16;

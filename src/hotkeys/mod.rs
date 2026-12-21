@@ -39,7 +39,7 @@ impl Hotkeys {
         self.conflicts.clear();
     }
 
-    pub fn sync(&mut self, enabled: bool, cfg: &Config) {
+    pub fn sync(&mut self, enabled: bool, pause_only: bool, cfg: &Config) {
         self.disable();
         if enabled {
             for (idx, rule) in cfg
@@ -49,6 +49,9 @@ impl Hotkeys {
                 .enumerate()
                 .filter(|(_, r)| r.valid)
             {
+                if pause_only && !rule_contains_pause_all(rule) {
+                    continue;
+                }
                 self.register(BASE_ID + idx as i32, &rule.name, &rule.keys);
             }
         }
@@ -95,14 +98,7 @@ impl Hotkeys {
             return None;
         }
         let ctx = InvocationContext::capture().ok()?;
-        let is_pause = rule.actions.iter().any(|a| {
-            matches!(
-                a,
-                Action::Internal {
-                    command: Internal::PauseAll
-                }
-            )
-        });
+        let is_pause = rule_contains_pause_all(rule);
         if !is_pause {
             if !cfg
                 .module_policy(ModuleId::Hotkeys, &ctx.process_name)
@@ -110,12 +106,28 @@ impl Hotkeys {
             {
                 return None;
             }
-            if cfg.hotkeys.pause_in_fullscreen && context::fullscreen(ctx.target_hwnd) {
+            if cfg.fullscreen_pause.enabled
+                && context::fullscreen_matches(ctx.target_hwnd, &cfg.fullscreen_pause.excluded_apps)
+            {
                 return None;
             }
         }
         Some((ctx, rule.actions.clone()))
     }
+}
+
+pub fn actions_contain_pause_all(actions: &[Action]) -> bool {
+    actions.iter().any(|a| match a {
+        Action::Internal {
+            command: Internal::PauseAll,
+        } => true,
+        Action::Sequence { steps } => actions_contain_pause_all(steps),
+        _ => false,
+    })
+}
+
+fn rule_contains_pause_all(rule: &crate::config::HotkeyRule) -> bool {
+    actions_contain_pause_all(&rule.actions)
 }
 
 impl Drop for Hotkeys {
@@ -139,11 +151,11 @@ mod tests {
             valid: true,
             actions: vec![],
         }];
-        hk.sync(false, &cfg);
+        hk.sync(false, false, &cfg);
         assert_eq!(hk.registered_count(), 0);
         assert!(hk.conflicts().is_empty());
 
-        hk.sync(true, &cfg);
+        hk.sync(true, false, &cfg);
         assert_eq!(hk.registered_count(), 0);
         assert_eq!(hk.conflicts().len(), 1);
         assert!(hk.conflicts()[0].contains("坏热键"));

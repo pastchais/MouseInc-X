@@ -106,6 +106,7 @@ struct HookPolicy {
     global: Bindings,
     apps: BTreeMap<String, Bindings>,
     pause_in_fullscreen: bool,
+    fullscreen_excluded: Vec<String>,
     start_distance_dp: u32,
     app_policies: Vec<(String, bool)>,
 }
@@ -119,6 +120,7 @@ impl Default for HookPolicy {
             global: Default::default(),
             apps: BTreeMap::new(),
             pause_in_fullscreen: true,
+            fullscreen_excluded: vec![],
             start_distance_dp: 15,
             app_policies: vec![],
         }
@@ -294,7 +296,8 @@ pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> HookResult {
                     return PassThrough;
                 }
                 let elevated = context::is_elevated(fg);
-                let fullscreen = state.policy.pause_in_fullscreen && context::fullscreen(fg);
+                let fullscreen = state.policy.pause_in_fullscreen
+                    && context::fullscreen_matches(fg, &state.policy.fullscreen_excluded);
                 let dpi_scale = context::screen(info.pt)
                     .map(|(_, dpi)| (dpi as f32 / 96.0).max(1.0))
                     .unwrap_or(1.0);
@@ -569,7 +572,8 @@ impl GestureEngine {
             let mut policy = HookPolicy {
                 routes: trigger::routes(&cfg.gesture),
                 global_enabled: cfg.modules[&ModuleId::MouseGesture],
-                pause_in_fullscreen: cfg.gesture.pause_in_fullscreen,
+                pause_in_fullscreen: cfg.fullscreen_pause.enabled,
+                fullscreen_excluded: cfg.fullscreen_pause.excluded_apps.clone(),
                 start_distance_dp: cfg.gesture.start_distance,
                 app_policies: cfg.application_policies(ModuleId::MouseGesture),
                 ..Default::default()

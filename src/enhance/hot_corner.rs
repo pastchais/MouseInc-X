@@ -225,7 +225,9 @@ impl HotCornerEngine {
             }
         }
         let fg = unsafe { GetForegroundWindow() };
-        if cfg.hot_corner.pause_in_fullscreen && context::fullscreen_on(fg, pt) {
+        if cfg.fullscreen_pause.enabled
+            && context::fullscreen_matches(fg, &cfg.fullscreen_pause.excluded_apps)
+        {
             self.detector.reset();
             return Ok(None);
         }

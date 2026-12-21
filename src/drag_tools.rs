@@ -71,7 +71,9 @@ pub struct DragConfig {
     pub shake_summon: bool,
     pub click_summon: bool,
     pub click_summon_button: DragSummonButton,
-    pub pause_in_fullscreen: bool,
+    // 旧版模块级全屏暂停已收敛至顶层 fullscreen_pause；保留字段仅用于兼容直接反序列化，保存时不再写出。
+    #[serde(default, skip_serializing)]
+    pub pause_in_fullscreen: Option<bool>,
     pub auto_remove_on_drag_out: bool,
     pub auto_hide_when_empty: bool,
 }
@@ -86,7 +88,7 @@ impl Default for DragConfig {
             shake_summon: true,
             click_summon: false,
             click_summon_button: DragSummonButton::Right,
-            pause_in_fullscreen: true,
+            pause_in_fullscreen: None,
             auto_remove_on_drag_out: true,
             auto_hide_when_empty: true,
         }
@@ -936,14 +938,15 @@ impl DragTools {
                     return Ok(());
                 }
                 let fg = unsafe { GetForegroundWindow() };
-                let fullscreen_paused =
-                    cfg.drag_tools.pause_in_fullscreen && context::fullscreen_on(fg, origin.start);
+                let fullscreen_paused = cfg.fullscreen_pause.enabled
+                    && context::fullscreen_matches(fg, &cfg.fullscreen_pause.excluded_apps);
                 let super_drag_ready = self.target.is_some()
                     && self.bay.is_some()
                     && !fullscreen_paused
                     && origin.allowed_for_drag(cfg);
-                let selection_ready =
-                    self.worker.is_some() && origin.allowed_for_selection(cfg, false);
+                let selection_ready = self.worker.is_some()
+                    && !fullscreen_paused
+                    && origin.allowed_for_selection(cfg, false);
                 if super_drag_ready {
                     self.arm_drag(origin, None)?;
                     if let Some(bay) = &mut self.bay {
@@ -964,7 +967,9 @@ impl DragTools {
                     return Ok(());
                 }
                 let fg = unsafe { GetForegroundWindow() };
-                if cfg.drag_tools.pause_in_fullscreen && context::fullscreen_on(fg, point) {
+                if cfg.fullscreen_pause.enabled
+                    && context::fullscreen_matches(fg, &cfg.fullscreen_pause.excluded_apps)
+                {
                     return Ok(());
                 }
                 if let Some(bay) = &mut self.bay {
@@ -1246,7 +1251,9 @@ impl DragTools {
     fn track_drag_bay(&mut self, origin: Origin, cfg: &Config) -> Result<()> {
         let cursor = context::cursor_pos()?;
         let fg = unsafe { GetForegroundWindow() };
-        if cfg.drag_tools.pause_in_fullscreen && context::fullscreen_on(fg, cursor) {
+        if cfg.fullscreen_pause.enabled
+            && context::fullscreen_matches(fg, &cfg.fullscreen_pause.excluded_apps)
+        {
             return Ok(());
         }
         let area = bay::area_at(cursor)?;
@@ -1386,7 +1393,6 @@ mod tests {
         assert!(legacy.shake_summon);
         assert!(!legacy.click_summon);
         assert_eq!(legacy.click_summon_button, DragSummonButton::Right);
-        assert!(legacy.pause_in_fullscreen);
         assert!(legacy.auto_remove_on_drag_out);
         assert!(legacy.auto_hide_when_empty);
 
@@ -1397,7 +1403,6 @@ mod tests {
         assert!(minimal.shake_summon);
         assert!(!minimal.click_summon);
         assert_eq!(minimal.click_summon_button, DragSummonButton::Right);
-        assert!(minimal.pause_in_fullscreen);
         assert!(minimal.auto_remove_on_drag_out);
         assert!(minimal.auto_hide_when_empty);
     }
@@ -1411,7 +1416,6 @@ mod tests {
         assert!(!cfg.shake_summon);
         assert!(cfg.click_summon);
         assert_eq!(cfg.click_summon_button, DragSummonButton::Middle);
-        assert!(!cfg.pause_in_fullscreen);
         assert!(!cfg.auto_remove_on_drag_out);
         assert!(!cfg.auto_hide_when_empty);
         assert!(serde_json::from_str::<DragConfig>(r#"{"bogus":true}"#).is_err());

@@ -383,7 +383,7 @@ pub fn run() -> Result<()> {
     }
     let mut hotkeys = Hotkeys::new(hwnd);
     let test_config = Config::default();
-    hotkeys.sync(false, &test_config);
+    hotkeys.sync(false, false, &test_config);
     ensure!(hotkeys.conflicts().is_empty(), "全局热键自检失败");
     hotkeys.disable();
     radial.register("Ctrl+Alt+Shift+F24")?;
