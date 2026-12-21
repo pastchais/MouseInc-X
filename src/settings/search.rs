@@ -13,13 +13,14 @@ pub const PAGES: [&str; 15] = [
     "Agent 接入",
     "桌面练习",
     "自定义扩展",
-    "",
+    "关于",
     ModuleId::LiveEcho.label(),
     ModuleId::BongoCat.label(),
     ModuleId::SuperDrag.label(),
     ModuleId::SelectionBar.label(),
 ];
 pub const PRESENTATION: usize = 11;
+pub const ABOUT: usize = 10;
 pub const BONGOCAT: usize = 12;
 pub const SUPER_DRAG: usize = 13;
 pub const SELECTION_BAR: usize = 14;
@@ -190,7 +191,7 @@ pub fn page_available(cfg: &Config, view: usize, subtab: Option<usize>) -> bool 
     if let Some(id) = module_on_page(view) {
         return cfg.installed(id);
     }
-    matches!(view, 0 | 3 | 6..=9)
+    matches!(view, 0 | 3 | 6..=9 | ABOUT)
 }
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct Position {
@@ -303,10 +304,13 @@ impl Index {
         let grouped = NAV_GROUPS
             .into_iter()
             .flat_map(|(_, views)| views.iter().copied());
-        for view in [0, 8].into_iter().chain(grouped) {
+        for view in [0, 8, ABOUT].into_iter().chain(grouped) {
             if page_available(cfg, view, None) {
                 let aliases = match view {
                     1 => "RadialMenu",
+                    ABOUT => {
+                        "关于 更新 软件更新 版本 优化线路 代理 回滚 日志 诊断 诊断包 GitHub 发布记录"
+                    }
                     2 => "PointerLocator 鼠标放大",
                     4 => "MouseGesture 手势包 预设 侧键 中键 修饰键",
                     3 => "应用方案 复制 共享",
@@ -548,17 +552,14 @@ fn search(cfg: &Config, query: &str) -> Vec<Hit> {
 fn grouped_pages_keep_their_ids_and_search_targets() {
     let mut cfg = Config::default();
     assert!(!page_available(&cfg, BONGOCAT, None));
-    assert!(!page_available(&cfg, 10, None));
+    assert!(page_available(&cfg, ABOUT, None));
     cfg.set_installed(ModuleId::BongoCat, true).unwrap();
-    let mut pages = vec![0, 8];
+    let mut pages = vec![0, 8, ABOUT];
     for (_, views) in NAV_GROUPS {
         pages.extend_from_slice(views);
     }
     pages.sort_unstable();
-    assert_eq!(
-        pages,
-        (0..PAGES.len()).filter(|&id| id != 10).collect::<Vec<_>>()
-    );
+    assert_eq!(pages, (0..PAGES.len()).collect::<Vec<_>>());
     assert_eq!(NAV_GROUPS[0].0, "鼠标核心");
     assert_eq!(NAV_GROUPS[0].1, &[2, 1, 4, 3]);
     assert_eq!(NAV_GROUPS[1].0, "桌面交互");
@@ -571,6 +572,9 @@ fn grouped_pages_keep_their_ids_and_search_targets() {
                 .iter()
                 .any(|hit| hit.target == Target::Page(page))
         );
+    }
+    for query in ["关于", "软件更新", "优化线路", "诊断包", "发布记录"] {
+        assert_eq!(search(&cfg, query)[0].target, Target::Page(ABOUT));
     }
     for obsolete in ["Keycast", "像素猫", "翻译"] {
         assert!(search(&cfg, obsolete).is_empty());
@@ -585,8 +589,10 @@ fn uninstalled_features_leave_no_search_targets() {
     }
     assert!(Index::new(&cfg).entries.iter().all(|h| !matches!(
         h.target.view(),
-        1 | 2 | 4 | 5 | 10 | PRESENTATION | BONGOCAT | SUPER_DRAG | SELECTION_BAR
+        1 | 2 | 4 | 5 | PRESENTATION | BONGOCAT | SUPER_DRAG | SELECTION_BAR
     )));
+    assert_eq!(search(&cfg, "关于")[0].target, Target::Page(ABOUT));
+    assert_eq!(search(&cfg, "软件更新")[0].target, Target::Page(ABOUT));
     cfg.set_installed(ModuleId::HotCorner, true).unwrap();
     assert!(!search(&cfg, "触发角").is_empty());
     assert!(search(&cfg, "边缘滚轮").is_empty());

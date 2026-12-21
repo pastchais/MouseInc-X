@@ -11,31 +11,19 @@ impl Settings {
             .gap_3()
             .child(
                 row()
-                    .justify_between()
+                    .items_center()
+                    .gap_2()
                     .child(heading("MCP 服务器"))
+                    .child(kbd("严格后台保护", cx))
+                    .child(div().flex_1())
                     .child(toggle(cx, "agent-mcp", ag.mcp_enabled, |s, on| {
                         s.draft.agent.mcp_enabled = on;
                     })),
             )
             .child(
                 row()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(cx.theme().primary)
-                    .bg(cx.theme().background)
-                    .gap_2()
-                    .child(kbd("严格后台保护", cx)),
-            )
-            .child(
-                row()
                     .justify_between()
-                    .child(
-                        col()
-                            .gap_0()
-                            .child("允许后台调整窗口位置、大小、置顶和透明度"),
-                    )
+                    .child("后台调整窗口位置、大小、置顶与透明度")
                     .child(toggle(cx, "agent-win", ag.allow_window_control, |s, on| {
                         s.draft.agent.allow_window_control = on
                     })),
@@ -43,7 +31,7 @@ impl Settings {
             .child(
                 row()
                     .justify_between()
-                    .child(col().gap_0().child("允许后台静默启动程序与命令"))
+                    .child("后台静默启动程序与命令")
                     .child(toggle(cx, "agent-launch", ag.allow_app_launch, |s, on| {
                         s.draft.agent.allow_app_launch = on;
                     })),
@@ -91,7 +79,10 @@ impl Settings {
             )
             .child(
                 div()
-                    .p_3()
+                    .id("agent-mcp-json")
+                    .max_h(px(96.))
+                    .overflow_y_scroll()
+                    .p_2()
                     .rounded(px(6.))
                     .border_1()
                     .border_color(cx.theme().border)
@@ -102,39 +93,27 @@ impl Settings {
             );
 
         let tools = [
-            (
-                "mouseinc_get_status / set_module",
-                "查询运行状态，启用或停用已添加的模块",
-            ),
+            ("mouseinc_get_status / set_module", "模块状态与开关"),
             (
                 "mouseinc_set_theme / set_pointer_sensitivity",
-                "切换 3 套主题与防误触灵敏度档位",
+                "主题与灵敏度",
             ),
             (
                 "mouseinc_list_radial / upsert_radial_slot",
-                "后台定制灵控 6 格圆盘任意扇区与动作",
+                "4/6/8 格圆盘编辑",
             ),
             (
                 "mouseinc_list_gestures / upsert_gesture_rule",
-                "查询、创建或更新手势规则",
+                "手势规则查询与编辑",
             ),
-            ("mouseinc_delete_gesture_rule", "删除指定范围的手势规则"),
-            (
-                "mouseinc_export_gesture_gif",
-                "将任意手势轨迹渲染为循环动画 GIF89a",
-            ),
-            (
-                "mouseinc_get_clipboard_history / clear",
-                "读写常驻核心内存剪贴板历史",
-            ),
+            ("mouseinc_delete_gesture_rule", "删除手势规则"),
+            ("mouseinc_export_gesture_gif", "手势轨迹导出 GIF"),
+            ("mouseinc_get_clipboard_history / clear", "剪贴板历史读写"),
             (
                 "mouseinc_list_windows / window_control_background",
-                "无焦点枚举与后台控制桌面窗口",
+                "后台窗口枚举与控制",
             ),
-            (
-                "mouseinc_launch_background",
-                "静默或最小化后台启动程序/命令",
-            ),
+            ("mouseinc_launch_background", "后台启动程序"),
         ];
         let mut tool_card = card(cx).gap_2().child(heading("MCP 工具"));
         for (name, desc) in tools {
@@ -143,7 +122,7 @@ impl Settings {
                     .justify_between()
                     .gap_3()
                     .child(kbd(name, cx))
-                    .child(div().flex_1().child(note(desc, cx))),
+                    .child(note(desc, cx)),
             );
         }
 

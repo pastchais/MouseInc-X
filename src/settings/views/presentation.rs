@@ -5,12 +5,33 @@ use crate::presentation::{
 };
 use anyhow::Context as _;
 use component::{Disableable, checkbox::Checkbox};
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{cell::Cell, collections::BTreeSet, rc::Rc, sync::Arc};
 
 const ACCENT: &str = "键帽强调色";
 
 fn desktop_preview_available(status: &Status, busy: bool) -> bool {
     status.online && status.compatibility_error.is_none() && !status.paused && !busy
+}
+
+// 预览帧只取决于回显配置、快捷键集合、主题、聚焦状态、缩放与动画 token；
+// 无关 hover 或静止重绘命中缓存，不再重建 GPU 纹理。
+#[derive(Clone, PartialEq)]
+struct PreviewKey {
+    echo: crate::presentation::echo::EchoConfig,
+    demo_shortcuts: BTreeSet<Shortcut>,
+    theme: ThemeConfig,
+    light_theme: bool,
+    dark: bool,
+    sample: bool,
+    scale: u32,
+    token: u64,
+}
+
+struct PreviewCache {
+    key: PreviewKey,
+    width: f32,
+    height: f32,
+    opacity: f32,
 }
 
 #[derive(Default)]
@@ -20,6 +41,8 @@ pub(crate) struct Preview {
     timer: Option<Task<()>>,
     trial: Trial,
     image: Option<Arc<RenderImage>>,
+    cache: Option<PreviewCache>,
+    token: u64,
     dragging: bool,
 }
 
@@ -38,6 +61,8 @@ impl Preview {
         self.trial = Trial::default();
         self.timer = None;
         self.dragging = false;
+        self.cache = None;
+        self.bump();
     }
 
     pub(in crate::settings) fn drop_image(&mut self, win: &mut Window) {
@@ -48,9 +73,15 @@ impl Preview {
         }
     }
 
+    fn bump(&mut self) {
+        self.token = self.token.wrapping_add(1);
+    }
+
     fn clear(&mut self, win: &mut Window) {
         self.timer = None;
         self.trial.clear();
+        self.cache = None;
+        self.bump();
         self.drop_image(win);
     }
 
@@ -60,45 +91,76 @@ impl Preview {
         win: &mut Window,
         cx: &mut Context<Settings>,
     ) -> Result<Div> {
-        self.timer = None;
-        self.drop_image(win);
-        let focused = self.focused(win);
+        let sample = !self.focused(win);
         let scale = win.scale_factor();
-        let Some(frame) = self.trial.render(cfg, !focused, scale)? else {
+        let key = PreviewKey {
+            echo: cfg.live_echo.clone(),
+            demo_shortcuts: cfg.demo_shortcuts.clone(),
+            theme: cfg.theme.clone(),
+            light_theme: cfg.radial.light_theme,
+            dark: cx.theme().is_dark(),
+            sample,
+            scale: scale.to_bits(),
+            token: self.token,
+        };
+        if self.cache.as_ref().is_none_or(|cache| cache.key != key) {
+            self.timer = None;
+            self.drop_image(win);
+            self.cache = None;
+            let frame = self.trial.render(cfg, sample, scale)?;
+            if let Some(delay) = frame.as_ref().and_then(|frame| frame.next) {
+                self.timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = this.update(cx, |s, cx| {
+                        s.echo_preview.bump();
+                        cx.notify();
+                    });
+                }));
+            }
+            if let Some(frame) = frame {
+                let (width, height) = (frame.pixels.width(), frame.pixels.height());
+                let mut bytes = frame.pixels.take();
+                for pixel in bytes.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+                let rgba = image::RgbaImage::from_raw(width, height, bytes)
+                    .context("键帽预览图片大小异常")?;
+                self.image = Some(Arc::new(RenderImage::new(vec![image::Frame::new(rgba)])));
+                self.cache = Some(PreviewCache {
+                    key,
+                    width: width as f32 / scale,
+                    height: height as f32 / scale,
+                    opacity: frame.opacity,
+                });
+            } else {
+                self.cache = Some(PreviewCache {
+                    key,
+                    width: 0.,
+                    height: 0.,
+                    opacity: 0.,
+                });
+            }
+        }
+        let Some(cache) = &self.cache else {
             return Ok(note("等待符合筛选条件的快捷键", cx));
         };
-        if let Some(delay) = frame.next {
-            self.timer = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(delay).await;
-                let _ = this.update(cx, |_, cx| cx.notify());
-            }));
-        }
-        let (width, height) = (frame.pixels.width(), frame.pixels.height());
-        let mut bytes = frame.pixels.take();
-        for pixel in bytes.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-        let rgba =
-            image::RgbaImage::from_raw(width, height, bytes).context("键帽预览图片大小异常")?;
-        let image = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
-        self.image = Some(image.clone());
-        Ok(div()
-            .w(px(width as f32 / scale))
-            .h(px(height as f32 / scale))
-            .opacity(frame.opacity)
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, win, _| {
-                        if let Err(error) =
-                            win.paint_image(bounds, bounds, Corners::default(), image, 0, false)
-                        {
-                            eprintln!("绘制键帽预览失败 {error:#}");
-                        }
-                    },
-                )
-                .size_full(),
-            ))
+        let (width, height, opacity) = (cache.width, cache.height, cache.opacity);
+        let Some(image) = self.image.clone() else {
+            return Ok(note("等待符合筛选条件的快捷键", cx));
+        };
+        Ok(div().w(px(width)).h(px(height)).opacity(opacity).child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, win, _| {
+                    if let Err(error) =
+                        win.paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                    {
+                        eprintln!("绘制键帽预览失败 {error:#}");
+                    }
+                },
+            )
+            .size_full(),
+        ))
     }
 }
 
@@ -476,6 +538,7 @@ impl Settings {
                     .trial
                     .key(&s.draft, &event.keystroke, true, event.is_held)
                 {
+                    s.echo_preview.bump();
                     cx.notify();
                 }
             }))
@@ -486,6 +549,7 @@ impl Settings {
                         .trial
                         .key(&s.draft, &event.keystroke, false, false)
                     {
+                        s.echo_preview.bump();
                         cx.notify();
                     }
                 }
@@ -496,6 +560,7 @@ impl Settings {
                         .trial
                         .modifiers(&event.modifiers, Instant::now())
                 {
+                    s.echo_preview.bump();
                     cx.notify();
                 }
             }));

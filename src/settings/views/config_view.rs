@@ -145,16 +145,13 @@ impl Settings {
             );
 
         // 2. Config file controls
+        let pending = self.needs_review() || self.reviewing || self.draft != self.saved;
         let mut body = col()
             .child(theme_card)
             .child(self.scenario_panel(w, cx))
-            .child(self.share_panel(cx))
-            .child(self.review_panel(cx));
-        if self.maintenance.options.installed {
-            body = body.child(self.update_panel(w, cx));
-        }
-        if self.maintenance.logs.installed {
-            body = body.child(self.log_panel(cx));
+            .child(self.share_panel(cx));
+        if pending {
+            body = body.child(self.review_panel(cx));
         }
         body = body.child(
             row()
@@ -246,73 +243,47 @@ impl Settings {
             }
         }
         let mut history = card(cx).child(heading("自动备份"));
-        match config::backup::list(&self.path) {
-            Ok(entries) => {
-                if entries.is_empty() {
-                    history = history.child(note("尚无备份", cx))
-                }
-                for entry in entries {
-                    let date = format!(
-                        "{} {}",
-                        &entry.stamp[..10],
-                        entry.stamp[11..19].replace('-', ":")
-                    );
-                    history = history.child(
-                        row()
-                            .child(date)
-                            .child(note(format!("{:.1} KiB", entry.size as f64 / 1024.), cx))
-                            .child(div().flex_1())
-                            .child(button(
-                                cx,
-                                entry.stamp.clone(),
-                                "恢复此备份",
-                                move |s| {
-                                    s.replace(entry.read()?);
-                                    s.open_review();
-                                    s.toast("已载入备份，请检查差异");
-                                    Ok(())
-                                },
-                            )),
-                    );
-                }
+        if let Some(error) = &self.backup_error {
+            history = history.child(
+                div()
+                    .text_color(cx.theme().danger)
+                    .child(format!("读取备份失败 · {error}")),
+            );
+        } else {
+            if self.backups.is_empty() {
+                history = history.child(note("尚无备份", cx));
             }
-            Err(e) => {
+            for entry in &self.backups {
+                let stamp = entry.stamp.clone();
+                let date = format!(
+                    "{} {}",
+                    &entry.stamp[..10],
+                    entry.stamp[11..19].replace('-', ":")
+                );
                 history = history.child(
-                    div()
-                        .text_color(cx.theme().danger)
-                        .child(format!("读取备份失败 · {e:#}")),
-                )
+                    row()
+                        .child(date)
+                        .child(note(format!("{:.1} KiB", entry.size as f64 / 1024.), cx))
+                        .child(div().flex_1())
+                        .child(button(
+                            cx,
+                            entry.stamp.clone(),
+                            "恢复此备份",
+                            move |s| {
+                                s.replace(s.read_backup(&stamp)?);
+                                s.open_review();
+                                s.toast("已载入备份，请检查差异");
+                                Ok(())
+                            },
+                        )),
+                );
             }
         }
-        let about = card(cx).gap_2().child(heading("关于 MouseInc-X")).child(
-            row()
-                .flex_wrap()
-                .justify_between()
-                .child(note(
-                    format!("版本 v{} · Windows x64", env!("CARGO_PKG_VERSION")),
-                    cx,
-                ))
-                .child(
-                    row()
-                        .child(button(cx, "about-project", "项目主页", |_| {
-                            crate::actions::launcher::shell(
-                                "https://github.com/pastchais/MouseInc-X",
-                                "",
-                                "",
-                                false,
-                            )
-                        }))
-                        .child(button(cx, "about-releases", "发布记录", |_| {
-                            crate::actions::launcher::shell(
-                                "https://github.com/pastchais/MouseInc-X/releases",
-                                "",
-                                "",
-                                false,
-                            )
-                        })),
-                ),
-        );
-        body.child(self.draft_diff(cx)).child(history).child(about)
+        body = body.child(history);
+        if self.draft != self.saved {
+            body = body.child(self.draft_diff(cx));
+        }
+        body
     }
 
     fn draft_diff(&self, cx: &Context<Self>) -> Div {

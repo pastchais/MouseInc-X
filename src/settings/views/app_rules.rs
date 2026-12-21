@@ -237,28 +237,21 @@ pub(in crate::settings) fn ensure_gesture_scope(
     Ok(gesture.app_groups.len())
 }
 
-fn rule_status(cfg: &Config, app: &str, id: ModuleId) -> String {
+// 模块行默认只展示名称与开关；仅例外状态会在开关旁补充说明，常规跟随全局/应用覆盖不再重复。
+fn rule_status(cfg: &Config, app: &str, id: ModuleId) -> Option<&'static str> {
     let policy = cfg.module_policy(id, app);
-    let global = if policy.global_enabled {
-        "开启"
-    } else {
-        "关闭"
-    };
-    let application = match policy.application_override {
-        Some(true) => "强制开启",
-        Some(false) => "强制关闭",
-        None => "跟随全局",
-    };
-    let effective = if policy.effective { "开启" } else { "关闭" };
-    let reason = match policy.source {
-        config::ModulePolicySource::NotAdded => "未添加",
-        config::ModulePolicySource::ExternalIntegration => "外部集成",
-        config::ModulePolicySource::UnknownProcess => "无法识别前台应用",
-        config::ModulePolicySource::ExclusionList => "排除名单优先",
-        config::ModulePolicySource::ApplicationRule => "应用规则覆盖",
-        config::ModulePolicySource::GlobalDefault => "按全局默认",
-    };
-    format!("全局 {global} · 应用 {application} · 最终生效 {effective} · {reason}")
+    if policy.excluded {
+        return Some("排除名单优先");
+    }
+    match policy.source {
+        config::ModulePolicySource::ExclusionList => Some("排除名单优先"),
+        config::ModulePolicySource::UnknownProcess => Some("无法识别前台应用"),
+        config::ModulePolicySource::NotAdded => Some("未添加"),
+        config::ModulePolicySource::ExternalIntegration => Some("外部集成"),
+        config::ModulePolicySource::ApplicationRule | config::ModulePolicySource::GlobalDefault => {
+            None
+        }
+    }
 }
 
 impl Settings {
@@ -286,9 +279,16 @@ impl Settings {
         Ok(())
     }
 
-    fn cache_icon(&mut self, key: &str, icon: Option<Arc<RenderImage>>) {
+    fn cache_icon(&mut self, key: &str, icon: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
         if self.app_icons.len() >= 128 {
-            self.app_icons.clear();
+            let stale: Vec<_> = self
+                .app_icons
+                .drain()
+                .filter_map(|(_, icon)| icon)
+                .collect();
+            for image in stale {
+                cx.drop_image(image, None);
+            }
         }
         self.app_icons.insert(key.to_lowercase(), icon);
     }
@@ -388,12 +388,12 @@ impl Settings {
         let target = point.and_then(pick_window_at);
         self.cancel_picker();
         if let Some(hwnd) = target {
-            self.accept_picked(hwnd);
+            self.accept_picked(hwnd, cx);
         }
         cx.notify();
     }
 
-    fn accept_picked(&mut self, hwnd: HWND) {
+    fn accept_picked(&mut self, hwnd: HWND, cx: &mut Context<Self>) {
         let name = crate::modules::context::process_name(hwnd);
         let Some(key) = process_key(&name) else {
             self.error = "无法识别目标窗口的进程名".into();
@@ -403,7 +403,7 @@ impl Settings {
         let icon = crate::radial::icons::extract(path.as_deref().unwrap_or(&key))
             .ok()
             .and_then(icon_image);
-        self.cache_icon(&key, icon);
+        self.cache_icon(&key, icon, cx);
         let before = self.draft.clone();
         if let Err(e) = self.choose_app(&key) {
             self.error = format!("{e:#}");
@@ -438,7 +438,7 @@ impl Settings {
                                 let mut apps = Vec::with_capacity(scanned.len());
                                 for app in scanned {
                                     let icon = app.icon.and_then(icon_image);
-                                    s.cache_icon(&app.name, icon.clone());
+                                    s.cache_icon(&app.name, icon.clone(), cx);
                                     apps.push(RunningApp {
                                         name: app.name,
                                         title: app.title,
@@ -746,7 +746,9 @@ impl Settings {
             let mut description = col()
                 .gap_0()
                 .child(id.label())
-                .child(note(rule_status(&self.draft, &self.app, id), cx));
+                .when_some(rule_status(&self.draft, &self.app, id), |d, status| {
+                    d.child(note(status, cx))
+                });
             if module_policy.excluded {
                 description = description.child(link_btn(
                     cx,
@@ -847,11 +849,8 @@ mod tests {
         let key = open_profile(&mut cfg, " editor.exe ").unwrap();
         assert_eq!(key, "Editor.EXE");
         assert!(cfg.app_profiles == before);
-        assert!(rule_status(&cfg, &key, id).contains("全局 关闭 · 应用 强制开启 · 最终生效 开启"));
+        assert_eq!(rule_status(&cfg, &key, id), None);
         cfg.clipboard.excluded_apps.push("EDITOR.EXE".into());
-        assert!(
-            rule_status(&cfg, &key, id)
-                .contains("全局 关闭 · 应用 强制开启 · 最终生效 关闭 · 排除名单优先")
-        );
+        assert_eq!(rule_status(&cfg, &key, id), Some("排除名单优先"));
     }
 }

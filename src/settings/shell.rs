@@ -180,6 +180,8 @@ pub fn module_switch(cx: &Context<Settings>, id: ModuleId, on: bool) -> Switch {
                 && s.draft.demo_shortcuts.is_empty();
             match s.draft.set_enabled(id, *next) {
                 Ok(()) if guide_echo => {
+                    // 首次开启需要直接展开演示快捷键选项，避免用户停在折叠状态继续等待键帽。
+                    s.echo_advanced = true;
                     if s.view != search::PRESENTATION {
                         s.go(search::PRESENTATION);
                     }
@@ -605,6 +607,7 @@ pub fn nav_svg(view: usize) -> &'static [u8] {
         search::SELECTION_BAR => icon!("M4 5h16M12 5v14M8 19h8M4 5v4M20 5v4"),
         search::BONGOCAT => icon!("M10 13l4-4M8 15l-1 1a3 3 0 0 1-4-4l4-4a3 3 0 0 1 4 0m2 0 1-1a3 3 0 0 1 4 4l-4 4a3 3 0 0 1-4 0"),
         search::PRESENTATION => icon!("M3 4h18v13H3zM8 21h8M12 17v4M10 8l5 2.5-5 2.5z"),
+        search::ABOUT => icon!("M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 16v-5M12 8h.01"),
         9 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M14 6.5h7M17.5 3v7"/></svg>"#,
         8 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4M8 21h8M9 8l6 2-3 1-1 3z"/></svg>"#,
         0 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>"#,
@@ -750,7 +753,7 @@ impl Settings {
         label: impl Into<SharedString>,
         icon: &'static [u8],
         target: search::Target,
-        dot: Option<bool>,
+        dot: Option<(bool, u32)>,
         pal: &BrandPalette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -802,14 +805,14 @@ impl Settings {
                     .text_color(icon_color),
             )
             .child(div().flex_1().min_w_0().truncate().child(label.into()))
-            .when_some(dot, |d, lit| {
+            .when_some(dot, |d, (lit, color)| {
                 d.child(
                     div()
                         .size(px(5.))
                         .flex_shrink_0()
                         .rounded_full()
                         .bg(if lit {
-                            rgb(pal.ok)
+                            rgb(color)
                         } else {
                             rgb(pal.muted).opacity(0.0)
                         }),
@@ -820,10 +823,13 @@ impl Settings {
 
     fn nav_button(&self, view: usize, pal: &BrandPalette, cx: &Context<Self>) -> Stateful<Div> {
         let dot = match view {
-            2 => Some(self.module_running(ModuleId::PointerLocator)),
-            1 => Some(self.module_running(ModuleId::RadialMenu)),
-            4 => Some(self.module_running(ModuleId::MouseGesture)),
-            5 => Some(search::enhancement_modules().any(|id| self.module_running(id))),
+            2 => Some((self.module_running(ModuleId::PointerLocator), pal.ok)),
+            1 => Some((self.module_running(ModuleId::RadialMenu), pal.ok)),
+            4 => Some((self.module_running(ModuleId::MouseGesture), pal.ok)),
+            5 => Some((
+                search::enhancement_modules().any(|id| self.module_running(id)),
+                pal.ok,
+            )),
             _ => None,
         };
         self.nav_item(
@@ -924,8 +930,9 @@ impl Render for Settings {
             self.echo_preview.stop();
             self.echo_preview.drop_image(w);
         }
-        if self.title_dark != Some(pal.dark) {
-            self.title_dark = Some(pal.dark);
+        let title_mode = (pal.dark, pal.preset);
+        if self.title_dark != Some(title_mode) {
+            self.title_dark = Some(title_mode);
             sync_dwm_dark_mode(pal.dark, pal.preset);
         }
 
@@ -1055,11 +1062,20 @@ impl Render for Settings {
                     item.id.label(),
                     module_icon(item.id),
                     item.target,
-                    Some(running),
+                    Some((running, pal.ok)),
                     &pal,
                     cx,
                 ));
             }
+            nav_list = nav_list.child(self.nav_item(
+                "nav-agent",
+                PAGES[7],
+                nav_svg(7),
+                search::Target::Page(7),
+                None,
+                &pal,
+                cx,
+            ));
             nav_list = nav_list.child(self.nav_item(
                 "nav-custom-extensions",
                 PAGES[9],
@@ -1115,7 +1131,16 @@ impl Render for Settings {
                 &pal,
                 cx,
             ))
-            .child(appearance);
+            .child(appearance)
+            .child(self.nav_item(
+                "about-entry",
+                PAGES[search::ABOUT],
+                nav_svg(search::ABOUT),
+                search::Target::Page(search::ABOUT),
+                Some((self.update_available, pal.accent)),
+                &pal,
+                cx,
+            ));
         let nav = col()
             .gap_0()
             .w(px(196.))
@@ -1155,6 +1180,7 @@ impl Render for Settings {
             9 => self.extensions(w, cx),
             search::BONGOCAT => self.bongocat_view(cx),
             search::PRESENTATION => self.presentation(w, cx),
+            search::ABOUT => self.about(w, cx),
             search::SUPER_DRAG => self.drag_tools(ModuleId::SuperDrag, cx),
             search::SELECTION_BAR => self.drag_tools(ModuleId::SelectionBar, cx),
             _ => self.overview(w, cx),
@@ -1252,7 +1278,7 @@ impl Render for Settings {
                                     .hover(move |style| style.bg(rgb(pal.hover)))
                                     .child("撤销")
                                     .on_click(cx.listener(|s, _, _, cx| {
-                                        if s.undo() {
+                                        if s.undo(cx) {
                                             cx.notify();
                                         }
                                     })),
@@ -1303,14 +1329,14 @@ impl Render for Settings {
                     let key = e.keystroke.key.as_str();
                     let shift = e.keystroke.modifiers.shift;
                     if key == "z" && !shift {
-                        if s.undo() {
+                        if s.undo(c) {
                             c.stop_propagation();
                             c.notify();
                         }
                         return;
                     }
                     if key == "y" || (key == "z" && shift) {
-                        if s.redo() {
+                        if s.redo(c) {
                             c.stop_propagation();
                             c.notify();
                         }

@@ -9,22 +9,19 @@ use windows::{
 
 fn bongocat_status_label(enabled: bool, snapshot: &BongoCatSnapshot) -> String {
     let status = match snapshot.status {
-        BongoCatStatus::NotAdded => "集成尚未添加".into(),
-        BongoCatStatus::Pending => "待接入 BongoCat".into(),
-        BongoCatStatus::Bound => "已绑定 BongoCat".into(),
-        BongoCatStatus::Running => "BongoCat 正在运行".into(),
-        BongoCatStatus::NeedsRepair => format!(
-            "需要修复 · {}",
-            snapshot
-                .error
-                .as_deref()
-                .unwrap_or("请重新检测 BongoCat 程序")
-        ),
+        BongoCatStatus::NotAdded => "未添加".into(),
+        BongoCatStatus::Pending => "待绑定".into(),
+        BongoCatStatus::Bound => "已绑定".into(),
+        BongoCatStatus::Running => "运行中".into(),
+        BongoCatStatus::NeedsRepair => match snapshot.error.as_deref() {
+            Some(error) => format!("需要修复 · {error}"),
+            None => "需要修复".into(),
+        },
     };
     if enabled || snapshot.status == BongoCatStatus::NotAdded {
         status
     } else {
-        format!("集成已停用 · {status}")
+        format!("已停用 · {status}")
     }
 }
 
@@ -219,10 +216,7 @@ mod tests {
             path: Some(PathBuf::from(r"C:\BongoCat\bongocat-app.exe")),
             error: None,
         };
-        assert_eq!(
-            bongocat_status_label(false, &snapshot),
-            "集成已停用 · BongoCat 正在运行"
-        );
+        assert_eq!(bongocat_status_label(false, &snapshot), "已停用 · 运行中");
         assert!(!bongocat_can_open(false, true));
         assert!(!bongocat_can_open(true, false));
         assert!(bongocat_can_open(true, true));
