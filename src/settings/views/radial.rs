@@ -168,6 +168,15 @@ impl Settings {
         }
         top.child(options)
     }
+    fn neighbor_slot(slot: usize, sectors: usize, forward: bool) -> usize {
+        let sectors = sectors.max(1);
+        if forward {
+            (slot + 1) % sectors
+        } else {
+            (slot + sectors - 1) % sectors
+        }
+    }
+
     pub fn radial(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let top = self.profiles(w, cx);
         let mut pages = match &self.pos.profile {
@@ -291,11 +300,12 @@ impl Settings {
             )
             .child(row().justify_center().child(wheel));
         let mut order = row().justify_center().gap_2();
-        for (title, offset) in [("← 与上一格互换", 5), ("与下一格互换 →", 1)] {
+        for (title, forward) in [("← 与上一格互换", false), ("与下一格互换 →", true)]
+        {
             order = order.child(button(cx, title, title, move |s| {
                 let (page, slot) = (s.pos.page, s.pos.slot);
                 let n = crate::radial::layout::page_sectors(&s.pages_mut()[page]);
-                let next = (slot + offset) % n;
+                let next = Self::neighbor_slot(slot, n, forward);
                 s.pages_mut()[page].items.swap(slot, next);
                 s.pos.slot = next;
                 s.clear_controls();
@@ -416,5 +426,30 @@ impl Settings {
             }
             _ => panel,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[::core::prelude::v1::test]
+    fn neighbor_slot_swaps_adjacent_sectors_for_four_six_and_eight() {
+        for sectors in [4usize, 6, 8] {
+            for slot in 0..sectors {
+                let previous = Settings::neighbor_slot(slot, sectors, false);
+                let next = Settings::neighbor_slot(slot, sectors, true);
+                assert_eq!(previous, (slot + sectors - 1) % sectors);
+                assert_eq!(next, (slot + 1) % sectors);
+                assert_eq!(Settings::neighbor_slot(previous, sectors, true), slot);
+                assert_eq!(Settings::neighbor_slot(next, sectors, false), slot);
+            }
+        }
+        assert_eq!(Settings::neighbor_slot(0, 4, false), 3);
+        assert_eq!(Settings::neighbor_slot(3, 4, true), 0);
+        assert_eq!(Settings::neighbor_slot(0, 6, false), 5);
+        assert_eq!(Settings::neighbor_slot(5, 6, true), 0);
+        assert_eq!(Settings::neighbor_slot(0, 8, false), 7);
+        assert_eq!(Settings::neighbor_slot(7, 8, true), 0);
     }
 }

@@ -1,14 +1,26 @@
 use super::*;
+use crate::update;
 use component::select::SelectState;
 use ipc::client::Client;
 use semver::Version;
-use std::collections::BTreeMap;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender},
+    },
+    task::{Poll, Waker},
+};
 
 type ModuleSwitches = BTreeMap<ModuleId, bool>;
 
 const HISTORY_LIMIT: usize = 30;
 const AUTO_SAVE_DELAY: Duration = Duration::from_millis(180);
+const FAST_TICK: Duration = Duration::from_millis(70);
+const IDLE_TICK: Duration = Duration::from_millis(1500);
+const TOAST_FADE_AT: Duration = Duration::from_millis(2550);
+const TOAST_LIFETIME: Duration = Duration::from_secs(3);
 
 // 会话级撤销栈：只保留内存中的前后配置快照，不写入磁盘，关闭设置窗口即清空。
 #[derive(Clone)]
@@ -199,6 +211,8 @@ pub enum Job {
     Pause(bool),
     FetchClipboard,
     ClearClipboard,
+    RefreshLegacy,
+    DetectBongoCat(Box<Config>, BongoCatSnapshot),
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BongoCatStatus {
@@ -223,6 +237,7 @@ pub struct BongoCatDownload {
 #[derive(Default, PartialEq)]
 pub struct Status {
     pub online: bool,
+    pub version: String,
     pub compatibility_error: Option<String>,
     module_switches: ModuleSwitches,
     pub paused: bool,
@@ -242,6 +257,8 @@ enum Event {
         config: Option<PathBuf>,
         issue: Option<String>,
     },
+    BongoCat(BongoCatSnapshot),
+    Noop,
     Clipboard(Vec<String>),
     Preview(u64),
     Practiced(Option<f64>),
@@ -256,10 +273,9 @@ fn send(client: &mut Client, r: Request) -> Result<Reply> {
         r => Ok(r),
     }
 }
+// 兼容 >= 0.1.0 的全部正式版核心（0.1.x / 0.2.x / 0.14.0+），拒绝更旧版本与预发布版本。
 fn compatibility_error(version: &str) -> Option<String> {
-    if Version::parse(version).is_ok_and(|v| {
-        (v >= Version::new(0, 1, 0) && v < Version::new(0, 2, 0)) || v >= Version::new(0, 14, 0)
-    }) {
+    if Version::parse(version).is_ok_and(|v| v >= Version::new(0, 1, 0) && v.pre.is_empty()) {
         return None;
     }
     Some(format!(
@@ -326,15 +342,37 @@ fn read_status(pipe: &mut Client) -> Result<Status> {
     else {
         bail!("常驻核心状态响应异常")
     };
+    let compatibility_error = compatibility_error(&version);
     Ok(Status {
         online: true,
-        compatibility_error: compatibility_error(&version),
+        version,
+        compatibility_error,
         module_switches,
         paused,
         running,
         hotkey_error,
         hotkey_conflicts,
     })
+}
+
+fn legacy_event(path: &std::path::Path) -> Event {
+    let running = running_mouseinc();
+    let (config, issue) = legacy::detect_legacy(running.as_deref(), path);
+    Event::Legacy {
+        running: running.is_some(),
+        config,
+        issue,
+    }
+}
+
+fn update_release_available(maintenance: &maintenance::Maintenance) -> bool {
+    if !maintenance.options.installed || maintenance.options.offline {
+        return false;
+    }
+    update::Check::load(&maintenance.options)
+        .ok()
+        .and_then(|check| check.release)
+        .is_some_and(|release| release.newer().unwrap_or(false))
 }
 
 fn merge_switches(baseline: &ModuleSwitches, draft: &mut Config, latest: &ModuleSwitches) {
@@ -346,6 +384,17 @@ fn merge_switches(baseline: &ModuleSwitches, draft: &mut Config, latest: &Module
 }
 
 fn execute(job: Job, client: Option<&mut Client>, path: &std::path::Path) -> Result<Event> {
+    if let Job::DetectBongoCat(cfg, current) = job {
+        let snapshot = detect_bongocat_snapshot(&cfg);
+        return Ok(if snapshot == current {
+            Event::Noop
+        } else {
+            Event::BongoCat(snapshot)
+        });
+    }
+    if matches!(job, Job::RefreshLegacy) {
+        return Ok(legacy_event(path));
+    }
     if let Job::Practice(kind, cfg) = job {
         let Some(pipe) = client else {
             return practice::run(kind, *cfg).map(Event::Practiced);
@@ -406,30 +455,98 @@ fn execute(job: Job, client: Option<&mut Client>, path: &std::path::Path) -> Res
             return Ok(Event::Clipboard(vec![]));
         }
         Job::Poll => (),
-        Job::Save(_) | Job::Reload | Job::Practice(..) => unreachable!(),
+        Job::Save(_)
+        | Job::Reload
+        | Job::Practice(..)
+        | Job::RefreshLegacy
+        | Job::DetectBongoCat(..) => unreachable!(),
     }
     read_status(pipe).map(Event::Status)
 }
-fn worker(path: PathBuf, name: String, rx: Receiver<(Job, ModuleSwitches)>, tx: Sender<Event>) {
+// Worker 写完事件后显式唤醒主线程，避免空转轮询。
+#[derive(Default)]
+struct WakeSignal {
+    state: Mutex<WakeState>,
+}
+#[derive(Default)]
+struct WakeState {
+    pending: bool,
+    waker: Option<Waker>,
+}
+impl WakeSignal {
+    fn notify(&self) {
+        let waker = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending = true;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+    fn register(&self, waker: &Waker) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.pending {
+            state.pending = false;
+            true
+        } else {
+            state.waker = Some(waker.clone());
+            false
+        }
+    }
+    fn clear(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).pending = false;
+    }
+}
+struct EventSender {
+    tx: Sender<Event>,
+    wake: Arc<WakeSignal>,
+}
+impl EventSender {
+    fn send(&self, event: Event) -> Result<()> {
+        self.tx
+            .send(event)
+            .map_err(|_| anyhow::anyhow!("设置中心已关闭"))?;
+        self.wake.notify();
+        Ok(())
+    }
+    fn send_or_exit(&self, event: Event) -> bool {
+        self.send(event).is_ok()
+    }
+}
+struct WaitTick<F> {
+    signal: Arc<WakeSignal>,
+    timer: std::pin::Pin<Box<F>>,
+}
+impl<F: Future<Output = ()>> Future for WaitTick<F> {
+    type Output = ();
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        if this.signal.register(cx.waker()) {
+            return Poll::Ready(());
+        }
+        if this.timer.as_mut().poll(cx).is_ready() {
+            this.signal.clear();
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+}
+fn worker(
+    path: PathBuf,
+    name: String,
+    rx: Receiver<(Job, ModuleSwitches)>,
+    tx: Sender<Event>,
+    wake: Arc<WakeSignal>,
+) {
+    let events = EventSender { tx, wake };
     let mut conn = None;
     let mut compatible = false;
-    let mut next_legacy_check = Instant::now();
+    // 旧版配置扫描只做一次启动探测，之后由 RefreshLegacy 按需触发。
+    if !events.send_or_exit(legacy_event(&path)) {
+        return;
+    }
     while let Ok((mut job, baseline)) = rx.recv() {
-        if matches!(job, Job::Poll) && Instant::now() >= next_legacy_check {
-            next_legacy_check = Instant::now() + Duration::from_secs(4);
-            let running = running_mouseinc();
-            let (config, issue) = legacy::detect_legacy(running.as_deref(), &path);
-            if tx
-                .send(Event::Legacy {
-                    running: running.is_some(),
-                    config,
-                    issue,
-                })
-                .is_err()
-            {
-                break;
-            }
-        }
         if conn.is_none() {
             match Client::open(&name) {
                 Ok(c) => {
@@ -440,7 +557,7 @@ fn worker(path: PathBuf, name: String, rx: Receiver<(Job, ModuleSwitches)>, tx: 
                     if e.downcast_ref::<std::io::Error>()
                         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
                 Err(e) => {
-                    if tx.send(Event::Error(format!("连接失败 {e:#}"))).is_err() {
+                    if !events.send_or_exit(Event::Error(format!("连接失败 {e:#}"))) {
                         break;
                     }
                     continue;
@@ -449,6 +566,9 @@ fn worker(path: PathBuf, name: String, rx: Receiver<(Job, ModuleSwitches)>, tx: 
         }
         let background = matches!(job, Job::Poll | Job::FetchClipboard);
         let result = (|| -> Result<Event> {
+            if matches!(job, Job::RefreshLegacy | Job::DetectBongoCat(..)) {
+                return execute(job, None, &path);
+            }
             // 首次连接只发旧核心也支持的状态查询。写入前再核对一次，覆盖两次轮询之间的托盘操作。
             if let Some(pipe) = conn.as_mut()
                 && (!compatible || !baseline.is_empty())
@@ -461,8 +581,7 @@ fn worker(path: PathBuf, name: String, rx: Receiver<(Job, ModuleSwitches)>, tx: 
                 if let Job::Save(cfg) | Job::Preview(_, cfg, _) = &mut job {
                     merge_switches(&baseline, cfg, &status.module_switches);
                 }
-                tx.send(Event::Status(status))
-                    .map_err(|_| anyhow::anyhow!("设置中心已关闭"))?;
+                events.send(Event::Status(status))?;
             }
             execute(job, conn.as_mut(), &path)
         })();
@@ -471,7 +590,7 @@ fn worker(path: PathBuf, name: String, rx: Receiver<(Job, ModuleSwitches)>, tx: 
             Err(e) => {
                 if e.is::<std::io::Error>() {
                     conn = None;
-                    let _ = tx.send(Event::Status(Status::default()));
+                    let _ = events.send(Event::Status(Status::default()));
                     if background {
                         continue;
                     }
@@ -479,7 +598,7 @@ fn worker(path: PathBuf, name: String, rx: Receiver<(Job, ModuleSwitches)>, tx: 
                 Event::Error(format!("{e:#}"))
             }
         };
-        if tx.send(event).is_err() {
+        if !events.send_or_exit(event) {
             break;
         }
     }
@@ -562,7 +681,7 @@ pub struct Settings {
     pub recording_preview: bool,
     pub toast: Option<Toast>,
     pub echo_advanced: bool,
-    pub title_dark: Option<bool>,
+    pub title_dark: Option<(bool, crate::config::ThemePreset)>,
     pub recording_hotkey: Option<HotkeyTarget>,
     pub action_advanced: bool,
     pub controls: Controls,
@@ -579,12 +698,16 @@ pub struct Settings {
     pub creating: bool,
     pub step: Vec<usize>,
     pub numbers: HashMap<&'static str, String>,
+    pub backups: Vec<config::backup::Backup>,
+    pub backup_error: Option<String>,
+    pub update_available: bool,
     changes: std::cell::OnceCell<Vec<config::diff::DiffEntry>>,
     tx: Sender<(Job, ModuleSwitches)>,
     rx: Receiver<Event>,
     revision: u64,
     due: Option<Instant>,
     poll: Instant,
+    autosave_blocked: bool,
     pub(super) undo_baseline: Config,
     history: History,
     last_change_at: Option<Instant>,
@@ -601,14 +724,22 @@ impl Settings {
         crate::diagnostics::record(crate::diagnostics::Event::SettingsOpened);
         let (events, rx) = mpsc::channel();
         let target = path.clone();
-        std::thread::spawn(move || worker(target, name, jobs, events));
+        let wake = Arc::new(WakeSignal::default());
+        let worker_wake = wake.clone();
+        std::thread::spawn(move || worker(target, name, jobs, events, worker_wake));
         let focus = cx.focus_handle();
         win.focus(&focus, cx);
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(70))
-                    .await;
+                let delay = match this.update(cx, |s, _| s.wake_delay()) {
+                    Ok(delay) => delay,
+                    Err(_) => break,
+                };
+                WaitTick {
+                    signal: wake.clone(),
+                    timer: Box::pin(cx.background_executor().timer(delay)),
+                }
+                .await;
                 if this.update(cx, |s, cx| s.tick(cx)).is_err() {
                     break;
                 }
@@ -622,16 +753,19 @@ impl Settings {
             .cloned()
             .unwrap_or_default();
         let last_theme = saved.theme.clone();
-        let bongocat = detect_bongocat_snapshot(&saved);
-        let (_, fallback_fonts, _) = resolve_fonts(&[]);
+        let fonts = cx.text_system().all_font_names();
+        let (_, fallback_fonts, _) = resolve_fonts(&fonts);
         let font_fallbacks = FontFallbacks::from_fonts(fallback_fonts);
+        let mut maintenance = maintenance::Maintenance::new();
+        maintenance.refresh();
+        let update_available = update_release_available(&maintenance);
         let undo_baseline = saved.clone();
-        Self {
+        let mut settings = Self {
             echo_preview: Default::default(),
             scheme: None,
             reviewing: false,
             path,
-            maintenance: maintenance::Maintenance::new(),
+            maintenance,
             setup: saved.setup_pending.then(|| Setup::new(&saved)),
             setup_completion_pending: false,
             show_setup_completion: false,
@@ -641,7 +775,7 @@ impl Settings {
             draft: saved.clone(),
             saved,
             status: Status::default(),
-            bongocat,
+            bongocat: BongoCatSnapshot::default(),
             bongocat_download: None,
             preview: false,
             busy: false,
@@ -701,16 +835,22 @@ impl Settings {
             creating: false,
             step: vec![],
             numbers: HashMap::new(),
+            backups: vec![],
+            backup_error: None,
+            update_available,
             changes: Default::default(),
             tx,
             rx,
             revision: 0,
             due: None,
             poll: Instant::now(),
+            autosave_blocked: false,
             undo_baseline,
             history: History::default(),
             last_change_at: None,
-        }
+        };
+        settings.refresh_bongocat_status();
+        settings
     }
     pub fn toast(&mut self, message: impl Into<String>) {
         let now = Instant::now();
@@ -727,7 +867,10 @@ impl Settings {
     }
     pub fn submit(&mut self, job: Job) {
         if let Some(message) = &self.status.compatibility_error
-            && !matches!(job, Job::Poll)
+            && !matches!(
+                job,
+                Job::Poll | Job::RefreshLegacy | Job::DetectBongoCat(..)
+            )
         {
             if matches!(job, Job::Cancel) {
                 self.replace(self.saved.clone());
@@ -776,12 +919,12 @@ impl Settings {
         self.picker_hwnd = None;
     }
     pub fn replace(&mut self, cfg: Config) {
-        self.bongocat = detect_bongocat_snapshot(&cfg);
         self.scheme = None;
         self.reviewing = false;
         self.history.clear();
         self.undo_baseline = cfg.clone();
         self.due = None;
+        self.autosave_blocked = false;
         self.last_change_at = None;
         self.query = None;
         self.changes.take();
@@ -812,6 +955,7 @@ impl Settings {
         self.extension = 0;
         self.clipboard_items.clear();
         self.poll = Instant::now();
+        self.refresh_bongocat_status();
     }
     pub fn go(&mut self, view: usize) {
         if matches!(view, 0 | search::BONGOCAT) {
@@ -823,6 +967,15 @@ impl Settings {
             self.enhance_action = 0;
         }
         self.view = view;
+        if view == 6 {
+            self.refresh_backups();
+            self.submit(Job::RefreshLegacy);
+        }
+        if view == search::ABOUT {
+            self.maintenance.refresh();
+            self.update_available = update_release_available(&self.maintenance);
+            self.poll = Instant::now();
+        }
         if view == search::PRESENTATION {
             self.poll = Instant::now();
         }
@@ -835,7 +988,27 @@ impl Settings {
         self.reset = false;
     }
     pub fn refresh_bongocat_status(&mut self) {
-        self.bongocat = detect_bongocat_snapshot(&self.draft);
+        let current = self.bongocat.clone();
+        self.submit(Job::DetectBongoCat(Box::new(self.draft.clone()), current));
+    }
+    pub fn refresh_backups(&mut self) {
+        match config::backup::list(&self.path) {
+            Ok(entries) => {
+                self.backups = entries;
+                self.backup_error = None;
+            }
+            Err(e) => {
+                self.backups.clear();
+                self.backup_error = Some(format!("读取备份失败 · {e:#}"));
+            }
+        }
+    }
+    pub fn read_backup(&self, stamp: &str) -> Result<Config> {
+        self.backups
+            .iter()
+            .find(|backup| backup.stamp == stamp)
+            .ok_or_else(|| anyhow::anyhow!("备份不存在"))?
+            .read()
     }
     pub fn select_enhancement(&mut self, tab: usize) {
         self.enhance_tab = tab;
@@ -931,16 +1104,17 @@ impl Settings {
         self.undo_baseline = self.draft.clone();
         self.after_change(Some(label), now);
     }
-    fn restore_history(&mut self, cfg: Config, message: String) {
-        self.bongocat = detect_bongocat_snapshot(&cfg);
+    fn restore_history(&mut self, cfg: Config, message: String, cx: &mut Context<Self>) {
         self.clear_controls();
         self.numbers.clear();
+        self.autosave_blocked = false;
         self.draft = cfg;
         self.undo_baseline = self.draft.clone();
         self.changes.take();
         self.revision += 1;
         self.preview = false;
         self.error.clear();
+        self.sync_theme(cx);
         let now = Instant::now();
         self.last_change_at = Some(now);
         if self.setup.is_none() && !self.reviewing {
@@ -951,25 +1125,32 @@ impl Settings {
             since: now,
             undo: false,
         });
+        self.refresh_bongocat_status();
     }
-    pub fn undo(&mut self) -> bool {
+    fn sync_theme(&mut self, cx: &mut Context<Self>) {
+        if self.draft.theme != self.last_theme {
+            self.last_theme = self.draft.theme.clone();
+            apply_theme(&self.last_theme, cx);
+        }
+    }
+    pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
         if self.busy || self.setup.is_some() || self.reviewing {
             return false;
         }
         let Some(entry) = self.history.undo() else {
             return false;
         };
-        self.restore_history(entry.before, format!("已撤销 · {}", entry.label));
+        self.restore_history(entry.before, format!("已撤销 · {}", entry.label), cx);
         true
     }
-    pub fn redo(&mut self) -> bool {
+    pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
         if self.busy || self.setup.is_some() || self.reviewing {
             return false;
         }
         let Some(entry) = self.history.redo() else {
             return false;
         };
-        self.restore_history(entry.after, format!("已重做 · {}", entry.label));
+        self.restore_history(entry.after, format!("已重做 · {}", entry.label), cx);
         true
     }
     pub fn demo(&mut self, request: Request) -> Result<()> {
@@ -1025,6 +1206,35 @@ impl Settings {
         }
     }
 
+    // 空闲时只做低频心跳；仅在防抖保存、Toast 淡出、下载进度或等待 Worker 响应时收紧到 70ms。
+    // Worker 每次回传事件都会通过 WakeSignal 立即唤醒主线程，无需固定轮询。
+    fn wake_delay(&self) -> Duration {
+        let now = Instant::now();
+        let until_poll = self
+            .poll
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1));
+        let mut delay = IDLE_TICK.min(until_poll);
+        if let Some(due) = self.due {
+            let until_due = due
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(1));
+            delay = delay.min(until_due.min(FAST_TICK));
+        }
+        if self.busy || self.bongocat_download.is_some() {
+            delay = delay.min(FAST_TICK);
+        }
+        if let Some(toast) = &self.toast {
+            let elapsed = toast.since.elapsed();
+            if elapsed >= TOAST_FADE_AT {
+                delay = delay.min(FAST_TICK);
+            } else {
+                delay = delay.min(TOAST_FADE_AT - elapsed);
+            }
+        }
+        delay
+    }
+
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self.maintenance.restart {
             cx.quit();
@@ -1037,13 +1247,14 @@ impl Settings {
                 cx.notify();
             }
         }
-        if let Some(toast) = &self.toast
-            && toast.since.elapsed() >= Duration::from_millis(2550)
-        {
-            if toast.since.elapsed() >= Duration::from_secs(3) {
-                self.toast = None;
+        if let Some(toast) = &self.toast {
+            let elapsed = toast.since.elapsed();
+            if elapsed >= TOAST_FADE_AT {
+                if elapsed >= TOAST_LIFETIME {
+                    self.toast = None;
+                }
+                cx.notify();
             }
-            cx.notify();
         }
         let active = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
         if !active.is_invalid()
@@ -1053,6 +1264,7 @@ impl Settings {
             self.open_module(id);
             cx.notify();
         }
+        let mut redraw = false;
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Event::Legacy {
@@ -1069,6 +1281,7 @@ impl Settings {
                     self.legacy_running = running;
                     self.legacy = config;
                     self.legacy_error = issue;
+                    redraw = true;
                 }
                 Event::Status(status) => {
                     if status.compatibility_error.is_some() {
@@ -1105,10 +1318,21 @@ impl Settings {
                         self.due = Some(Instant::now());
                     }
                     self.status = status;
+                    redraw = true;
                 }
+                Event::BongoCat(snapshot) => {
+                    if self.bongocat != snapshot {
+                        self.bongocat = snapshot;
+                        redraw = true;
+                    }
+                }
+                Event::Noop => {}
                 Event::Clipboard(items) => {
-                    if self.draft.installed(ModuleId::ClipboardTools) {
+                    if self.draft.installed(ModuleId::ClipboardTools)
+                        && self.clipboard_items != items
+                    {
                         self.clipboard_items = items;
+                        redraw = true;
                     }
                 }
                 Event::Practiced(ratio) => {
@@ -1126,9 +1350,14 @@ impl Settings {
                         self.changed();
                     }
                     self.poll = Instant::now();
+                    redraw = true;
                 }
                 Event::Preview(rev) => {
-                    self.preview = rev == self.revision;
+                    let preview = rev == self.revision;
+                    if self.preview != preview {
+                        self.preview = preview;
+                        redraw = true;
+                    }
                     self.poll = Instant::now();
                 }
                 Event::Saved(cfg) => {
@@ -1136,6 +1365,7 @@ impl Settings {
                     self.saved = *cfg;
                     self.reviewing = false;
                     self.changes.take();
+                    self.autosave_blocked = false;
                     if self.setup.is_some() && !self.saved.setup_pending {
                         self.setup = None;
                         self.replace(self.saved.clone());
@@ -1146,6 +1376,7 @@ impl Settings {
                         self.show_setup_completion = true;
                         self.go(0);
                     }
+                    self.refresh_backups();
                     self.poll = Instant::now();
                     self.preview = false;
                     self.busy = false;
@@ -1158,12 +1389,15 @@ impl Settings {
                     {
                         self.due = Some(Instant::now() + AUTO_SAVE_DELAY);
                     }
+                    redraw = true;
                 }
                 Event::Loaded(cfg) => {
                     self.saved = *cfg;
                     self.replace(self.saved.clone());
+                    self.refresh_backups();
                     self.busy = false;
                     self.error.clear();
+                    redraw = true;
                 }
                 Event::Cancelled => {
                     self.setup_completion_pending = false;
@@ -1178,14 +1412,18 @@ impl Settings {
                     }
                     self.busy = false;
                     self.error.clear();
+                    redraw = true;
                 }
                 Event::Error(e) => {
                     crate::diagnostics::record(crate::diagnostics::Event::SettingsFailed);
                     self.busy = false;
                     self.error = e;
                     self.preview = false;
+                    redraw = true;
                 }
             }
+        }
+        if redraw {
             cx.notify();
         }
         if self.draft.theme != self.last_theme {
@@ -1201,12 +1439,16 @@ impl Settings {
                 cx.notify();
             }
             self.poll = Instant::now() + Duration::from_secs(2);
-            if self.view == 6 && self.maintenance.refresh() {
-                cx.notify();
+            if self.view == search::ABOUT {
+                let refreshed = self.maintenance.refresh();
+                let available = update_release_available(&self.maintenance);
+                if refreshed || available != self.update_available {
+                    self.update_available = available;
+                    cx.notify();
+                }
             }
             if self.view == search::BONGOCAT {
                 self.refresh_bongocat_status();
-                cx.notify();
             }
             self.submit(Job::Poll);
             if self.status.ready()
@@ -1217,30 +1459,60 @@ impl Settings {
                 self.submit(Job::FetchClipboard);
             }
         }
-        if self.setup.is_none()
-            && !self.reviewing
-            && !self.busy
-            && self.due.is_some_and(|due| Instant::now() >= due)
-        {
-            self.due = None;
-            if self.validation().is_ok() {
-                if self.draft != self.saved {
-                    self.submit(Job::Save(Box::new(self.draft.clone())));
-                } else if self.preview {
-                    self.submit(Job::Cancel);
+        if self.setup.is_none() && !self.reviewing && !self.busy {
+            if self.due.is_some_and(|due| Instant::now() >= due) {
+                self.due = None;
+                if self.validation().is_ok() {
+                    if self.draft != self.saved {
+                        self.submit(Job::Save(Box::new(self.draft.clone())));
+                    } else if self.preview {
+                        self.submit(Job::Cancel);
+                    }
+                } else {
+                    self.autosave_blocked = true;
                 }
+            }
+            if let Some(due) = schedule_recovered_autosave(
+                &mut self.autosave_blocked,
+                &self.draft,
+                &self.saved,
+                &self.numbers,
+                self.due.is_some(),
+                Instant::now(),
+            ) {
+                self.due = Some(due);
             }
         }
     }
+}
+
+// 数值输入暂时非法会让已到期的自动保存作废；修正后只要草稿仍偏离已保存配置就重新排队，
+// 即使草稿回到了撤销基线（draft == undo_baseline）也不能丢保存。
+fn schedule_recovered_autosave(
+    blocked: &mut bool,
+    draft: &Config,
+    saved: &Config,
+    numbers: &HashMap<&'static str, String>,
+    due_pending: bool,
+    now: Instant,
+) -> Option<Instant> {
+    if !*blocked || !numbers.is_empty() || config::validate(draft).is_err() {
+        return None;
+    }
+    *blocked = false;
+    (draft != saved && !due_pending).then_some(now + AUTO_SAVE_DELAY)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         BongoCatStatus, Config, History, ModuleId, bongocat_status_from_binding,
-        compatibility_error, describe_change, merge_switches,
+        compatibility_error, describe_change, merge_switches, schedule_recovered_autosave,
     };
-    use std::time::{Duration, Instant};
+    use std::{
+        collections::HashMap,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn bongocat_status_distinguishes_connection_states() {
@@ -1268,17 +1540,59 @@ mod tests {
 
     #[test]
     fn version_gate_accepts_supported_cores_and_rejects_legacy_cores() {
-        assert!(compatibility_error("0.9.1").is_some());
-        assert!(compatibility_error("0.10.0").is_some());
+        assert!(compatibility_error("0.0.9").is_some());
+        assert!(compatibility_error("0.1.0-rc.1").is_some());
+        assert!(compatibility_error("0.2.0-rc.1").is_some());
         assert!(compatibility_error("0.11.0-rc.1").is_some());
         assert!(compatibility_error("unknown").is_some());
-        assert!(compatibility_error("0.11.0").is_some());
-        assert!(compatibility_error("0.1.0-rc.1").is_some());
         assert!(compatibility_error("0.1.0").is_none());
         assert!(compatibility_error("0.1.1").is_none());
-        assert!(compatibility_error("0.2.0").is_some());
+        assert!(compatibility_error("0.2.0").is_none());
+        assert!(compatibility_error("0.9.1").is_none());
+        assert!(compatibility_error("0.10.0").is_none());
+        assert!(compatibility_error("0.11.0").is_none());
         assert!(compatibility_error("0.14.0").is_none());
         assert!(compatibility_error(env!("CARGO_PKG_VERSION")).is_none());
+    }
+
+    #[test]
+    fn recovered_valid_input_reschedules_autosave_even_at_undo_baseline() {
+        let saved = Config::default();
+        let mut draft = saved.clone();
+        draft.pointer.max_scale = 3.0;
+        let mut numbers = HashMap::new();
+        numbers.insert("max_scale", "3.x".to_owned());
+        let now = Instant::now();
+        let mut blocked = true;
+
+        // 输入仍非法时不恢复。
+        assert!(
+            schedule_recovered_autosave(&mut blocked, &draft, &saved, &numbers, false, now)
+                .is_none()
+        );
+        assert!(blocked);
+
+        // 输入被清空修正后，即使草稿仍合法且偏离已保存配置，也重新排队自动保存。
+        numbers.clear();
+        let due = schedule_recovered_autosave(&mut blocked, &draft, &saved, &numbers, false, now);
+        assert_eq!(due, Some(now + Duration::from_millis(180)));
+        assert!(!blocked);
+
+        // 已偏离时草稿等于已保存配置则不再排队。
+        blocked = true;
+        assert!(
+            schedule_recovered_autosave(&mut blocked, &saved, &saved, &numbers, false, now)
+                .is_none()
+        );
+        assert!(!blocked);
+
+        // 已有待执行的防抖任务无需重复排队。
+        blocked = true;
+        assert!(
+            schedule_recovered_autosave(&mut blocked, &draft, &saved, &numbers, true, now)
+                .is_none()
+        );
+        assert!(!blocked);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::*;
+mod about;
 mod actions;
 mod agent;
 pub(super) mod app_rules;

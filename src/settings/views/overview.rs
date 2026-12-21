@@ -6,13 +6,9 @@ fn detail(cfg: &Config, id: ModuleId) -> String {
         ModuleId::PointerLocator => {
             let p = &cfg.pointer;
             match (p.fast_move_enabled, p.shake_enabled) {
-                (true, true) => format!("快甩 {:.0}% 屏宽或来回摇动", p.fast_move_ratio * 100.),
-                (true, false) => format!(
-                    "{} 毫秒内快甩 {:.0}% 屏宽",
-                    p.window_ms,
-                    p.fast_move_ratio * 100.
-                ),
-                (false, true) => "来回摇动定位指针".into(),
+                (true, true) => "快甩或摇动定位".into(),
+                (true, false) => format!("快甩 {:.0}% 屏宽", p.fast_move_ratio * 100.),
+                (false, true) => "来回摇动定位".into(),
                 _ => "未配置触发方式".into(),
             }
         }
@@ -30,18 +26,18 @@ fn detail(cfg: &Config, id: ModuleId) -> String {
             if count == 0 {
                 "按住右键划动".into()
             } else {
-                format!("{count} 条规则 · {} 个应用组", cfg.gesture.app_groups.len())
+                format!("{count} 条规则")
             }
         }
-        ModuleId::Hotkeys => format!("{} 条快捷键规则", cfg.hotkeys.rules.len()),
-        ModuleId::WheelEdge => "屏幕边缘滚动或按下滚轮".into(),
-        ModuleId::HotCorner => format!("角落停留 {} 毫秒触发", cfg.hot_corner.dwell_ms),
-        ModuleId::WindowEnhance => "窗口拖动、缩放与滚轮行为".into(),
-        ModuleId::ClipboardTools => format!("内存保留最近 {} 条记录", cfg.clipboard.max_items),
-        ModuleId::BongoCat => "绑定官方桌面版".into(),
-        ModuleId::LiveEcho => "浮动键帽与鼠标动作提示".into(),
-        ModuleId::SuperDrag => "拖到边缘或轻摇暂存文件、链接与文字".into(),
-        ModuleId::SelectionBar => "选中文字后复制或搜索".into(),
+        ModuleId::Hotkeys => format!("{} 条快捷键", cfg.hotkeys.rules.len()),
+        ModuleId::WheelEdge => "屏幕边缘滚动".into(),
+        ModuleId::HotCorner => format!("角落停留 {} 毫秒", cfg.hot_corner.dwell_ms),
+        ModuleId::WindowEnhance => "窗口拖动与缩放".into(),
+        ModuleId::ClipboardTools => format!("保留最近 {} 条", cfg.clipboard.max_items),
+        ModuleId::BongoCat => "官方桌面版集成".into(),
+        ModuleId::LiveEcho => "浮动键帽与鼠标提示".into(),
+        ModuleId::SuperDrag => "拖拽暂存文件、链接与文字".into(),
+        ModuleId::SelectionBar => "选中后复制或搜索".into(),
     }
 }
 
@@ -77,7 +73,11 @@ fn module_exception(
         if !cfg.modules.get(&id).copied().unwrap_or(false) {
             return None;
         }
-        return (bongocat_status == BongoCatStatus::NeedsRepair).then_some(("需要修复", true));
+        return match bongocat_status {
+            BongoCatStatus::Pending => Some(("待绑定", false)),
+            BongoCatStatus::NeedsRepair => Some(("需要修复", true)),
+            _ => None,
+        };
     }
     if status.compatibility_error.is_some() {
         return (cfg.needs_listener(id) || cfg.modules.get(&id).copied().unwrap_or(false))
@@ -203,12 +203,18 @@ impl Settings {
                     })),
                 );
             }
-            bar = bar.child(filter).child(div().flex_1()).child(button(
-                cx,
-                "setup",
-                "起始配置",
-                |s| s.open_setup(),
-            ));
+            bar = bar
+                .child(filter)
+                .child(div().flex_1())
+                .child(button(cx, "open-practice", "桌面练习", |s| {
+                    s.go(8);
+                    Ok(())
+                }))
+                .child(button(cx, "setup", "起始配置", |s| {
+                    s.open_setup()?;
+                    s.submit(Job::RefreshLegacy);
+                    Ok(())
+                }));
         }
         bar = bar.child(button(
             cx,
@@ -705,7 +711,7 @@ mod tests {
         ] {
             assert_eq!(
                 module_exception(&cfg, &status, false, state, ModuleId::BongoCat),
-                None
+                (state == BongoCatStatus::Pending).then_some(("待绑定", false))
             );
         }
         assert_eq!(
