@@ -181,7 +181,7 @@ pub fn has_existing_config(dir: &Path) -> bool {
     dir.join(NAME).is_file()
 }
 
-fn paths_equal(a: &Path, b: &Path) -> bool {
+pub(crate) fn paths_equal(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| {
         p.to_string_lossy()
             .trim_start_matches(r"\\?\")

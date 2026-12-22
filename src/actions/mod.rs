@@ -44,7 +44,12 @@ fn ensure_foreground(target: HWND) -> Result<()> {
     Ok(())
 }
 
-fn plain_volume_op(keys: &str) -> Option<VolumeOp> {
+pub(crate) fn volume_op(action: &Action) -> Option<VolumeOp> {
+    let keys = match action {
+        Action::SystemVolume { op } => return Some(*op),
+        Action::SendKeys { keys } => keys,
+        _ => return None,
+    };
     let chord = hotkey_parse::parse(keys).ok()?;
     if chord.modifiers != 0 {
         return None;
@@ -104,6 +109,9 @@ pub fn execute(
     cfg: &Config,
 ) -> Result<Option<volume::Change>> {
     let target = ctx.target_hwnd;
+    if let Some(op) = volume_op(a) {
+        return volume::adjust(owner, ctx.open_cursor_pos, op, cfg);
+    }
     match a {
         Action::LaunchOrSwitch { .. } => launcher::launch(a),
         Action::OpenUrl { url } => {
@@ -113,14 +121,8 @@ pub fn execute(
             launcher::shell(&selection::expand(owner, target, url)?, "", "", false)
         }
         Action::SendKeys { keys } => {
-            if let Some(op) = plain_volume_op(keys) {
-                return volume::adjust(owner, ctx.open_cursor_pos, op, cfg).map(Some);
-            }
             ensure_foreground(target)?;
             input_sim::chord(target, keys)
-        }
-        Action::SystemVolume { op } => {
-            return volume::adjust(owner, ctx.open_cursor_pos, *op, cfg).map(Some);
         }
         Action::PasteSnippet { text } => {
             ensure_foreground(target)?;

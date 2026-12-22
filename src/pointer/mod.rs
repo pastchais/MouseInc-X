@@ -3,7 +3,7 @@ pub(crate) mod detector;
 pub(crate) mod overlay;
 use crate::{
     config::{Config, Style},
-    modules::{ModuleId, context},
+    modules::{ModuleId, context, pause::fullscreen_blocks_input},
     radial::overlay::Overlay,
 };
 use anyhow::{Result, ensure};
@@ -53,6 +53,23 @@ pub fn down(vk: u16) -> bool {
     unsafe { GetAsyncKeyState(vk as i32) < 0 }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Packet {
+    Interrupt,
+    Sample,
+    Skip,
+}
+
+fn classify_packet(flags: u16, now: u64, last: Option<u64>) -> Packet {
+    if flags & 0x0fff != 0 {
+        return Packet::Interrupt;
+    }
+    if last.is_some_and(|time| now.saturating_sub(time) < detector::SAMPLE_INTERVAL_MS) {
+        return Packet::Skip;
+    }
+    Packet::Sample
+}
+
 pub struct Pointer {
     hwnd: HWND,
     window: Overlay,
@@ -90,9 +107,12 @@ impl Pointer {
         raw_input(self.hwnd, on)
     }
     pub fn interrupt(&mut self) {
+        self.last_sample = None;
+        self.stop_effect();
+    }
+    fn stop_effect(&mut self) {
         self.previewing = false;
         self.detector.interrupt();
-        self.last_sample = None;
         self.last_frame = None;
         self.spotlight_buf = None;
         if self.timer {
@@ -119,33 +139,29 @@ impl Pointer {
         if !self.previewing && !policy.effective {
             return false;
         }
-        !cfg.fullscreen_pause.enabled
-            || !context::fullscreen_matches(fg, &cfg.fullscreen_pause.excluded_apps)
+        !fullscreen_blocks_input(fg)
     }
     pub fn input(&mut self, flags: u16, now: u64, cfg: &Config) -> Result<()> {
         // Inspect every packet before coalescing motion, including horizontal wheels.
-        if flags & 0x0d55 != 0 {
-            self.interrupt();
-            return Ok(());
+        match classify_packet(flags, now, self.last_sample) {
+            Packet::Interrupt => {
+                self.interrupt();
+                return Ok(());
+            }
+            Packet::Skip => return Ok(()),
+            Packet::Sample => self.last_sample = Some(now),
         }
-        if self
-            .last_sample
-            .is_some_and(|t| now - t < detector::SAMPLE_INTERVAL_MS)
-        {
-            return Ok(());
-        }
-        self.last_sample = Some(now);
         let Ok(cursor) = cursor_capture::current() else {
-            self.interrupt();
+            self.stop_effect();
             return Ok(());
         };
         if cursor.flags != CURSOR_SHOWING || !self.allowed(cfg) {
-            self.interrupt();
+            self.stop_effect();
             return Ok(());
         }
         let pt = cursor.ptScreenPos;
         let Ok((rect, _)) = context::screen(pt) else {
-            self.interrupt();
+            self.stop_effect();
             return Ok(());
         };
         let sample = MotionSample {
@@ -225,5 +241,30 @@ impl Pointer {
             monitor,
             &mut self.spotlight_buf,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Packet, classify_packet, detector::SAMPLE_INTERVAL_MS};
+
+    #[test]
+    fn high_rate_motion_limits_probes_without_skipping_buttons_or_wheels() {
+        for rate in [1000_u64, 4000, 8000] {
+            let mut last = None;
+            let mut probes = 0;
+            for sample in 0..rate {
+                let now = sample * 1000 / rate;
+                if classify_packet(0, now, last) == Packet::Sample {
+                    probes += 1;
+                    last = Some(now);
+                }
+                for button in 0..12 {
+                    assert_eq!(classify_packet(1 << button, now, last), Packet::Interrupt);
+                }
+            }
+            assert_eq!(probes, 1000 / SAMPLE_INTERVAL_MS);
+            assert_eq!(classify_packet(0, 999, None), Packet::Sample);
+        }
     }
 }

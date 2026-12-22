@@ -6,6 +6,7 @@ mod radial;
 
 use crate::{
     config::Config,
+    enhance::{hot_corner, wheel_edge},
     gesture::overlay::{HudSpec, render_hud_offscreen},
     modules::{ModuleId, context},
     radial::overlay::Overlay,
@@ -42,7 +43,7 @@ impl Kind {
     }
 }
 
-pub fn run(kind: Kind, cfg: Config) -> Result<Option<f64>> {
+pub fn run(kind: Kind, cfg: Config, monitor: Option<&str>) -> Result<Option<f64>> {
     // 快甩检测至少需要三个采样点。
     let min_window = 2 * crate::pointer::detector::SAMPLE_INTERVAL_MS;
     ensure!(
@@ -59,7 +60,7 @@ pub fn run(kind: Kind, cfg: Config) -> Result<Option<f64>> {
     {
         anyhow::bail!("桌面练习初始化失败，{error}");
     }
-    let mut desktop = Desktop::open(kind, &cfg)?;
+    let mut desktop = Desktop::open(kind, &cfg, monitor)?;
     match kind {
         Kind::Pointer => return calibration::run(&mut desktop, &cfg),
         Kind::Radial => radial::run(&mut desktop, &cfg)?,
@@ -108,7 +109,9 @@ impl Drop for RestoreGuard {
 }
 
 struct Desktop {
+    monitor: std::rc::Rc<str>,
     screen: RECT,
+    work: RECT,
     // 进入练习时锁定当前显示器的 Per-Monitor DPI，后续所有像素换算只读这一份值。
     dpi: u32,
     unit: f32,
@@ -123,13 +126,18 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn open(kind: Kind, cfg: &Config) -> Result<Self> {
+    fn open(kind: Kind, cfg: &Config, monitor: Option<&str>) -> Result<Self> {
         let settings = unsafe { GetForegroundWindow() };
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(settings, Some(&mut pid)) };
         ensure!(pid == std::process::id(), "请在设置窗口处于前台时开始练习");
         let pt = context::cursor_pos()?;
-        let (screen, dpi) = context::screen(pt)?;
+        let display = match monitor {
+            Some(id) => context::named_display(id)?,
+            None => context::display(pt)?,
+        };
+        let screen = display.screen;
+        let dpi = display.dpi;
         let width = screen.right - screen.left;
         let height = screen.bottom - screen.top;
         let unit = (dpi as f32 / 96.)
@@ -155,8 +163,8 @@ impl Desktop {
         shade.fill(Color::from_rgba8(8, 12, 16, 88));
         if matches!(kind, Kind::WheelEdge | Kind::HotCorner) {
             let size = match kind {
-                Kind::WheelEdge => cfg.wheel_edge.edge_width_dp,
-                _ => cfg.hot_corner.corner_size_dp,
+                Kind::WheelEdge => wheel_edge::for_display(cfg, &display.id).edge_width_dp,
+                _ => hot_corner::for_display(cfg, &display.id).corner_size_dp,
             };
             let thickness = (size as f32 * dpi as f32 / 96.).round().max(1.);
             let mut paint = Paint::default();
@@ -199,7 +207,9 @@ impl Desktop {
         let flash = Overlay::new(true)?;
         guard.armed = false;
         Ok(Self {
+            monitor: display.id,
             screen,
+            work: display.work,
             dpi,
             unit,
             palette,

@@ -2,7 +2,7 @@ use super::WINDOW_ENHANCE_EVENT;
 use crate::{
     actions::window_ops::layout,
     config::Config,
-    modules::{ModuleId, context},
+    modules::{ModuleId, context, pause::fullscreen_blocks_input},
     pointer,
     radial::overlay::Overlay,
 };
@@ -10,13 +10,12 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     time::{Duration, Instant},
 };
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
-    Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
@@ -57,7 +56,7 @@ impl SnapConfig {
         Ok(())
     }
 
-    fn zone(&self, work: RECT, cursor: POINT, dpi: u32, shift: bool) -> Option<RECT> {
+    pub(crate) fn zone(&self, work: RECT, cursor: POINT, dpi: u32, shift: bool) -> Option<RECT> {
         if !self.enabled || work.left >= work.right || work.top >= work.bottom {
             return None;
         }
@@ -140,12 +139,11 @@ struct WindowEnhanceState {
     alt_resize: bool,
     wheel_through: bool,
     wheel_natural: bool,
-    pause_in_fullscreen: bool,
-    fullscreen_excluded: Vec<String>,
     app_policies: Vec<(String, bool)>,
     drag: Option<DragSession>,
     pending_drag: Option<(DragSession, POINT)>,
     snap: SnapConfig,
+    snap_displays: BTreeMap<String, SnapConfig>,
     accent: [u8; 3],
     preview: Option<(RECT, Overlay)>,
     waiting: Option<(DragSession, RECT, Instant)>,
@@ -163,12 +161,11 @@ impl Default for WindowEnhanceState {
             alt_resize: true,
             wheel_through: false,
             wheel_natural: false,
-            pause_in_fullscreen: true,
-            fullscreen_excluded: vec![],
             app_policies: vec![],
             drag: None,
             pending_drag: None,
             snap: SnapConfig::default(),
+            snap_displays: BTreeMap::new(),
             accent: [24, 184, 155],
             preview: None,
             waiting: None,
@@ -179,6 +176,14 @@ impl Default for WindowEnhanceState {
 }
 
 impl WindowEnhanceState {
+    fn snap_available(&self) -> bool {
+        self.snap.enabled || self.snap_displays.values().any(|snap| snap.enabled)
+    }
+
+    fn snap_for(&self, id: &str) -> &SnapConfig {
+        self.snap_displays.get(id).unwrap_or(&self.snap)
+    }
+
     fn stop_drag(&mut self) {
         self.drag = None;
         self.pending_drag = None;
@@ -252,11 +257,14 @@ pub fn sync(enabled: bool, cfg: &Config) {
         s.alt_drag = cfg.window_enhance.alt_drag;
         s.alt_resize = cfg.window_enhance.alt_resize;
         s.snap.clone_from(&cfg.window_enhance.snap);
+        s.snap_displays = cfg
+            .displays
+            .iter()
+            .filter_map(|(id, settings)| Some((id.clone(), settings.snap.clone()?)))
+            .collect();
         s.accent = crate::theme::hex_rgb(crate::theme::BrandPalette::resolve(&cfg.theme).accent);
         s.wheel_through = cfg.window_enhance.wheel_through;
         s.wheel_natural = cfg.window_enhance.wheel_natural;
-        s.pause_in_fullscreen = cfg.fullscreen_pause.enabled;
-        s.fullscreen_excluded = cfg.fullscreen_pause.excluded_apps.clone();
         s.app_policies = cfg.application_policies(ModuleId::WindowEnhance);
         if !enabled {
             s.events.clear();
@@ -327,12 +335,12 @@ pub fn on_drag_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
                 let is_resize = msg == WM_RBUTTONDOWN;
                 let alt = pointer::down(VK_MENU.0);
                 let native = !is_resize && !(alt && s.alt_drag);
-                if (is_resize && (!s.alt_resize || !alt)) || (native && !s.snap.enabled) {
+                let snap = !is_resize && s.snap_available();
+                if (is_resize && (!s.alt_resize || !alt)) || (native && !snap) {
                     return false;
                 }
                 let fg = unsafe { GetForegroundWindow() };
-                if s.pause_in_fullscreen && context::fullscreen_matches(fg, &s.fullscreen_excluded)
-                {
+                if fullscreen_blocks_input(fg) {
                     return false;
                 }
                 let Some((target, rect, thread, process, started_maximized)) =
@@ -356,8 +364,7 @@ pub fn on_drag_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
                 } else {
                     DragMode::Move
                 };
-                let original = if s.snap.enabled
-                    && !is_resize
+                let original = if snap
                     && unsafe { GetWindowLongW(target, GWL_STYLE) } as u32 & WS_THICKFRAME.0 != 0
                 {
                     let mut placement = WINDOWPLACEMENT {
@@ -449,7 +456,7 @@ pub fn on_wheel_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
             return false;
         }
         let fg = unsafe { GetForegroundWindow() };
-        if s.pause_in_fullscreen && context::fullscreen_matches(fg, &s.fullscreen_excluded) {
+        if fullscreen_blocks_input(fg) {
             return false;
         }
         let raw_delta = (info.mouseData >> 16) as i16;
@@ -594,10 +601,12 @@ fn snap_zone(session: DragSession, cur: POINT, shift: bool) -> Result<Option<REC
     {
         return Ok(None);
     }
-    let monitor = unsafe { MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST) };
-    let work = context::monitor_info(monitor)?.rcWork;
-    let (_, dpi) = context::screen(cur)?;
-    Ok(STATE.with_borrow(|s| s.snap.zone(work, cur, dpi, shift)))
+    let display = context::display(cur)?;
+    Ok(STATE.with_borrow(|state| {
+        state
+            .snap_for(&display.id)
+            .zone(display.work, cur, display.dpi, shift)
+    }))
 }
 
 fn preview(zone: Option<RECT>) -> Result<()> {
@@ -820,6 +829,48 @@ fn apply_event(ev: EnhanceEvent) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragging_into_a_display_with_its_own_layout_uses_the_destination() {
+        let mut cfg = Config::default();
+        cfg.displays.entry("second".into()).or_default().snap = Some(SnapConfig {
+            enabled: true,
+            columns: vec![30, 70],
+            rows: vec![100],
+        });
+        sync(true, &cfg);
+        let work = RECT {
+            left: -1600,
+            right: 0,
+            top: 0,
+            bottom: 860,
+        };
+        let point = POINT { x: -1599, y: 300 };
+        STATE.with_borrow(|state| {
+            assert!(state.snap_available());
+            assert!(
+                state
+                    .snap_for("first")
+                    .zone(work, point, 144, true)
+                    .is_none()
+            );
+            assert_eq!(
+                state.snap_for("second").zone(work, point, 144, false),
+                Some(RECT {
+                    right: -1120,
+                    ..work
+                })
+            );
+        });
+        cfg.window_enhance.snap.enabled = true;
+        cfg.displays.get_mut("second").unwrap().snap = Some(SnapConfig::default());
+        sync(true, &cfg);
+        STATE.with_borrow(|state| {
+            assert!(state.snap_for("first").enabled);
+            assert!(!state.snap_for("second").enabled);
+        });
+        sync(false, &cfg);
+    }
 
     #[test]
     fn runtime_application_policy_snapshot_matches_config_resolution() -> anyhow::Result<()> {

@@ -16,7 +16,7 @@ use std::{
     path::Path,
 };
 pub const PIPE: &str = r"\\.\pipe\MouseIncX_Settings_v1";
-const LIMIT: usize = 4 * 1024 * 1024;
+const LIMIT: usize = 8 * 1024 * 1024 + 1024;
 const VERSION: u32 = 1;
 pub fn pipe_name(path: &Path) -> Result<String> {
     let key = |p: &Path| -> Result<String> {
@@ -44,9 +44,16 @@ pub enum Request {
     ExitForUpdate(std::path::PathBuf),
     GetStatus,
     GetConfig,
+    GetSavedConfig,
+    PreviewVolume(config::VolumeConfig),
+    PetCommand(crate::bongocat::PetCommand),
     ApplyPreview(Box<Config>),
     CancelPreview,
     SaveConfig(Box<Config>),
+    SaveChanges {
+        base: Box<Config>,
+        edited: Box<Config>,
+    },
     ReloadConfig,
     RelocateConfig(std::path::PathBuf),
     SetModule(ModuleId, bool),
@@ -65,12 +72,21 @@ pub enum Request {
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
     Ok,
+    VolumeOutput(String),
     Config(Box<Config>),
     ClipboardHistory(Vec<String>),
     Status {
         version: String,
         #[serde(default)]
         supports_custom_colors: bool,
+        #[serde(default)]
+        supports_pet: bool,
+        #[serde(default)]
+        supports_changes: bool,
+        #[serde(default)]
+        config_revision: u64,
+        #[serde(default)]
+        pet_error: Option<String>,
         paused: bool,
         #[serde(default)]
         manual_paused: bool,
@@ -112,7 +128,7 @@ fn read_module_switches<'de, D: serde::Deserializer<'de>>(
         .collect()
 }
 
-fn read<T: DeserializeOwned>(stream: &mut impl BufRead) -> Result<Option<Message<T>>> {
+fn read_frame(stream: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
     if stream
         .take(LIMIT as u64 + 1)
@@ -121,7 +137,13 @@ fn read<T: DeserializeOwned>(stream: &mut impl BufRead) -> Result<Option<Message
     {
         return Ok(None);
     }
-    ensure!(bytes.pop() == Some(b'\n'), "IPC 消息超过 4 MiB 或缺少换行");
+    ensure!(bytes.pop() == Some(b'\n'), "IPC 消息过大或缺少换行");
+    Ok(Some(bytes))
+}
+fn read<T: DeserializeOwned>(stream: &mut impl BufRead) -> Result<Option<Message<T>>> {
+    let Some(bytes) = read_frame(stream)? else {
+        return Ok(None);
+    };
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 fn write<T: Serialize>(stream: &mut impl Write, id: u64, body: T) -> Result<()> {
@@ -130,7 +152,7 @@ fn write<T: Serialize>(stream: &mut impl Write, id: u64, body: T) -> Result<()> 
         request_id: id,
         body,
     })?;
-    ensure!(bytes.len() <= LIMIT, "IPC 消息超过 4 MiB");
+    ensure!(bytes.len() <= LIMIT, "IPC 消息过大");
     bytes.push(b'\n');
     stream.write_all(&bytes)?;
     Ok(())
@@ -213,6 +235,28 @@ mod tests {
         };
         let mut editor = connect()?;
         assert!(matches!(editor.request(Request::Ping)?, Reply::Ok));
+        let disabled = config::VolumeConfig {
+            preview_sound: false,
+            ..Default::default()
+        };
+        assert!(
+            matches!(editor.request(Request::PreviewVolume(disabled))?, Reply::Error(message) if message.contains("已关闭"))
+        );
+        let mut legacy = serde_json::to_value(&saved)?;
+        legacy["bongocat"] = serde_json::json!(r"C:\Tools\BongoCat\bongocat-app.exe");
+        for operation in ["SaveConfig", "ApplyPreview"] {
+            let request = serde_json::json!({ (operation): legacy });
+            let response = editor.exchange(request)?;
+            assert!(matches!(response, Reply::Error(reason) if reason.contains("设置中心")));
+            assert!(matches!(
+                editor.request(Request::GetStatus)?,
+                Reply::Status {
+                    preview_active: false,
+                    ..
+                }
+            ));
+        }
+        assert!(config::load(&path)? == saved);
         let mut draft = saved.clone();
         draft.pointer.max_scale = 4.5;
         assert!(matches!(
@@ -222,6 +266,16 @@ mod tests {
         assert!(config::load(&path)? == saved);
         let mut observer = connect()?;
         assert!(matches!(observer.request(Request::GetConfig)?,Reply::Config(c) if *c==draft));
+        assert!(
+            matches!(observer.request(Request::GetSavedConfig)?, Reply::Config(cfg) if *cfg == saved)
+        );
+        assert!(matches!(
+            observer.request(Request::SaveChanges {
+                base: Box::new(saved.clone()),
+                edited: Box::new(draft.clone())
+            })?,
+            Reply::Error(_)
+        ));
         assert!(matches!(
             observer.request(Request::CancelPreview)?,
             Reply::Error(_)
@@ -290,6 +344,18 @@ mod tests {
             Reply::Ok
         ));
         assert!(config::load(&path)? == draft);
+        let mut theme = saved.clone();
+        theme.theme.appearance = config::ThemeAppearance::Dark;
+        let mut merged = draft.clone();
+        merged.theme = theme.theme.clone();
+        assert!(matches!(observer.request(Request::SaveChanges {
+            base: Box::new(saved.clone()), edited: Box::new(theme.clone())
+        })?, Reply::Config(cfg) if *cfg == merged));
+        theme.pointer.max_scale = 3.75;
+        assert!(matches!(observer.request(Request::SaveChanges {
+            base: Box::new(saved.clone()), edited: Box::new(theme)
+        })?, Reply::Error(message) if message.contains("配置冲突")));
+        assert!(config::load(&path)? == merged);
         // 验证常驻核心支持运行中切换数据目录而不中断服务。
         let relocated_dir = dir.join("中文 数据目录");
         let relocated_path = relocated_dir.join("MouseInc-X.json");

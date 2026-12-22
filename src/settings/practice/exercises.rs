@@ -21,7 +21,7 @@ pub(super) fn run(desktop: &mut Desktop, kind: Kind, cfg: &Config) -> Result<()>
         Kind::Gesture(scope) => gesture(desktop, cfg, scope),
         Kind::HotCorner => corners(desktop, cfg),
         Kind::WheelEdge => edges(desktop, cfg),
-        Kind::Window => drag(desktop),
+        Kind::Window => drag(desktop, cfg),
         _ => unreachable!(),
     }
 }
@@ -294,7 +294,7 @@ fn render_capsule(
 }
 
 fn edges(desktop: &mut Desktop, cfg: &Config) -> Result<()> {
-    let edge = &cfg.wheel_edge;
+    let edge = wheel_edge::for_display(cfg, &desktop.monitor);
     let thickness = (edge.edge_width_dp as f32 * desktop.dpi as f32 / 96.).round() as i32;
     let font = FontFile::load_system()?;
     let palette = desktop.palette;
@@ -346,7 +346,7 @@ fn edges(desktop: &mut Desktop, cfg: &Config) -> Result<()> {
         if valid {
             match actions.as_slice() {
                 [Action::SystemVolume { op }] => {
-                    let step = f32::from(edge.volume.step_percent.max(1)) / 100.0;
+                    let step = f32::from(cfg.wheel_edge.volume.step_percent.max(1)) / 100.0;
                     match op {
                         VolumeOp::Up => level = (level + step).min(1.0),
                         VolumeOp::Down => level = (level - step).max(0.0),
@@ -453,7 +453,7 @@ fn render_corner_ring(progress: f32, palette: &BrandPalette, unit: f32) -> Resul
 }
 
 fn corners(desktop: &mut Desktop, cfg: &Config) -> Result<()> {
-    let corner = &cfg.hot_corner;
+    let corner = hot_corner::for_display(cfg, &desktop.monitor);
     let thickness = (corner.corner_size_dp as f32 * desktop.dpi as f32 / 96.).round() as i32;
     let palette = desktop.palette;
     let unit = desktop.unit;
@@ -559,9 +559,14 @@ fn drag_rect(screen: RECT, rect: RECT, start: POINT, pt: POINT, resize: bool) ->
     next
 }
 
-fn drag(desktop: &mut Desktop) -> Result<()> {
+fn drag(desktop: &mut Desktop, cfg: &Config) -> Result<()> {
     let window = Overlay::new(true)?;
     let screen = desktop.screen;
+    let snap = cfg
+        .displays
+        .get(desktop.monitor.as_ref())
+        .and_then(|display| display.snap.as_ref())
+        .unwrap_or(&cfg.window_enhance.snap);
     let palette = desktop.palette;
     let accent = desktop.accent();
     let label = render_hud_offscreen(
@@ -630,7 +635,14 @@ fn drag(desktop: &mut Desktop) -> Result<()> {
                 let Some((initial, start, resize)) = drag else {
                     continue;
                 };
-                let next = drag_rect(screen, initial, start, msg.pt, resize);
+                let moved = start.x.abs_diff(msg.pt.x) >= 5 || start.y.abs_diff(msg.pt.y) >= 5;
+                let zone = if !resize && moved {
+                    snap.zone(desktop.work, msg.pt, desktop.dpi, pointer::down(VK_SHIFT.0))
+                } else {
+                    None
+                };
+                let next =
+                    zone.unwrap_or_else(|| drag_rect(screen, initial, start, msg.pt, resize));
                 if next != rect {
                     rect = next;
                     show(rect)?;

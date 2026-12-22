@@ -45,15 +45,18 @@ fn preview(config: &SnapConfig, cx: &App) -> Div {
 
 impl Settings {
     pub(super) fn snap_settings(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
-        let config = self.draft.window_enhance.snap.clone();
-        let mut panel = card(cx).gap_3().child(
-            row()
-                .justify_between()
-                .child(heading("拖动窗口吸附"))
-                .child(toggle(cx, "snap-enabled", config.enabled, |s, enabled| {
-                    s.draft.window_enhance.snap.enabled = enabled;
-                })),
-        );
+        let config = self.snap().clone();
+        let mut panel = card(cx)
+            .gap_3()
+            .child(
+                row()
+                    .justify_between()
+                    .child(heading("拖动窗口吸附"))
+                    .child(toggle(cx, "snap-enabled", config.enabled, |s, enabled| {
+                        s.snap_mut().enabled = enabled;
+                    })),
+            )
+            .child(self.display_selector(ModuleId::WindowEnhance, win, cx));
         if !config.enabled
             && !self.numbers.contains_key(COLUMNS)
             && !self.numbers.contains_key(ROWS)
@@ -74,7 +77,7 @@ impl Settings {
                 name,
                 config.columns == columns && config.rows == rows,
                 move |s| {
-                    let snap = &mut s.draft.window_enhance.snap;
+                    let snap = s.snap_mut();
                     snap.columns.clone_from(&columns);
                     snap.rows.clone_from(&rows);
                     for key in [COLUMNS, ROWS] {
@@ -95,13 +98,18 @@ impl Settings {
                     s.numbers.insert(key, value);
                     return;
                 };
-                s.numbers.remove(key);
-                let snap = &mut s.draft.window_enhance.snap;
+                let mut snap = s.snap().clone();
                 if key == COLUMNS {
                     snap.columns = values;
                 } else {
                     snap.rows = values;
                 }
+                if snap.validate().is_err() {
+                    s.numbers.insert(key, value);
+                    return;
+                }
+                s.numbers.remove(key);
+                *s.snap_mut() = snap;
             });
             editor = editor.child(
                 row()

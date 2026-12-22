@@ -11,14 +11,45 @@ fn command() -> Action {
 }
 
 #[::core::prelude::v1::test]
+fn pet_scenario_restores_preset_only_for_global_switches() -> Result<()> {
+    let mut cfg = Config::default();
+    cfg.set_installed(ModuleId::BongoCat, true)?;
+    cfg.set_enabled(ModuleId::BongoCat, true)?;
+    cfg.pet.scale_percent = 85;
+    cfg.save_pet_preset("小窗", false)?;
+    save_scenario(&mut cfg, "桌面", Some("小窗"))?;
+    cfg.pet.scale_percent = 125;
+    save_scenario(&mut cfg, "只记开关", None)?;
+    assert!(!cfg.pet_library.scenarios.contains_key("只记开关"));
+    assert!(save_scenario(&mut cfg, "无效场景", Some("未添加")).is_err());
+    assert!(!cfg.scenarios.contains_key("无效场景"));
+    cfg.set_enabled(ModuleId::BongoCat, false)?;
+    cfg.pet.scale_percent = 150;
+    let switches = cfg.scenarios["桌面"].clone();
+    cfg.app_profiles
+        .insert("editor.exe".into(), AppPolicy::default());
+    apply_scenario(&mut cfg, &switches, Some("editor.exe"))?;
+    assert!(
+        !cfg.app_profiles["editor.exe"]
+            .modules
+            .contains_key(&ModuleId::BongoCat)
+    );
+    assert_eq!(cfg.pet.scale_percent, 150);
+    apply_global_scenario(&mut cfg, "桌面", &switches)?;
+    assert!(cfg.modules[&ModuleId::BongoCat]);
+    assert_eq!(cfg.pet.scale_percent, 85);
+    config::validate(&cfg)
+}
+
+#[::core::prelude::v1::test]
 fn scenarios_apply_globally_or_to_one_policy_and_respect_uninstall() -> Result<()> {
     let mut cfg = Config::default();
     cfg.app_profiles
         .insert("editor.exe".into(), AppPolicy::default());
-    save_scenario(&mut cfg, "  轻办公  ")?;
-    assert!(save_scenario(&mut cfg, "轻办公").is_err());
-    assert!(save_scenario(&mut cfg, "游戏").is_err());
-    assert!(save_scenario(&mut cfg, " ").is_err());
+    save_scenario(&mut cfg, "  轻办公  ", None)?;
+    assert!(save_scenario(&mut cfg, "轻办公", None).is_err());
+    assert!(save_scenario(&mut cfg, "游戏", None).is_err());
+    assert!(save_scenario(&mut cfg, " ", None).is_err());
     let original = cfg.modules.clone();
     let game = preset_switches(&cfg, &[]);
     apply_scenario(&mut cfg, &game, Some("editor.exe"))?;

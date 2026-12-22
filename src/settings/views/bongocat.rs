@@ -1,561 +1,638 @@
 use super::*;
-use crate::bongocat;
+mod library;
+use crate::bongocat::{self, PetCommand};
+use config::{PetConfig, PetInteractionKey, PetModel, PetPosition, PetRandomBehavior};
 use gpui_kit::component::Disableable;
-use std::os::windows::ffi::OsStringExt;
-use windows::{
-    Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::GetActiveWindow},
-    core::{PCWSTR, PWSTR, w},
-};
+use search::Setting;
+use std::sync::{Arc, LazyLock};
 
-fn bongocat_status_label(enabled: bool, snapshot: &BongoCatSnapshot) -> String {
-    let status = match snapshot.status {
-        BongoCatStatus::NotAdded => "未安装".into(),
-        BongoCatStatus::Pending => "待绑定".into(),
-        BongoCatStatus::Bound => "已绑定".into(),
-        BongoCatStatus::Running => "运行中".into(),
-        BongoCatStatus::NeedsRepair => "需要修复".into(),
-    };
-    if enabled || snapshot.status == BongoCatStatus::NotAdded {
-        status
-    } else {
-        format!("已停用 · {status}")
+const MODELS: [PetModel; 3] = [PetModel::Standard, PetModel::Keyboard, PetModel::Gamepad];
+static COVERS: LazyLock<[Arc<Image>; 3]> = LazyLock::new(|| {
+    MODELS.map(|model| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            crate::bongocat::cover(model).to_vec(),
+        ))
+    })
+});
+
+fn model_choices(selected: PetModel, cx: &Context<Settings>) -> Div {
+    let mut choices = row().gap_3();
+    let primary = cx.theme().primary;
+    for (index, model) in MODELS.into_iter().enumerate() {
+        let active = model == selected;
+        let choice = col()
+            .id(SharedString::from(format!("pet-{}", model.id())))
+            .flex_1()
+            .items_center()
+            .gap_1()
+            .py_3()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted)
+            .cursor_pointer()
+            .hover(move |style| style.border_color(primary))
+            .when(active, |item| {
+                item.border_color(primary)
+                    .bg(cx.theme().sidebar_accent)
+                    .text_color(cx.theme().sidebar_accent_foreground)
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .child(
+                img(COVERS[index].clone())
+                    .w_full()
+                    .h(px(88.))
+                    .object_fit(ObjectFit::Contain),
+            )
+            .child(model.label())
+            .on_click(cx.listener(move |settings, _, _, cx| {
+                if !settings.busy && settings.draft.pet.model != model {
+                    settings.error.clear();
+                    settings.draft.switch_pet_model(model, "");
+                    settings.refresh_pet_controls();
+                    settings.changed();
+                    cx.notify();
+                }
+            }));
+        choices = choices.child(choice);
+    }
+    choices
+}
+
+fn setting_switch(
+    cx: &Context<Settings>,
+    label: &'static str,
+    checked: bool,
+    edit: fn(&mut config::PetConfig, bool),
+) -> Div {
+    settings_row(cx).border_t_1().child(label).child(
+        toggle(cx, label, checked, move |settings, enabled| {
+            edit(&mut settings.draft.pet, enabled);
+        })
+        .accessibility_label(label),
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct PetUiState {
+    monitors: Option<Result<Vec<(String, String)>>>,
+    behaviors: Option<Result<BehaviorChoices>>,
+    loading: Option<Task<()>>,
+    model: Option<(PetModel, String)>,
+    importing: Option<Task<()>>,
+    removing_model: Option<String>,
+    deleting_preset: bool,
+    replacement: Option<String>,
+}
+
+type BehaviorChoices = (Vec<String>, Vec<(String, usize)>);
+
+impl PetUiState {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
-fn bongocat_can_open(enabled: bool, path_is_valid: bool) -> bool {
-    enabled && path_is_valid
-}
-
-fn bongocat_progress_label(progress: &bongocat::Progress) -> String {
-    match progress.stage {
-        bongocat::Stage::Fetching => match progress.route_label.as_str() {
-            "" => "获取版本…".to_owned(),
-            route => format!("获取版本 · {route}"),
-        },
-        bongocat::Stage::Downloading => {
-            let percent = (progress.fraction() * 100.0).round() as u32;
-            let route = if progress.route_label.is_empty() {
-                String::new()
-            } else {
-                format!(" · {}", progress.route_label)
-            };
-            if progress.total > 0 {
-                format!(
-                    "下载中 {percent}% · {} / {} · {}{route}",
-                    bongocat::format_size(progress.received),
-                    bongocat::format_size(progress.total),
-                    bongocat::format_speed(progress.speed_bps)
-                )
-            } else {
-                format!(
-                    "下载中 {} · {}{route}",
-                    bongocat::format_size(progress.received),
-                    bongocat::format_speed(progress.speed_bps)
-                )
-            }
-        }
-        bongocat::Stage::Verifying => "校验安装包…".to_owned(),
-        bongocat::Stage::Installing => "安装中…".to_owned(),
-        bongocat::Stage::Detecting => "检测与绑定…".to_owned(),
-    }
-}
-
-pub(super) fn choose_file(filter: PCWSTR) -> Result<Option<PathBuf>> {
-    let mut path = vec![0u16; 32_768];
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: unsafe { GetActiveWindow() },
-        lpstrFilter: filter,
-        lpstrFile: PWSTR(path.as_mut_ptr()),
-        nMaxFile: path.len() as u32,
-        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_EXPLORER,
-        ..Default::default()
-    };
-    if unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
-        let end = path
-            .iter()
-            .position(|&unit| unit == 0)
-            .unwrap_or(path.len());
-        return Ok(Some(PathBuf::from(std::ffi::OsString::from_wide(
-            &path[..end],
-        ))));
-    }
-    let error = unsafe { CommDlgExtendedError() };
-    ensure!(error.0 == 0, "打开文件选择框失败，错误码 {}", error.0);
-    Ok(None)
-}
-
-fn choose_exe() -> Result<Option<PathBuf>> {
-    choose_file(w!("BongoCat 主程序\0bongocat-app.exe\0\0"))
-}
-
-fn choose_installer() -> Result<Option<PathBuf>> {
-    choose_file(w!("BongoCat 安装包\0*.exe\0\0"))
+struct PetNumber {
+    label: &'static str,
+    value: u32,
+    default: u32,
+    range: std::ops::RangeInclusive<u32>,
+    unit: &'static str,
+    edit: fn(&mut Config, f32),
 }
 
 impl Settings {
-    fn bind_bongocat(&mut self, path: PathBuf, enable: bool) -> Result<()> {
-        self.draft.set_installed(ModuleId::BongoCat, true)?;
-        if enable {
-            self.draft.set_enabled(ModuleId::BongoCat, true)?;
-        }
-        self.draft.bongocat = Some(path);
-        self.refresh_bongocat_status();
-        Ok(())
+    fn refresh_pet_controls(&mut self) {
+        self.clear_controls();
+        self.pet_ui.reset();
     }
 
-    fn bongocat_busy(&self) -> bool {
-        self.busy || self.bongocat_busy || self.bongocat_download.is_some()
-    }
-
-    fn finish_bongocat_install(&mut self, path: PathBuf) {
-        let before = self.draft.clone();
-        match self.bind_bongocat(path, true) {
-            Ok(()) => {
-                self.bongocat_failure = None;
-                self.bongocat_details = false;
-                if before != self.draft {
-                    self.changed();
-                }
-                self.toast("已安装并接入 BongoCat");
-            }
-            Err(error) => {
-                let wrapped = anyhow::anyhow!("{error:#}");
-                self.bongocat_failure = Some(bongocat::failure_from(&wrapped));
-            }
-        }
-    }
-
-    fn begin_bongocat_install(&mut self, cx: &mut Context<Self>, local: Option<PathBuf>) {
-        if self.bongocat_busy() {
-            return;
-        }
-        self.error.clear();
-        self.bongocat_failure = None;
-        self.bongocat_details = false;
-        self.bongocat_confirm_uninstall = false;
-        let handle = bongocat::ProgressHandle::new();
-        let progress = handle.snapshot();
-        let worker = handle.clone();
-        self.bongocat_download = Some(BongoCatDownload { handle, progress });
-        let options = self.maintenance.options.clone();
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    match local {
-                        Some(path) => bongocat::install_local(&options, &path, &worker),
-                        None => bongocat::download_and_install(&options, &worker),
-                    }
-                })
-                .await;
-            let _ = this.update(cx, |s, cx| {
-                s.bongocat_download = None;
-                match result {
-                    Ok(path) => s.finish_bongocat_install(path),
-                    Err(error) => {
-                        let failure = bongocat::failure_from(&error);
-                        if failure.code != "cancelled" {
-                            s.bongocat_failure = Some(failure);
-                            s.bongocat_details = false;
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn begin_bongocat_uninstall(&mut self, cx: &mut Context<Self>) {
-        if self.bongocat_busy() {
-            return;
-        }
-        self.error.clear();
-        self.bongocat_failure = None;
-        self.bongocat_details = false;
-        self.bongocat_confirm_uninstall = false;
-        self.bongocat_busy = true;
-        let cfg = self.draft.clone();
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { bongocat::uninstall(&cfg) })
-                .await;
-            let _ = this.update(cx, |s, cx| {
-                s.bongocat_busy = false;
-                match result {
-                    Ok(()) => {
-                        let before = s.draft.clone();
-                        if let Err(error) = s.draft.set_installed(ModuleId::BongoCat, false) {
-                            s.error = format!("{error:#}");
-                        }
-                        if before != s.draft {
-                            s.changed();
-                        }
-                        s.refresh_bongocat_status();
-                        s.toast("已卸载 BongoCat");
-                    }
-                    Err(error) => {
-                        let failure = bongocat::failure_from(&error);
-                        s.bongocat_failure = Some(failure);
-                        s.bongocat_details = false;
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn begin_local_bongocat_install(&mut self, cx: &mut Context<Self>) {
-        match choose_installer() {
-            Ok(Some(path)) => self.begin_bongocat_install(cx, Some(path)),
-            Ok(None) => {}
-            Err(error) => {
-                self.error = format!("{error:#}");
-                cx.notify();
-            }
-        }
-    }
-
-    fn bongocat_failure_card(&self, cx: &Context<Self>) -> Div {
-        let Some(failure) = &self.bongocat_failure else {
-            return div();
-        };
-        let danger = cx.theme().danger;
-        let busy = self.bongocat_busy();
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(danger.opacity(0.4))
-            .bg(danger.opacity(0.08))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(14.))
-                    .text_color(danger)
-                    .child(failure.title()),
-            )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(cx.theme().foreground)
-                    .child(failure.message.clone()),
-            )
-            .child(
-                row()
-                    .flex_wrap()
-                    .child(
-                        Button::new("bongocat-failure-retry")
-                            .compact()
-                            .label("重新下载")
-                            .disabled(busy)
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.begin_bongocat_install(cx, None);
-                            })),
-                    )
-                    .child(
-                        Button::new("bongocat-failure-local")
-                            .compact()
-                            .label("本地安装")
-                            .disabled(busy)
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.begin_local_bongocat_install(cx);
-                            })),
-                    )
-                    .child(button(
-                        cx,
-                        "bongocat-failure-toggle",
-                        {
-                            if self.bongocat_details {
-                                "收起详情"
-                            } else {
-                                "查看详情"
-                            }
-                        },
-                        |s| {
-                            s.bongocat_details = !s.bongocat_details;
-                            Ok(())
-                        },
-                    )),
-            );
-        if self.bongocat_details {
-            let mut lines = vec![
-                format!("阶段：{}", failure.stage.label()),
-                format!("错误码：{}", failure.code),
-            ];
-            if let Some(target) = &failure.target {
-                lines.push(format!("目标：{}", target.display()));
-            }
-            if !failure.log.is_empty() {
-                lines.push("日志：".to_owned());
-                lines.extend(failure.log.lines().map(str::to_owned));
-            }
-            let mut details = div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded(px(6.))
-                .bg(cx.theme().background)
-                .border_1()
-                .border_color(cx.theme().border)
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(px(12.))
-                .text_color(cx.theme().muted_foreground);
-            for line in lines {
-                details = details.child(line);
-            }
-            body = body.child(details);
-        }
-        body
-    }
-
-    pub fn bongocat_view(&self, cx: &Context<Self>) -> Div {
-        let enabled = self.draft.modules[&ModuleId::BongoCat];
-        let path = self.bongocat.path.as_deref();
-        let running = self.bongocat.status == BongoCatStatus::Running;
-        let installed = self.bongocat.status != BongoCatStatus::NotAdded || path.is_some();
-        let busy = self.bongocat_busy();
-        let status = bongocat_status_label(enabled, &self.bongocat);
-
-        let mut connection =
-            settings_group(cx).child(settings_row(cx).child("官方桌面版").child(note(status, cx)));
-        if let Some(path) = path {
-            connection = connection.child(
-                note(
-                    path.to_string_lossy()
-                        .trim_start_matches(r"\\?\")
-                        .to_owned(),
-                    cx,
-                )
-                .min_w_0()
-                .px(px(18.))
-                .pb_3()
-                .truncate(),
-            );
-        }
-
-        connection = col().gap_4().child(connection).child(
-            row()
-                .flex_wrap()
-                .when(bongocat_can_open(enabled, path.is_some()), |d| {
-                    d.child(
-                        Button::new("bongocat-open")
-                            .compact()
-                            .label(if running {
-                                "打开 BongoCat 设置"
-                            } else {
-                                "启动 BongoCat"
-                            })
-                            .disabled(busy)
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                if s.bongocat_busy() {
-                                    return;
-                                }
-                                s.error.clear();
-                                if let Err(error) = bongocat::open(&s.draft) {
-                                    s.error = format!("{error:#}");
-                                } else {
-                                    s.refresh_bongocat_status();
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .when(running, |d| {
-                        d.child(button(cx, "bongocat-close", "关闭 BongoCat", |s| {
-                            let closed = bongocat::close(&s.draft)?;
-                            s.refresh_bongocat_status();
-                            if closed {
-                                s.toast("已关闭 BongoCat");
-                            }
-                            Ok(())
-                        }))
-                    })
-                })
-                .child(button(cx, "bongocat-refresh", "刷新状态", |s| {
-                    s.refresh_bongocat_status();
-                    Ok(())
-                }))
-                .child(button(cx, "bongocat-detect", "重新检测", |s| {
-                    let path = bongocat::detect()?;
-                    s.bind_bongocat(path, true)?;
-                    s.bongocat_failure = None;
-                    s.bongocat_details = false;
-                    s.toast("已连接本机 BongoCat");
-                    Ok(())
-                }))
-                .child(button(
-                    cx,
-                    "bongocat-bind",
-                    "选择已安装程序…",
-                    |s| {
-                        if let Some(path) = choose_exe()? {
-                            s.bind_bongocat(bongocat::bind(&path)?, true)?;
-                            s.bongocat_failure = None;
-                            s.bongocat_details = false;
-                            s.toast("已绑定本机 BongoCat");
-                        }
-                        Ok(())
-                    },
-                ))
-                .child(
-                    Button::new("bongocat-download")
-                        .compact()
-                        .label(if self.bongocat_download.is_some() {
-                            "安装中…"
-                        } else if installed {
-                            "修复安装"
-                        } else {
-                            "下载并安装"
-                        })
-                        .disabled(busy)
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.begin_bongocat_install(cx, None);
-                        })),
-                )
-                .child(
-                    Button::new("bongocat-local")
-                        .compact()
-                        .label("本地安装…")
-                        .disabled(busy)
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.begin_local_bongocat_install(cx);
-                        })),
-                )
-                .when(installed, |d| {
-                    d.child(button(cx, "bongocat-open-dir", "打开安装目录", |s| {
-                        bongocat::open_install_dir(&s.draft)
-                    }))
-                    .when(!self.bongocat_confirm_uninstall, |d| {
-                        d.child(danger_btn(cx, "bongocat-uninstall", "卸载", |s| {
-                            s.bongocat_confirm_uninstall = true;
-                            Ok(())
-                        }))
-                    })
-                }),
+    fn pet_number(&mut self, number: PetNumber, win: &mut Window, cx: &mut Context<Self>) -> Div {
+        let PetNumber {
+            label,
+            value,
+            default,
+            range,
+            unit,
+            edit,
+        } = number;
+        let slider = self.slider_with_reset(
+            label,
+            value as f32,
+            (*range.start() as f32, *range.end() as f32, 1.),
+            default as f32,
+            cx,
+            edit,
         );
+        let input = self.number_input(label, value, range, win, cx, move |state, amount| {
+            edit(&mut state.draft, amount as f32);
+        });
+        settings_row(cx)
+            .border_t_1()
+            .child(div().w(px(104.)).child(label))
+            .child(div().flex_1().min_w_0().child(slider))
+            .child(div().w(px(72.)).child(input))
+            .child(div().w(px(30.)).child(unit))
+            .child(
+                button(cx, format!("pet-reset-{label}"), "还原", move |settings| {
+                    edit(&mut settings.draft, default as f32);
+                    settings.controls.inputs.remove(label);
+                    settings.controls.sliders.remove(label);
+                    settings.numbers.remove(label);
+                    Ok(())
+                })
+                .ghost()
+                .disabled(value == default && !self.numbers.contains_key(label))
+                .accessibility_label(format!("还原{label}")),
+            )
+    }
 
-        if self.bongocat_confirm_uninstall {
-            connection = connection.child(
+    fn pet_placement(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
+        const MONITOR: &str = "桌宠显示器";
+        let options = self.draft.pet.clone();
+        let mut monitors = vec![(String::new(), "跟随主屏".to_owned())];
+        let mut group = settings_group(cx);
+        match self.pet_ui.monitors.get_or_insert_with(bongocat::monitors) {
+            Ok(available) => monitors.extend(available.iter().cloned()),
+            Err(error) => group = group.child(note(format!("显示器读取失败 · {error}"), cx)),
+        }
+        let index = monitors
+            .iter()
+            .position(|(id, _)| *id == options.monitor)
+            .unwrap_or_else(|| {
+                monitors.push((options.monitor.clone(), "已断开 · 暂用主屏".into()));
+                monitors.len() - 1
+            });
+        let labels = monitors.iter().map(|(_, name)| name.clone()).collect();
+        let select = self.select(MONITOR, labels, index, win, cx, move |state, choice| {
+            state.draft.pet.monitor.clone_from(&monitors[choice].0);
+        });
+        group = group.child(
+            settings_row(cx).flex_wrap().child("显示器").child(
                 row()
                     .flex_wrap()
+                    .child(div().w(px(180.)).child(select))
                     .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(cx.theme().foreground)
-                            .child("卸载 BongoCat 及其本机安装？"),
+                        button(cx, "pet-refresh-monitor", "刷新", |settings| {
+                            settings.pet_ui.monitors = None;
+                            settings.controls.selects.remove(MONITOR);
+                            Ok(())
+                        })
+                        .ghost(),
                     )
-                    .child(
-                        Button::new("bongocat-uninstall-confirm")
-                            .compact()
-                            .label("确认卸载")
-                            .disabled(busy)
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.begin_bongocat_uninstall(cx);
-                            })),
-                    )
-                    .child(button(cx, "bongocat-uninstall-cancel", "取消", |s| {
-                        s.bongocat_confirm_uninstall = false;
+                    .child(button(cx, "pet-recenter", "回到屏内", |settings| {
+                        if settings.draft.pet.position == PetPosition::Center
+                            && settings.draft.pet.monitor.is_empty()
+                            && settings.status.running.contains(&ModuleId::BongoCat)
+                        {
+                            return settings.pet_command(PetCommand::Recenter);
+                        }
+                        settings.draft.pet.position = PetPosition::Center;
+                        settings.draft.pet.monitor.clear();
+                        settings.controls.selects.remove(MONITOR);
                         Ok(())
                     })),
-            );
+            ),
+        );
+        let mut positions = segment_group(cx).flex_wrap();
+        for (position, label) in [
+            (PetPosition::TopLeft, "左上"),
+            (PetPosition::TopRight, "右上"),
+            (PetPosition::Center, "居中"),
+            (PetPosition::BottomLeft, "左下"),
+            (PetPosition::BottomRight, "右下"),
+            (PetPosition::Free, "自由位置"),
+        ] {
+            positions = positions.child(segment(
+                cx,
+                format!("pet-position-{position:?}"),
+                label,
+                options.position == position,
+                move |settings| {
+                    settings.draft.pet.position = position;
+                    Ok(())
+                },
+            ));
         }
-
-        if let Some(download) = &self.bongocat_download {
-            let progress = &download.progress;
-            let label = bongocat_progress_label(progress);
-            let mut track = div()
-                .h(px(6.))
-                .w(px(280.))
-                .rounded(px(3.))
-                .bg(cx.theme().border);
-            let fraction = progress.fraction();
-            if fraction > 0.0 {
-                track = track.child(
-                    div()
-                        .h(px(6.))
-                        .w(px((280.0 * fraction).max(2.0)))
-                        .rounded(px(3.))
-                        .bg(cx.theme().primary),
-                );
+        group = group.child(
+            settings_row(cx)
+                .border_t_1()
+                .flex_wrap()
+                .child("位置")
+                .child(positions),
+        );
+        if options.position == PetPosition::Free {
+            for number in [
+                PetNumber {
+                    label: "水平位置",
+                    value: options.x_percent.into(),
+                    default: 50,
+                    range: 0..=100,
+                    unit: "%",
+                    edit: |cfg, value| cfg.pet.x_percent = value.round() as u8,
+                },
+                PetNumber {
+                    label: "垂直位置",
+                    value: options.y_percent.into(),
+                    default: 50,
+                    range: 0..=100,
+                    unit: "%",
+                    edit: |cfg, value| cfg.pet.y_percent = value.round() as u8,
+                },
+            ] {
+                group = group.child(self.pet_number(number, win, cx));
             }
-            connection = connection.child(
-                row().flex_wrap().child(note(label, cx)).child(track).child(
-                    Button::new("bongocat-cancel")
-                        .compact()
-                        .label("取消")
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            if let Some(download) = &s.bongocat_download {
-                                download.handle.cancel();
-                            }
-                            cx.notify();
-                        })),
+        }
+        self.anchor_setting(Setting::PetPlacement, section("位置", group), cx)
+    }
+
+    fn pet_display(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
+        let options = &self.draft.pet;
+        let defaults = PetConfig::default();
+        let numbers = [
+            PetNumber {
+                label: "桌宠大小",
+                value: options.scale_percent.into(),
+                default: defaults.scale_percent.into(),
+                range: 25..=400,
+                unit: "%",
+                edit: |cfg, value| cfg.pet.scale_percent = value.round() as u16,
+            },
+            PetNumber {
+                label: "不透明度",
+                value: options.opacity_percent.into(),
+                default: defaults.opacity_percent.into(),
+                range: 1..=100,
+                unit: "%",
+                edit: |cfg, value| cfg.pet.opacity_percent = value.round() as u8,
+            },
+            PetNumber {
+                label: "帧率上限",
+                value: options.maximum_fps.into(),
+                default: defaults.maximum_fps.into(),
+                range: 15..=240,
+                unit: "FPS",
+                edit: |cfg, value| cfg.pet.maximum_fps = value.round() as u16,
+            },
+        ];
+        let mut group = settings_group(cx);
+        for number in numbers {
+            group = group.child(self.pet_number(number, win, cx));
+        }
+        group = group.child(setting_switch(
+            cx,
+            "水平镜像",
+            self.draft.pet.mirror,
+            |pet, on| pet.mirror = on,
+        ));
+        self.anchor_setting(Setting::PetDisplay, section("显示", group), cx)
+    }
+
+    fn pet_input(&self, cx: &Context<Self>) -> Div {
+        let options = &self.draft.pet;
+        let mut group = settings_group(cx);
+        if options.model != PetModel::Gamepad {
+            group = group.child(setting_switch(
+                cx,
+                "键盘响应",
+                options.keyboard,
+                |pet, on| pet.keyboard = on,
+            ));
+        }
+        if matches!(options.model, PetModel::Gamepad | PetModel::Custom) {
+            group = group.child(setting_switch(
+                cx,
+                "手柄响应",
+                options.gamepad,
+                |pet, on| pet.gamepad = on,
+            ));
+        }
+        group = group
+            .child(setting_switch(
+                cx,
+                "显示所有按键",
+                options.show_all_pressed_keys,
+                |pet, on| pet.show_all_pressed_keys = on,
+            ))
+            .child(setting_switch(
+                cx,
+                "跟随指针",
+                options.pointer,
+                |pet, on| pet.pointer = on,
+            ));
+        if options.pointer {
+            group = group
+                .child(setting_switch(
+                    cx,
+                    "反转水平跟随",
+                    options.mirror_pointer_x,
+                    |pet, on| pet.mirror_pointer_x = on,
+                ))
+                .child(setting_switch(
+                    cx,
+                    "反转垂直跟随",
+                    options.mirror_pointer_y,
+                    |pet, on| pet.mirror_pointer_y = on,
+                ));
+        }
+        self.anchor_setting(Setting::PetInput, section("互动", group), cx)
+    }
+
+    fn pet_window(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
+        use PetInteractionKey::*;
+        let options = self.draft.pet.clone();
+        let mut group = settings_group(cx)
+            .child(setting_switch(
+                cx,
+                "窗口置顶",
+                options.always_on_top,
+                |pet, on| pet.always_on_top = on,
+            ))
+            .child(setting_switch(
+                cx,
+                "鼠标穿透",
+                options.click_through,
+                |pet, on| pet.click_through = on,
+            ))
+            .child(setting_switch(
+                cx,
+                "悬停时隐藏",
+                options.hide_on_pointer_hover,
+                |pet, on| pet.hide_on_pointer_hover = on,
+            ));
+        if options.hide_on_pointer_hover {
+            group = group.child(self.pet_number(
+                PetNumber {
+                    label: "悬停延迟",
+                    value: options.hover_delay_seconds,
+                    default: 0,
+                    range: 0..=60,
+                    unit: "秒",
+                    edit: |cfg, value| cfg.pet.hover_delay_seconds = value.round() as u32,
+                },
+                win,
+                cx,
+            ));
+        }
+        let keys = [
+            (None, "关闭"),
+            (LeftShift, "左 Shift"),
+            (RightShift, "右 Shift"),
+            (LeftCtrl, "左 Ctrl"),
+            (RightCtrl, "右 Ctrl"),
+            (LeftAlt, "左 Alt"),
+            (RightAlt, "右 Alt"),
+        ];
+        let labels = keys.iter().map(|(_, label)| (*label).to_string()).collect();
+        let selected = keys
+            .iter()
+            .position(|(key, _)| *key == options.interaction_key)
+            .unwrap_or_default();
+        let select = self.select(
+            "桌宠临时交互键",
+            labels,
+            selected,
+            win,
+            cx,
+            move |state, index| {
+                state.draft.pet.interaction_key = keys[index].0;
+            },
+        );
+        group = group.child(
+            settings_row(cx)
+                .border_t_1()
+                .child("临时交互键")
+                .child(div().w(px(188.)).child(select)),
+        );
+        use crate::gesture::trigger;
+        let modifier = match options.interaction_key {
+            LeftShift | RightShift => trigger::SHIFT,
+            LeftCtrl | RightCtrl => trigger::CTRL,
+            LeftAlt | RightAlt => trigger::ALT,
+            None => 0,
+        };
+        if modifier == trigger::ALT
+            && self.draft.window_enhance.alt_resize
+            && self.draft.needs_listener(ModuleId::WindowEnhance)
+        {
+            group = group.child(note("Alt + 右键会优先缩放窗口，建议改用 Shift 或 Ctrl", cx));
+        } else if modifier != 0
+            && self.draft.needs_listener(ModuleId::MouseGesture)
+            && self.draft.gesture.triggers.iter().any(|binding| {
+                binding.enabled
+                    && binding.button == trigger::Button::Right
+                    && binding.modifiers == modifier
+            })
+        {
+            group = group.child(note("此键配合右键已用于鼠标手势，建议更换临时交互键", cx));
+        }
+        let fullscreen = &self.draft.fullscreen_pause;
+        group = group
+            .child(
+                settings_row(cx).border_t_1().child("全屏时隐藏桌宠").child(
+                    toggle(
+                        cx,
+                        "pet-fullscreen",
+                        fullscreen.hide_bongocat,
+                        |settings, on| settings.draft.fullscreen_pause.hide_bongocat = on,
+                    )
+                    .disabled(!fullscreen.enabled),
                 ),
-            );
-        } else if self.bongocat_busy {
-            connection = connection.child(note("正在卸载…", cx));
+            )
+            .child(setting_switch(
+                cx,
+                "空闲时隐藏",
+                options.hide_on_idle,
+                |pet, on| pet.hide_on_idle = on,
+            ));
+        if options.hide_on_idle {
+            group = group.child(self.pet_number(
+                PetNumber {
+                    label: "空闲时间",
+                    value: options.hide_on_idle_delay_seconds,
+                    default: PetConfig::default().hide_on_idle_delay_seconds,
+                    range: 0..=600,
+                    unit: "秒",
+                    edit: |cfg, value| cfg.pet.hide_on_idle_delay_seconds = value.round() as u32,
+                },
+                win,
+                cx,
+            ));
         }
-
-        if self.bongocat_failure.is_some() {
-            connection = connection.child(self.bongocat_failure_card(cx));
-        }
-        connection
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        BongoCatSnapshot, BongoCatStatus, bongocat_can_open, bongocat_progress_label,
-        bongocat_status_label,
-    };
-    use crate::bongocat::{Progress, Stage};
-    use std::path::PathBuf;
-
-    #[::core::prelude::v1::test]
-    fn disabled_binding_remains_visible_but_cannot_be_opened() {
-        let snapshot = BongoCatSnapshot {
-            status: BongoCatStatus::Running,
-            path: Some(PathBuf::from(r"C:\BongoCat\bongocat-app.exe")),
-            error: None,
-        };
-        assert_eq!(bongocat_status_label(false, &snapshot), "已停用 · 运行中");
-        assert!(!bongocat_can_open(false, true));
-        assert!(!bongocat_can_open(true, false));
-        assert!(bongocat_can_open(true, true));
+        self.anchor_setting(Setting::PetWindow, section("窗口", group), cx)
     }
 
-    #[::core::prelude::v1::test]
-    fn status_and_progress_labels_show_real_state() {
-        let mut snapshot = BongoCatSnapshot::default();
-        assert_eq!(bongocat_status_label(true, &snapshot), "未安装");
-        snapshot.status = BongoCatStatus::Bound;
-        assert_eq!(bongocat_status_label(true, &snapshot), "已绑定");
-        snapshot.status = BongoCatStatus::NeedsRepair;
-        snapshot.error = Some("旧错误".into());
-        assert_eq!(bongocat_status_label(true, &snapshot), "需要修复");
-        let downloading = Progress {
-            stage: Stage::Downloading,
-            received: 5 * 1024 * 1024,
-            total: 10 * 1024 * 1024,
-            speed_bps: 2 * 1024 * 1024,
-            route_label: "GH-Proxy 主线".into(),
-        };
-        let label = bongocat_progress_label(&downloading);
-        assert!(label.contains("50%"), "{label}");
-        assert!(label.contains("5.0 MB / 10.0 MB"), "{label}");
-        assert!(label.contains("2.0 MB/s"), "{label}");
-        assert!(label.contains("GH-Proxy 主线"), "{label}");
-        let verifying = Progress {
-            stage: Stage::Verifying,
-            ..Progress::default()
-        };
-        assert_eq!(bongocat_progress_label(&verifying), "校验安装包…");
+    fn pet_behaviors(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
+        let options = self.draft.pet.clone();
+        let key = (options.model, options.custom_model.clone());
+        if self.pet_ui.model.as_ref() != Some(&key) {
+            self.pet_ui.model = Some(key.clone());
+            self.pet_ui.loading = None;
+            self.pet_ui.behaviors = None;
+            if options.model == PetModel::Custom {
+                let current = options.clone();
+                self.pet_ui.loading = Some(cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_spawn(async move { bongocat::behaviors(&current) })
+                        .await;
+                    let _ = this.update(cx, |settings, cx| {
+                        if settings.pet_ui.model.as_ref() == Some(&key) {
+                            settings.pet_ui.behaviors = Some(result);
+                            settings.pet_ui.loading = None;
+                            cx.notify();
+                        }
+                    });
+                }));
+            } else {
+                self.pet_ui.behaviors = Some(bongocat::behaviors(&options));
+            }
+        }
+        let mut group = settings_group(cx);
+        let running = self.status.running.contains(&ModuleId::BongoCat);
+        match &self.pet_ui.behaviors {
+            Some(Ok((expressions, motions))) => {
+                for (label, commands) in [
+                    (
+                        "表情",
+                        expressions
+                            .iter()
+                            .map(|name| (name.clone(), PetCommand::Expression(name.clone())))
+                            .collect::<Vec<_>>(),
+                    ),
+                    (
+                        "动作",
+                        motions
+                            .iter()
+                            .map(|(group, index)| {
+                                (
+                                    format!("{group} · {}", index + 1),
+                                    PetCommand::Motion {
+                                        group: group.clone(),
+                                        index: *index,
+                                    },
+                                )
+                            })
+                            .collect(),
+                    ),
+                ] {
+                    if commands.is_empty() {
+                        continue;
+                    }
+                    let mut buttons = row().flex_wrap().min_w_0();
+                    for (index, (name, command)) in commands.into_iter().enumerate() {
+                        buttons = buttons.child(
+                            button(
+                                cx,
+                                format!("pet-play-{label}-{index}"),
+                                name.clone(),
+                                move |state| state.pet_command(command.clone()),
+                            )
+                            .disabled(!running)
+                            .accessibility_label(format!("试播{label} {name}")),
+                        );
+                    }
+                    group = group.child(
+                        settings_row(cx)
+                            .border_t_1()
+                            .flex_wrap()
+                            .child(label)
+                            .child(buttons),
+                    );
+                }
+            }
+            Some(Err(error)) => {
+                group = group.child(
+                    settings_row(cx)
+                        .child(note(format!("读取模型失败 · {error:#}"), cx))
+                        .child(button(cx, "pet-reload-model", "重新读取", |state| {
+                            state.pet_ui.model = None;
+                            Ok(())
+                        })),
+                )
+            }
+            None => group = group.child(note("正在读取模型…", cx)),
+        }
+        let mut choices = segment_group(cx).flex_wrap();
+        for (mode, label) in [
+            (PetRandomBehavior::Off, "关闭"),
+            (PetRandomBehavior::Expressions, "表情"),
+            (PetRandomBehavior::Motions, "动作"),
+            (PetRandomBehavior::Both, "表情和动作"),
+        ] {
+            choices = choices.child(segment(
+                cx,
+                format!("pet-random-{mode:?}"),
+                label,
+                mode == options.random_behavior,
+                move |state| {
+                    state.draft.pet.random_behavior = mode;
+                    Ok(())
+                },
+            ));
+        }
+        group = group.child(
+            settings_row(cx)
+                .border_t_1()
+                .flex_wrap()
+                .child("随机表现")
+                .child(choices),
+        );
+        if options.random_behavior != PetRandomBehavior::Off {
+            group = group.child(self.pet_number(
+                PetNumber {
+                    label: "随机间隔",
+                    value: options.random_interval_seconds,
+                    default: PetConfig::default().random_interval_seconds,
+                    range: 1..=3600,
+                    unit: "秒",
+                    edit: |cfg, value| cfg.pet.random_interval_seconds = value.round() as u32,
+                },
+                win,
+                cx,
+            ));
+        }
+        group = group.child(setting_switch(
+            cx,
+            "动作音效",
+            options.motion_sound,
+            |pet, on| pet.motion_sound = on,
+        ));
+        self.anchor_setting(Setting::PetBehaviors, section("表情与动作", group), cx)
+    }
+
+    pub fn bongocat_view(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
+        let mut page = col().gap_5().pb_8();
+        if self.draft.modules[&ModuleId::BongoCat] {
+            let message = if !self.status.online {
+                Some("请在左下角启动常驻核心")
+            } else if !self.status.supports_changes {
+                Some("请从托盘退出旧版常驻核心，再启动新版 MouseInc-X")
+            } else if let Some(error) = &self.status.pet_error {
+                Some(error.as_str())
+            } else if self.status.running.contains(&ModuleId::BongoCat) {
+                None
+            } else {
+                Some(self.status.pause_label().unwrap_or("桌宠启动中…"))
+            };
+            if let Some(message) = message {
+                let mut status = row().child(note(message.to_owned(), cx).flex_1().min_w_0());
+                if self.status.pet_error.is_some() {
+                    status = status.child(button(cx, "retry-pet", "重试", |state| {
+                        state.pet_ui.model = None;
+                        state.pet_command(PetCommand::Retry)
+                    }));
+                }
+                page = page.child(status);
+            }
+        }
+        page.child(self.pet_models(cx))
+            .child(self.pet_presets(win, cx))
+            .child(self.pet_display(win, cx))
+            .child(self.pet_placement(win, cx))
+            .child(self.pet_input(cx))
+            .child(self.pet_window(win, cx))
+            .child(self.pet_behaviors(win, cx))
     }
 }

@@ -1,3 +1,29 @@
+use crate::config::FullscreenPauseConfig;
+use std::cell::RefCell;
+use windows::Win32::Foundation::HWND;
+
+struct FullscreenRule {
+    resumed: Option<isize>,
+    excluded: Vec<String>,
+}
+
+thread_local! {
+    static INPUT_RULE: RefCell<Option<FullscreenRule>> = const { RefCell::new(None) };
+}
+
+fn blocks_input(window: isize, check: impl FnOnce(&[String]) -> bool) -> bool {
+    INPUT_RULE.with_borrow(|rule| {
+        rule.as_ref()
+            .is_some_and(|rule| rule.resumed != Some(window) && check(&rule.excluded))
+    })
+}
+
+pub fn fullscreen_blocks_input(window: HWND) -> bool {
+    blocks_input(window.0 as isize, |excluded| {
+        super::context::fullscreen_matches(window, excluded)
+    })
+}
+
 /// 全局暂停状态机：独立记录手动暂停、全屏自动暂停与桌面练习原因。
 /// 只有全部生效的暂停原因解除后，交互模块才会恢复运行。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -12,6 +38,17 @@ pub struct PauseState {
 }
 
 impl PauseState {
+    pub fn resumed_window(&self) -> Option<isize> {
+        self.fullscreen_override_hwnd
+    }
+
+    pub fn sync_input_rule(&self, config: &FullscreenPauseConfig) {
+        INPUT_RULE.set(config.enabled.then(|| FullscreenRule {
+            resumed: self.fullscreen_override_hwnd,
+            excluded: config.excluded_apps.clone(),
+        }));
+    }
+
     /// 任意暂停原因生效时，交互类模块（手势、边缘滚轮、触发角、圆盘、拖拽暂存、划词、键帽等）暂停。
     pub fn interactive_paused(&self) -> bool {
         self.manual || self.fullscreen || self.fullscreen_latched || self.practice_owner.is_some()
@@ -109,6 +146,26 @@ impl PauseState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_input_paths_honor_resume_until_window_changes_or_leaves_fullscreen() {
+        let mut state = PauseState::default();
+        let mut config = FullscreenPauseConfig {
+            excluded_apps: vec!["ignored.exe".into()],
+            ..Default::default()
+        };
+        state.update_fullscreen(true, true, 100, true);
+        state.set_manual(false, Some(100));
+        state.sync_input_rule(&config);
+        assert!(!blocks_input(100, |_| panic!()));
+        assert!(blocks_input(200, |apps| apps == ["ignored.exe"]));
+        assert!(!state.update_fullscreen(true, true, 100, false));
+        state.sync_input_rule(&config);
+        assert!(blocks_input(100, |_| true));
+        config.enabled = false;
+        state.sync_input_rule(&config);
+        assert!(!blocks_input(200, |_| panic!()));
+    }
 
     #[test]
     fn manual_pause_survives_fullscreen_enter_and_exit() {

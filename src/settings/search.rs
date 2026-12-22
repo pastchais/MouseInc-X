@@ -200,8 +200,22 @@ pub struct Position {
     pub page: usize,
     pub slot: usize,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setting {
+    Volume,
+    PetInstall,
+    PetModels,
+    PetPresets,
+    PetPlacement,
+    PetDisplay,
+    PetInput,
+    PetWindow,
+    PetBehaviors,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
+    Setting(Setting),
     Page(usize),
     Manage,
     Radial(Position),
@@ -224,6 +238,9 @@ impl Target {
     pub fn view(&self) -> usize {
         match self {
             Self::Page(view) => *view,
+            Self::Setting(Setting::Volume) => 5,
+            Self::Setting(Setting::PetInstall) => 9,
+            Self::Setting(_) => BONGOCAT,
             Self::Manage => 0,
             Self::Radial(_) | Self::RadialOptions | Self::NewProfile => 1,
             Self::PointerAdvanced => 2,
@@ -305,6 +322,7 @@ impl Index {
     }
 
     pub fn new(cfg: &Config) -> Self {
+        use self::Setting as Field;
         use Target::*;
         let mut index = Self::default();
         let grouped = NAV_GROUPS
@@ -319,12 +337,14 @@ impl Index {
                         "关于 更新 软件更新 版本 优化线路 代理 回滚 回退 日志 诊断 诊断包 GitHub 发布记录"
                     }
                     2 => "PointerLocator 鼠标放大",
-                    4 => "MouseGesture 手势包 预设",
-                    3 => "应用方案 复制 共享",
+                    4 => "MouseGesture 手势包 预设 相似轨迹 重复绑定 手势冲突",
+                    3 => "应用方案 复制 共享 自动场景 应用规则诊断 生效来源",
                     6 => "外观与配置 保存前检查 冲突 场景 工作 游戏 录屏 模块导入导出 分享 强调色",
-                    BONGOCAT => "外部桌宠 官方桌面版 Live2D 下载 绑定 检测",
+                    BONGOCAT => {
+                        "桌宠 Live2D 模型 键鼠 键盘 手柄 大小 位置 不透明度 帧率 置顶 鼠标穿透 跟随指针 镜像 空闲隐藏 全屏时隐藏桌宠"
+                    }
                     9 => "已安装",
-                    SUPER_DRAG => "拖拽暂存 超级拖拽 拖动 文字 链接 文件 搜索",
+                    SUPER_DRAG => "拖拽暂存 超级拖拽 拖动 文字 链接 文件 搜索 多选 锁定",
                     SELECTION_BAR => "选中 复制 搜索",
                     PRESENTATION => {
                         "LiveEcho 演示快捷键 组合键 手势 鼠标 屏幕显示 键帽 试按 字体 颜色 停留时间"
@@ -337,6 +357,57 @@ impl Index {
             }
         }
         index.shortcuts = index.entries.len();
+        if cfg.installed(ModuleId::WheelEdge) {
+            index.add("音量反馈", Setting(Field::Volume),
+                "试听 音量调节提示音 音量提示音 音效 每格音量 步长 显示方式 系统原生 紧凑浮层 变化提示音 泡泡 清脆 系统默认 自定义提示音 WAV 静音时播放提示音 解除静音时提示 冷启动前导 声音 首声");
+        }
+        if cfg.installed(ModuleId::BongoCat) {
+            for (field, title, keywords) in [
+                (
+                    Field::PetModels,
+                    "桌宠模型",
+                    "添加模型 导入本地模型 重新定位 模型目录 Live2D model3 键鼠 键盘 手柄",
+                ),
+                (
+                    Field::PetPresets,
+                    "桌宠预设",
+                    "保存预设 切换预设 复制预设 重命名 场景",
+                ),
+                (
+                    Field::PetPlacement,
+                    "桌宠位置",
+                    "显示器 自由位置 记住拖动位置 回到屏内 水平位置 垂直位置",
+                ),
+                (
+                    Field::PetDisplay,
+                    "桌宠显示",
+                    "大小 缩放 不透明度 帧率上限 水平镜像",
+                ),
+                (
+                    Field::PetInput,
+                    "桌宠互动",
+                    "跟随指针 反转水平跟随 反转垂直跟随 键盘响应 手柄响应 显示所有按键",
+                ),
+                (
+                    Field::PetWindow,
+                    "桌宠窗口",
+                    "窗口置顶 鼠标穿透 临时交互键 悬停时隐藏 悬停延迟 空闲时隐藏 空闲时间 全屏时隐藏桌宠",
+                ),
+                (
+                    Field::PetBehaviors,
+                    "表情与动作",
+                    "随机表现 随机间隔 试播 表情 动作音效",
+                ),
+            ] {
+                index.add(title, Setting(field), keywords);
+            }
+        } else {
+            index.add(
+                "添加桌宠",
+                Setting(Field::PetInstall),
+                "BongoCat Live2D 桌宠",
+            );
+        }
         index.add("管理模块", Manage, "添加 移除 启用 停用");
         index.add(
             "按应用设置开关",
@@ -458,13 +529,13 @@ impl Index {
                 continue;
             }
             let keywords = match id {
-                ModuleId::Hotkeys => "自定义快捷键 组合键",
+                ModuleId::Hotkeys => "自定义快捷键 组合键 侧键 X1 X2 单击 双击 长按",
                 ModuleId::WheelEdge => {
-                    "滚动 滚轮中键 音量 试听 静音 显示方式 系统原生 紧凑浮层 变化提示音 泡泡 清脆 系统默认 自定义提示音 WAV 静音时播放提示音 前台应用音量 显示器亮度 DDC/CI 任务栏切换窗口"
+                    "多屏 显示器 滚动 滚轮中键 音量 前台应用音量 显示器亮度 DDC/CI 任务栏切换窗口 试听 静音 显示方式 系统原生 紧凑浮层 变化提示音 泡泡 清脆 系统默认 自定义提示音 WAV 静音时播放提示音"
                 }
-                ModuleId::HotCorner => "停留时间 dwell",
+                ModuleId::HotCorner => "多屏 显示器 停留时间 dwell",
                 ModuleId::WindowEnhance => {
-                    "Alt拖动窗口 Alt调整大小 滚轮穿透 自然滚动 窗口吸附 分屏 分区"
+                    "Alt拖动窗口 Alt调整大小 滚轮穿透 自然滚动 窗口吸附 多屏 显示器 分屏 分区"
                 }
                 ModuleId::ClipboardTools => "动态子盘 隐私排除 清空历史",
                 _ => unreachable!(),
@@ -477,8 +548,10 @@ impl Index {
         }
         if cfg.installed(ModuleId::Hotkeys) {
             for (item, rule) in cfg.hotkeys.rules.iter().enumerate() {
+                let trigger = crate::hotkeys::SideShortcut::parse(&rule.keys)
+                    .map_or(rule.keys.as_str(), |key| key.label());
                 index.add(
-                    format!("{} · {}", rule.name, rule.keys),
+                    format!("{} · {trigger}", rule.name),
                     Enhancement { tab: 0, item },
                     "全局热键 快捷键",
                 );
@@ -554,14 +627,20 @@ impl Index {
         }
         let words: Vec<_> = query.split_whitespace().collect();
         let mut starts = Vec::new();
+        let mut controls = Vec::new();
         let mut rest = Vec::new();
         for (i, hit) in self.entries.iter().enumerate() {
             if hit.keywords.starts_with(&query) {
                 starts.push(i);
             } else if words.iter().all(|word| hit.keywords.contains(word)) {
-                rest.push(i);
+                if matches!(hit.target, Target::Setting(_)) {
+                    controls.push(i);
+                } else {
+                    rest.push(i);
+                }
             }
         }
+        starts.extend(controls);
         starts.extend(rest);
         starts
     }
@@ -639,9 +718,35 @@ fn uninstalled_features_leave_no_search_targets() {
     cfg.set_installed(ModuleId::LiveEcho, true).unwrap();
     assert_eq!(search(&cfg, "回显")[0].target, Target::Page(PRESENTATION));
     assert!(search(&cfg, "操作历史").is_empty());
-    assert!(search(&cfg, "BongoCat").is_empty());
+    assert_eq!(
+        search(&cfg, "BongoCat")[0].target,
+        Target::Setting(Setting::PetInstall)
+    );
     cfg.set_installed(ModuleId::BongoCat, true).unwrap();
     assert_eq!(search(&cfg, "BongoCat")[0].target, Target::Page(BONGOCAT));
+}
+
+#[test]
+fn settings_search_targets_the_matching_group() {
+    let mut cfg = Config::default();
+    cfg.set_installed(ModuleId::BongoCat, true).unwrap();
+    for (query, expected) in [
+        ("音量反馈", Setting::Volume),
+        ("试听", Setting::Volume),
+        ("泡泡", Setting::Volume),
+        ("静音时播放提示音", Setting::Volume),
+        ("冷启动前导", Setting::Volume),
+        ("悬停时隐藏", Setting::PetWindow),
+        ("显示所有按键", Setting::PetInput),
+        ("临时交互键", Setting::PetWindow),
+        ("桌宠 预设", Setting::PetPresets),
+    ] {
+        assert_eq!(
+            search(&cfg, query)[0].target,
+            Target::Setting(expected),
+            "{query}"
+        );
+    }
 }
 #[test]
 fn extension_nav_tracks_installed_modules() {

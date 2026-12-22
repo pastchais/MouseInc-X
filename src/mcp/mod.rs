@@ -87,25 +87,68 @@ pub fn export_skill_file(cfg_path: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
-fn load_live_config(cfg_path: &Path) -> Result<(Config, bool)> {
-    if let Ok(mut client) = Client::connect(cfg_path)
-        && let Ok(Reply::Config(cfg)) = client.request(Request::GetConfig)
-    {
-        return Ok((*cfg, true));
+fn connect_core(cfg_path: &Path) -> Result<Option<Client>> {
+    match Client::connect(cfg_path) {
+        Ok(client) => Ok(Some(client)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error).context("连接常驻核心失败"),
     }
-    Ok((config::load(cfg_path)?, false))
 }
 
-fn persist_config(cfg_path: &Path, cfg: Config) -> Result<bool> {
-    config::validate(&cfg)?;
-    if let Ok(mut client) = Client::connect(cfg_path) {
-        match client.request(Request::SaveConfig(Box::new(cfg.clone())))? {
-            Reply::Ok => return Ok(true),
-            Reply::Error(msg) => bail!("常驻核心拒绝保存配置: {msg}"),
-            _ => {}
-        }
+fn load_live_config(cfg_path: &Path) -> Result<(Config, bool)> {
+    let Some(mut client) = connect_core(cfg_path)? else {
+        return Ok((config::load(cfg_path)?, false));
+    };
+    let request = match client.request(Request::GetStatus)? {
+        Reply::Status {
+            supports_changes: true,
+            ..
+        } => Request::GetSavedConfig,
+        Reply::Status {
+            preview_active: false,
+            ..
+        } => Request::GetConfig,
+        Reply::Status { .. } => bail!("请先保存或取消旧版设置中心预览"),
+        Reply::Error(reason) => bail!("读取常驻状态失败 · {reason}"),
+        _ => bail!("常驻核心状态响应异常"),
+    };
+    match client.request(request)? {
+        Reply::Config(cfg) => Ok((*cfg, true)),
+        Reply::Error(reason) => bail!("读取已保存配置失败 · {reason}"),
+        _ => bail!("常驻核心配置响应异常"),
     }
-    config::save(cfg_path, &cfg)?;
+}
+
+fn persist_config(cfg_path: &Path, base: &Config, cfg: &mut Config) -> Result<bool> {
+    config::validate(cfg)?;
+    if let Some(mut client) = connect_core(cfg_path)? {
+        let request = match client.request(Request::GetStatus)? {
+            Reply::Status {
+                supports_changes: true,
+                ..
+            } => Request::SaveChanges {
+                base: Box::new(base.clone()),
+                edited: Box::new(cfg.clone()),
+            },
+            Reply::Status { .. } => Request::SaveConfig(Box::new(cfg.clone())),
+            Reply::Error(msg) => bail!("无法读取常驻状态 · {msg}"),
+            _ => bail!("常驻核心状态响应异常"),
+        };
+        match client.request(request)? {
+            Reply::Config(saved) => *cfg = *saved,
+            Reply::Ok => (),
+            Reply::Error(msg) => bail!("常驻核心拒绝保存配置: {msg}"),
+            _ => bail!("常驻核心保存响应异常"),
+        }
+        return Ok(true);
+    }
+    *cfg = config::save_changes(cfg_path, base, cfg)?;
     Ok(false)
 }
 
@@ -322,6 +365,7 @@ fn gesture_rules<'a>(cfg: &'a mut Config, args: &Value) -> Result<&'a mut Vec<Ge
 
 fn call_tool(cfg_path: &Path, name: &str, args: &Value) -> Result<Value> {
     let (mut cfg, online) = load_live_config(cfg_path)?;
+    let base = cfg.clone();
     ensure!(
         cfg.agent.mcp_enabled,
         "MouseInc-X 已在设置中关闭 Agent MCP 接入（请在设置中心「Agent 接入」重新开启）"
@@ -387,7 +431,7 @@ fn call_tool(cfg_path: &Path, name: &str, args: &Value) -> Result<Value> {
             let module = parse_module(args["module"].as_str().context("缺少 module")?)?;
             let enabled = args["enabled"].as_bool().context("缺少 enabled")?;
             cfg.set_enabled(module, enabled)?;
-            let applied_live = persist_config(cfg_path, cfg)?;
+            let applied_live = persist_config(cfg_path, &base, &mut cfg)?;
             Ok(json!({
                 "ok": true,
                 "module": format!("{module:?}"),
@@ -416,7 +460,7 @@ fn call_tool(cfg_path: &Path, name: &str, args: &Value) -> Result<Value> {
             if let Some(sync) = args.get("sync_overlays").and_then(Value::as_bool) {
                 cfg.theme.sync_overlays = sync;
             }
-            let applied_live = persist_config(cfg_path, cfg.clone())?;
+            let applied_live = persist_config(cfg_path, &base, &mut cfg)?;
             Ok(json!({ "ok": true, "theme": cfg.theme, "applied_live": applied_live }))
         }
         "mouseinc_set_pointer_sensitivity" => {
@@ -447,7 +491,7 @@ fn call_tool(cfg_path: &Path, name: &str, args: &Value) -> Result<Value> {
             if let Some(v) = args.get("shake_amplitude_ratio").and_then(Value::as_f64) {
                 cfg.pointer.shake_amplitude_ratio = v;
             }
-            let applied_live = persist_config(cfg_path, cfg.clone())?;
+            let applied_live = persist_config(cfg_path, &base, &mut cfg)?;
             Ok(json!({ "ok": true, "pointer": cfg.pointer, "applied_live": applied_live }))
         }
         "mouseinc_list_radial" => Ok(json!({
@@ -470,7 +514,7 @@ fn call_tool(cfg_path: &Path, name: &str, args: &Value) -> Result<Value> {
             let action: Action = serde_json::from_value(args["action"].clone())
                 .context("action JSON 格式不符合 MouseInc-X Action 结构")?;
             cfg.radial.pages[page_idx].items[slot_idx] = RadialItem::Action { label, action };
-            let applied_live = persist_config(cfg_path, cfg)?;
+            let applied_live = persist_config(cfg_path, &base, &mut cfg)?;
             Ok(json!({ "ok": true, "applied_live": applied_live }))
         }
         "mouseinc_list_gestures" => Ok(json!({
@@ -521,7 +565,7 @@ fn call_tool(cfg_path: &Path, name: &str, args: &Value) -> Result<Value> {
                     rules.push(rule);
                 }
             }
-            let applied_live = persist_config(cfg_path, cfg)?;
+            let applied_live = persist_config(cfg_path, &base, &mut cfg)?;
             Ok(json!({ "ok": true, "sign": sign, "applied_live": applied_live }))
         }
         "mouseinc_export_gesture_gif" => {

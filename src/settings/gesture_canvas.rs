@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::{Action, GestureConfig};
 use crate::gesture::{edit, recognizer, resolver};
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 
 const CANVAS_W: f32 = 304.0;
 const CANVAS_H: f32 = 196.0;
@@ -19,6 +19,7 @@ pub(super) fn accepts_sample(count: usize, distance_px: f32, start_dp: u32, scal
 #[derive(Default)]
 pub(super) struct Trial {
     candidates: Vec<recognizer::MatchCandidate>,
+    selected: usize,
     threshold: f32,
     too_short: bool,
 }
@@ -81,6 +82,7 @@ impl Trial {
         };
         Self {
             candidates: recognizer::recognize(stroke, &cfg.templates),
+            selected: 0,
             threshold: recognizer::threshold(cfg.sensitive),
             too_short: false,
         }
@@ -88,8 +90,22 @@ impl Trial {
 
     pub(super) fn matched(&self) -> Option<&recognizer::MatchCandidate> {
         self.candidates
-            .first()
+            .get(self.selected)
             .filter(|c| c.score >= self.threshold)
+    }
+
+    pub(super) fn select_binding<'a>(
+        &mut self,
+        rules: &'a BTreeMap<String, resolver::ResolvedRule>,
+    ) -> Option<&'a resolver::ResolvedRule> {
+        self.selected = self
+            .candidates
+            .iter()
+            .take_while(|candidate| candidate.score >= self.threshold)
+            .position(|candidate| resolver::has_bound_rule(rules, &candidate.sign))
+            .unwrap_or(0);
+        self.matched()
+            .and_then(|candidate| resolver::get_rule(rules, &candidate.sign))
     }
 }
 
@@ -112,7 +128,7 @@ fn binding_actions(actions: &[Action]) -> String {
 
 fn validate_trial_hit(cfg: &Config, app: &str, expected: &resolver::ResolvedRule) -> Result<()> {
     let rules = resolver::resolve(cfg, Some(app));
-    let current = rules.get(&expected.rule.sign);
+    let current = resolver::get_rule(&rules, &expected.rule.sign);
     ensure!(current == Some(expected), "规则已变更，请重新确认试画结果");
     Ok(())
 }
@@ -293,9 +309,9 @@ impl Settings {
         let mut panel = col().gap_1();
         let summary = trial.summary(cfg, app, resolved);
         if self.dirty() && !self.gesture_points.is_empty() {
-            let saved = Trial::evaluate(&self.saved.gesture, &self.gesture_points);
+            let mut saved = Trial::evaluate(&self.saved.gesture, &self.gesture_points);
             let rules = resolver::resolve(&self.saved, Some(app));
-            let old = saved.matched().and_then(|hit| rules.get(&hit.sign));
+            let old = saved.select_binding(&rules);
             panel = panel
                 .child(heading(format!("保存后预计 · {summary}")))
                 .child(note(
@@ -539,18 +555,14 @@ impl Settings {
                     cx,
                 ));
         } else {
-            let reason = if let Some(rule) = existing {
-                if rule.valid {
-                    "规则标识大小写与模板不符，请重新绑定"
-                } else {
-                    "此规则已停用，编辑后可重新启用"
-                }
+            let reason = if existing.is_some_and(|rule| !rule.valid) {
+                "此规则已停用，编辑后可重新启用"
             } else if scope > 0
                 && gesture.app_groups[scope - 1].ignore_global
                 && gesture
                     .global_rules
                     .iter()
-                    .any(|r| r.valid && r.sign == hit.sign)
+                    .any(|rule| rule.valid && rule.sign.eq_ignore_ascii_case(&hit.sign))
             {
                 "本组忽略全局规则，可单独绑定动作"
             } else {
@@ -748,9 +760,9 @@ impl Settings {
             let target = current
                 .as_ref()
                 .or_else(|| trial.matched().map(|m| &m.sign));
-            if target.is_some()
-                && let Some(similar) = trial.candidates.iter().find(|c| Some(&c.sign) != target)
-                && similar.score >= 0.85
+            if let Some(target) = target
+                && let Some(similar) =
+                    edit::similar_template(target, &trial.candidates, trial.threshold)
             {
                 panel = panel.child(note(
                     format!(
@@ -841,6 +853,35 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{GestureConfig, Trial, accepts_sample, add_trial_stroke, edit, validate_trial_hit};
+
+    #[test]
+    fn trial_prefers_the_best_bound_template_and_resets_between_apps() {
+        use crate::config::{Config, GestureTemplate};
+        use crate::gesture::resolver;
+        let mut cfg = Config::default();
+        let points = [[150., 20.], [5., 20.]];
+        cfg.gesture.templates.insert(
+            0,
+            GestureTemplate {
+                sign: "未绑定".into(),
+                points: vec![[100., 0.], [0., 0.]],
+            },
+        );
+        let left = cfg
+            .gesture
+            .global_rules
+            .iter_mut()
+            .find(|rule| rule.sign == "LEFT")
+            .unwrap();
+        left.sign = "left".into();
+        let rules = resolver::resolve_scope(&cfg, 0);
+        let mut trial = Trial::evaluate(&cfg.gesture, &points);
+        assert_eq!(trial.matched().unwrap().sign, "未绑定");
+        assert_eq!(trial.select_binding(&rules).unwrap().rule.sign, "left");
+        assert_eq!(trial.matched().unwrap().sign, "LEFT");
+        assert!(trial.select_binding(&Default::default()).is_none());
+        assert_eq!(trial.matched().unwrap().sign, "未绑定");
+    }
 
     #[test]
     fn same_stroke_follows_runtime_and_leaves_config_untouched() {

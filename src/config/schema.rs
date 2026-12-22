@@ -28,6 +28,8 @@ pub struct Config {
     pub hot_corner: HotCornerConfig,
     #[serde(default)]
     pub window_enhance: WindowEnhanceConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub displays: BTreeMap<String, DisplayOverrides>,
     #[serde(default)]
     pub clipboard: ClipboardConfig,
     #[serde(default)]
@@ -43,8 +45,10 @@ pub struct Config {
     pub scenarios: BTreeMap<String, BTreeMap<ModuleId, bool>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tray_pins: Vec<TrayPin>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bongocat: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "PetConfig::is_default")]
+    pub pet: PetConfig,
+    #[serde(default, skip_serializing_if = "super::PetLibrary::is_default")]
+    pub pet_library: super::PetLibrary,
     #[serde(default)]
     pub theme: ThemeConfig,
     #[serde(default)]
@@ -77,12 +81,181 @@ fn read_modules<'de, D: serde::Deserializer<'de>>(
 pub const MAX_EXTENSIONS: usize = 256;
 pub const MAX_TRAY_PINS: usize = 2;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PetModel {
+    #[default]
+    Standard,
+    Keyboard,
+    Gamepad,
+    Custom,
+}
+
+impl PetModel {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Keyboard => "keyboard",
+            Self::Gamepad => "gamepad",
+            Self::Custom => "custom",
+        }
+    }
+
+    #[cfg(any(feature = "settings-ui", test))]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "键鼠",
+            Self::Keyboard => "键盘",
+            Self::Gamepad => "手柄",
+            Self::Custom => "本地模型",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PetPosition {
+    TopLeft,
+    TopRight,
+    Center,
+    BottomLeft,
+    #[default]
+    BottomRight,
+    Free,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PetInteractionKey {
+    #[default]
+    None,
+    LeftShift,
+    RightShift,
+    LeftCtrl,
+    RightCtrl,
+    LeftAlt,
+    RightAlt,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PetRandomBehavior {
+    #[default]
+    Off,
+    Expressions,
+    Motions,
+    Both,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PetConfig {
+    pub model: PetModel,
+    pub custom_model: String,
+    pub position: PetPosition,
+    pub monitor: String,
+    pub x_percent: u8,
+    pub y_percent: u8,
+    pub scale_percent: u16,
+    pub opacity_percent: u8,
+    pub maximum_fps: u16,
+    pub always_on_top: bool,
+    pub click_through: bool,
+    pub interaction_key: PetInteractionKey,
+    pub hide_on_pointer_hover: bool,
+    pub hover_delay_seconds: u32,
+    pub hide_on_idle: bool,
+    pub hide_on_idle_delay_seconds: u32,
+    pub mirror: bool,
+    pub mirror_pointer_x: bool,
+    pub mirror_pointer_y: bool,
+    pub keyboard: bool,
+    pub gamepad: bool,
+    pub pointer: bool,
+    pub show_all_pressed_keys: bool,
+    pub random_behavior: PetRandomBehavior,
+    pub random_interval_seconds: u32,
+    pub motion_sound: bool,
+}
+
+impl PetConfig {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (self.custom_model.is_empty() && self.model != PetModel::Custom)
+                || (self.model == PetModel::Custom
+                    && std::path::Path::new(&self.custom_model).is_absolute()
+                    && !self.custom_model.contains('\0')),
+            "请选择桌宠模型目录"
+        );
+        anyhow::ensure!(
+            self.x_percent <= 100 && self.y_percent <= 100,
+            "桌宠位置应为 0% 到 100%"
+        );
+        anyhow::ensure!(self.hover_delay_seconds <= 60, "桌宠悬停时间不能超过 60 秒");
+        anyhow::ensure!(
+            (bongocat_runtime::MINIMUM_RANDOM_BEHAVIOR_INTERVAL_SECONDS
+                ..=bongocat_runtime::MAXIMUM_RANDOM_BEHAVIOR_INTERVAL_SECONDS)
+                .contains(&self.random_interval_seconds),
+            "桌宠随机间隔应为 1 到 3600 秒"
+        );
+        anyhow::ensure!(
+            (25..=400).contains(&self.scale_percent),
+            "桌宠大小应为 25% 到 400%"
+        );
+        anyhow::ensure!(
+            (1..=100).contains(&self.opacity_percent),
+            "桌宠不透明度应为 1% 到 100%"
+        );
+        anyhow::ensure!(
+            bongocat_runtime::maximum_fps_is_valid(self.maximum_fps),
+            "桌宠帧率应为 15 到 240"
+        );
+        anyhow::ensure!(
+            self.hide_on_idle_delay_seconds <= 600,
+            "桌宠空闲时间不能超过 600 秒"
+        );
+        Ok(())
+    }
+}
+
+impl Default for PetConfig {
+    fn default() -> Self {
+        Self {
+            model: PetModel::Standard,
+            custom_model: String::new(),
+            position: PetPosition::BottomRight,
+            monitor: String::new(),
+            x_percent: 50,
+            y_percent: 50,
+            scale_percent: 100,
+            opacity_percent: 100,
+            maximum_fps: 60,
+            always_on_top: true,
+            click_through: false,
+            interaction_key: PetInteractionKey::None,
+            hide_on_pointer_hover: false,
+            hover_delay_seconds: 0,
+            hide_on_idle: false,
+            hide_on_idle_delay_seconds: 10,
+            mirror: false,
+            mirror_pointer_x: false,
+            mirror_pointer_y: false,
+            keyboard: true,
+            gamepad: true,
+            pointer: true,
+            show_all_pressed_keys: false,
+            random_behavior: PetRandomBehavior::Off,
+            random_interval_seconds: bongocat_runtime::DEFAULT_RANDOM_BEHAVIOR_INTERVAL_SECONDS,
+            motion_sound: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum TrayPin {
     ToggleModule { module: ModuleId },
     OpenRadial,
-    OpenBongoCat,
 }
 
 impl TrayPin {
@@ -90,7 +263,6 @@ impl TrayPin {
         match self {
             Self::ToggleModule { module } => module,
             Self::OpenRadial => ModuleId::RadialMenu,
-            Self::OpenBongoCat => ModuleId::BongoCat,
         }
     }
 
@@ -98,7 +270,6 @@ impl TrayPin {
         match self {
             Self::ToggleModule { module } => module.label(),
             Self::OpenRadial => "呼出灵控圆盘",
-            Self::OpenBongoCat => "打开 BongoCat",
         }
     }
 }
@@ -228,11 +399,24 @@ impl Default for AgentConfig {
     }
 }
 
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DisplayOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hot_corner: Option<HotCornerConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wheel_edge: Option<WheelEdgeConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snap: Option<crate::enhance::window_enhance::SnapConfig>,
+}
+
 #[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppPolicy {
     pub modules: BTreeMap<ModuleId, bool>,
     pub profile_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<String>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -821,7 +1005,7 @@ impl Default for EdgeBinding {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum VolumeOsdMode {
     #[default]
     Native,
@@ -864,9 +1048,15 @@ pub struct VolumeConfig {
     pub custom_sound_path: Option<std::path::PathBuf>,
     #[serde(default)]
     pub mute_sound: bool,
+    #[serde(default, skip_serializing_if = "no_audio_lead")]
+    pub cold_start_ms: u8,
     pub show_osd: bool,
     #[serde(default)]
     pub osd_mode: VolumeOsdMode,
+}
+
+fn no_audio_lead(delay: &u8) -> bool {
+    *delay == 0
 }
 
 impl Default for VolumeConfig {
@@ -877,6 +1067,7 @@ impl Default for VolumeConfig {
             sound_style: VolumeSoundStyle::Bubble,
             custom_sound_path: None,
             mute_sound: false,
+            cold_start_ms: 0,
             show_osd: true,
             osd_mode: VolumeOsdMode::Native,
         }
@@ -888,6 +1079,7 @@ impl VolumeConfig {
         match self.osd_mode {
             VolumeOsdMode::Off => VolumeOsdMode::Off,
             VolumeOsdMode::Native if !self.show_osd => VolumeOsdMode::Off,
+            VolumeOsdMode::Native if self.step_percent != 2 => VolumeOsdMode::Compact,
             mode => mode,
         }
     }
@@ -903,6 +1095,7 @@ impl<'de> Deserialize<'de> for VolumeConfig {
             sound_style: VolumeSoundStyle,
             custom_sound_path: Option<std::path::PathBuf>,
             mute_sound: bool,
+            cold_start_ms: u8,
             show_osd: bool,
             osd_mode: Option<VolumeOsdMode>,
         }
@@ -914,6 +1107,7 @@ impl<'de> Deserialize<'de> for VolumeConfig {
                     sound_style: VolumeSoundStyle::Bubble,
                     custom_sound_path: None,
                     mute_sound: false,
+                    cold_start_ms: 0,
                     show_osd: true,
                     osd_mode: None,
                 }
@@ -931,6 +1125,7 @@ impl<'de> Deserialize<'de> for VolumeConfig {
             sound_style: raw.sound_style,
             custom_sound_path: raw.custom_sound_path,
             mute_sound: raw.mute_sound,
+            cold_start_ms: raw.cold_start_ms,
             show_osd: raw.show_osd,
             osd_mode,
         })
@@ -1321,8 +1516,10 @@ impl Default for Config {
             drag_tools: Default::default(),
             panel_hotkey: String::new(),
             scenarios: BTreeMap::new(),
+            displays: BTreeMap::new(),
             tray_pins: Vec::new(),
-            bongocat: None,
+            pet: PetConfig::default(),
+            pet_library: Default::default(),
             theme: ThemeConfig::default(),
             fullscreen_pause: FullscreenPauseConfig::default(),
             agent: AgentConfig::default(),
@@ -1330,7 +1527,7 @@ impl Default for Config {
                 "msedge.exe".into(),
                 AppPolicy {
                     profile_id: Some("browser".into()),
-                    modules: BTreeMap::new(),
+                    ..Default::default()
                 },
             )]),
         }
@@ -1351,6 +1548,28 @@ mod tests {
         let legacy_on: VolumeConfig = serde_json::from_str(r#"{"show_osd":true}"#).unwrap();
         assert_eq!(legacy_on.osd_mode, VolumeOsdMode::Native);
         assert_eq!(legacy_on.effective_osd_mode(), VolumeOsdMode::Native);
+        assert_eq!(legacy_on.cold_start_ms, 0);
+        assert!(
+            serde_json::to_value(&legacy_on)
+                .unwrap()
+                .get("cold_start_ms")
+                .is_none()
+        );
+        for step_percent in [1, 5] {
+            let mut volume = VolumeConfig {
+                step_percent,
+                cold_start_ms: 80,
+                ..legacy_on.clone()
+            };
+            assert_eq!(volume.effective_osd_mode(), VolumeOsdMode::Compact);
+            let value = serde_json::to_value(&volume).unwrap();
+            assert_eq!(
+                serde_json::from_value::<VolumeConfig>(value).unwrap(),
+                volume
+            );
+            volume.step_percent = 2;
+            assert_eq!(volume.effective_osd_mode(), VolumeOsdMode::Native);
+        }
 
         let compact: VolumeConfig = serde_json::from_str(r#"{"osd_mode":"Compact"}"#).unwrap();
         assert_eq!(compact.effective_osd_mode(), VolumeOsdMode::Compact);

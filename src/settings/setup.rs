@@ -200,6 +200,7 @@ pub fn import_settings(cfg: &mut Config, suite: LegacySuite) -> Result<String> {
 impl Settings {
     pub fn open_setup(&mut self) -> Result<()> {
         ensure!(!self.reviewing, "请先完成变更检查");
+        ensure!(self.save_error.is_none(), "请先完成当前设置的保存");
         self.validation()?;
         self.setup_completion_pending = false;
         self.show_setup_completion = false;
@@ -226,7 +227,7 @@ impl Settings {
             .as_mut()
             .expect("起始页")
             .select(&self.draft, pack, suite)?;
-        self.replace(next);
+        self.reset_editor(next);
         Ok(())
     }
 
@@ -257,13 +258,15 @@ impl Settings {
         } else {
             let original = setup.original.clone();
             if !accept {
-                self.replace(original.clone());
+                self.reset_editor(original.clone());
             }
             self.setup = None;
             self.go(0);
             if accept && self.draft != original {
                 self.undo_baseline = original;
                 self.changed();
+            } else if self.dirty() {
+                self.save_draft()?;
             }
         }
         Ok(())
@@ -557,13 +560,19 @@ impl Settings {
                             .child(right),
                     ),
             )
-            .when(!self.error.is_empty(), |d| {
-                d.child(
-                    note(self.error.clone(), cx)
-                        .px_5()
-                        .text_color(cx.theme().danger),
-                )
-            })
+            .when_some(
+                self.status
+                    .compatibility_error
+                    .as_ref()
+                    .or_else(|| (!self.error.is_empty()).then_some(&self.error)),
+                |d, message| {
+                    d.child(
+                        note(message.clone(), cx)
+                            .px_5()
+                            .text_color(cx.theme().danger),
+                    )
+                },
+            )
             .child(foot)
     }
 }

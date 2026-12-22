@@ -21,9 +21,9 @@ fn needs_choice(options: &Options, row: &schemes::Row) -> bool {
     options.shared && row.conflict && !options.choices.contains_key(&row.sign)
 }
 
-fn compare(trial: &Trial, cfg: &Config, app: &str) -> String {
+fn compare(trial: &mut Trial, cfg: &Config, app: &str) -> String {
     let rules = resolver::configured(cfg, app);
-    let binding = trial.matched().and_then(|hit| rules.get(&hit.sign));
+    let binding = trial.select_binding(&rules);
     if let Some(reason) = resolver::blocked_reason(cfg, app)
         && let Some(rule) = binding
     {
@@ -71,12 +71,10 @@ impl Settings {
         config::validate(&next)?;
         ensure!(next != self.draft, "目标应用已使用相同的方案");
         let target = self.app.clone();
-        let before = self.draft.clone();
         self.trial_app = Some(target.clone());
-        self.replace(next);
+        self.replace_batch(next, label);
         self.app = target;
         self.go(3);
-        self.commit_replaced(before, label);
         Ok(())
     }
 
@@ -98,6 +96,16 @@ impl Settings {
     fn manage_pack(&mut self, pack: Pack, enabled: Option<bool>) -> Result<()> {
         let mut next = self.draft.clone();
         let count = schemes::manage(&mut next, &self.app, pack, enabled)?;
+        if enabled.is_none()
+            && !super::profiles::confirm_batch(
+                &format!("移除「{}」手势包", pack.label()),
+                &self.draft,
+                &next,
+                "",
+            )?
+        {
+            return Ok(());
+        }
         self.apply_batch(next, format!("已更新 {count} 条规则"))
     }
 
@@ -418,20 +426,20 @@ impl Settings {
         body = body.child(changes);
         if options.gestures {
             let points = &self.gesture_points;
-            let next = Trial::evaluate(&plan.draft.gesture, points);
+            let mut next = Trial::evaluate(&plan.draft.gesture, points);
             let mut results = col().flex_1();
             if !points.is_empty() && !self.gesture_drawing {
-                let current = Trial::evaluate(&self.draft.gesture, points);
+                let mut current = Trial::evaluate(&self.draft.gesture, points);
                 if let Source::App(source) = &options.source {
                     results = results
                         .child(note(format!("来源 · {source}"), cx))
-                        .child(compare(&current, &self.draft, source));
+                        .child(compare(&mut current, &self.draft, source));
                 }
                 results = results
                     .child(note("目标 · 当前", cx))
-                    .child(compare(&current, &self.draft, &self.app))
+                    .child(compare(&mut current, &self.draft, &self.app))
                     .child(note("目标 · 保存后预计", cx))
-                    .child(compare(&next, &plan.draft, &self.app));
+                    .child(compare(&mut next, &plan.draft, &self.app));
             }
             body = body.child(
                 card(cx).child(

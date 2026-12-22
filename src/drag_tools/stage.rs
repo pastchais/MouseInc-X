@@ -1,6 +1,9 @@
 //! 暂存舱的内存模型：只保存路径、链接或文本引用，不复制原文件。
 use anyhow::{Context, Result, ensure};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 use url::Url;
 
 /// 单次拖入最多展开 128 个文件，暂存舱上限 64 条，避免拖入整个磁盘目录撑爆内存。
@@ -11,6 +14,37 @@ pub(super) enum ItemKind {
     File(PathBuf),
     Link(Url),
     Text(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Filter {
+    #[default]
+    All,
+    Files,
+    Links,
+    Text,
+}
+
+impl Filter {
+    pub const CHOICES: [Self; 4] = [Self::All, Self::Files, Self::Links, Self::Text];
+
+    pub const fn content_mask(self) -> u8 {
+        match self {
+            Self::Files => 1,
+            Self::Links => 2,
+            Self::Text => 4,
+            Self::All => 0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Files => "文件",
+            Self::Links => "链接",
+            Self::Text => "文本",
+        }
+    }
 }
 
 fn starts_with_non_http_uri(value: &str) -> bool {
@@ -38,6 +72,14 @@ fn starts_with_non_http_uri(value: &str) -> bool {
 }
 
 impl ItemKind {
+    pub fn category(&self) -> Filter {
+        match self {
+            Self::File(_) => Filter::Files,
+            Self::Link(_) => Filter::Links,
+            Self::Text(_) => Filter::Text,
+        }
+    }
+
     pub fn from_dropped_text(text: String, link: bool) -> Result<Self> {
         let value = text.trim();
         ensure!(!value.is_empty(), "拖拽内容为空");
@@ -80,6 +122,7 @@ pub(super) struct StagedItem {
     pub id: u64,
     pub kind: ItemKind,
     pub missing: bool,
+    pub locked: bool,
 }
 
 impl StagedItem {
@@ -134,14 +177,6 @@ impl StagedItem {
             ItemKind::File(path) => path.to_string_lossy().into_owned(),
             ItemKind::Link(url) => url.as_str().to_owned(),
             ItemKind::Text(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
-        }
-    }
-
-    pub fn path_text(&self) -> String {
-        match &self.kind {
-            ItemKind::File(path) => path.to_string_lossy().into_owned(),
-            ItemKind::Link(url) => url.as_str().to_owned(),
-            ItemKind::Text(text) => text.clone(),
         }
     }
 
@@ -207,12 +242,26 @@ impl Stage {
         };
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        self.items.push(StagedItem { id, kind, missing });
+        self.items.push(StagedItem {
+            id,
+            kind,
+            missing,
+            locked: false,
+        });
         PushOutcome::Added
     }
 
+    pub fn toggle_lock(&mut self, id: u64) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+            item.locked = !item.locked;
+        }
+    }
+
     pub fn remove(&mut self, id: u64) -> Option<StagedItem> {
-        let index = self.items.iter().position(|item| item.id == id)?;
+        let index = self
+            .items
+            .iter()
+            .position(|item| item.id == id && !item.locked)?;
         Some(self.items.remove(index))
     }
 
@@ -235,6 +284,7 @@ impl Stage {
                 id,
                 kind,
                 missing: false,
+                locked: false,
             });
             added.push(id);
         }
@@ -273,12 +323,167 @@ impl Stage {
     }
 }
 
+#[derive(Default)]
+pub(super) struct ItemList {
+    pub query: String,
+    pub filter: Filter,
+    pub visible: Vec<u64>,
+    pub selected: HashSet<u64>,
+    anchor: Option<u64>,
+}
+
+impl ItemList {
+    pub fn filtered(&self) -> bool {
+        self.filter != Filter::All || !self.query.trim().is_empty()
+    }
+
+    pub fn refresh(&mut self, stage: &Stage) {
+        let needle = self.query.trim().to_lowercase();
+        self.visible = stage
+            .items()
+            .iter()
+            .filter(|item| self.filter == Filter::All || item.kind.category() == self.filter)
+            .filter(|item| needle.is_empty() || item.plain_text().to_lowercase().contains(&needle))
+            .map(|item| item.id)
+            .collect();
+        self.selected.retain(|id| self.visible.contains(id));
+        self.anchor = self.anchor.filter(|id| self.visible.contains(id));
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+    }
+
+    pub fn select(&mut self, id: u64, ctrl: bool, shift: bool) {
+        let Some(index) = self.visible.iter().position(|&value| value == id) else {
+            return;
+        };
+        if !ctrl {
+            self.selected.clear();
+        }
+        if shift
+            && let Some(anchor) = self.anchor
+            && let Some(start) = self.visible.iter().position(|&value| value == anchor)
+        {
+            self.selected
+                .extend(&self.visible[start.min(index)..=start.max(index)]);
+            return;
+        }
+        self.anchor = Some(id);
+        if !self.selected.insert(id) {
+            self.selected.remove(&id);
+        }
+    }
+
+    pub fn targets<'stage>(
+        &self,
+        stage: &'stage Stage,
+        row: Option<u64>,
+    ) -> Vec<&'stage StagedItem> {
+        let single = row.filter(|id| !self.selected.contains(id));
+        self.visible
+            .iter()
+            .copied()
+            .filter(|id| match single {
+                Some(target) => target == *id,
+                None => self.selected.is_empty() || self.selected.contains(id),
+            })
+            .filter_map(|id| stage.get(id))
+            .filter(|item| !item.missing)
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn file(path: impl Into<PathBuf>) -> ItemKind {
         ItemKind::File(path.into())
+    }
+
+    #[test]
+    fn filters_and_selection_limit_every_transfer_in_stage_order() {
+        let mut stage = Stage::new();
+        let ids = stage.push_many_unchecked([
+            file(r"C:\报告\OVERVIEW.pdf"),
+            ItemKind::Text("会议记录\nOverview".into()),
+            ItemKind::from_dropped_text("https://example.org/overview".into(), false).unwrap(),
+            file(r"D:\图\overview.JPG"),
+            file(r"C:\报告\note.txt"),
+        ]);
+        let mut list = ItemList::default();
+        list.refresh(&stage);
+        let transfer = |list: &ItemList, row| {
+            list.targets(&stage, row)
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(transfer(&list, None), ids);
+        list.select(ids[3], false, false);
+        list.select(ids[0], true, false);
+        assert_eq!(transfer(&list, Some(ids[0])), [ids[0], ids[3]]);
+        assert_eq!(transfer(&list, Some(ids[2])), [ids[2]]);
+        list.select(ids[0], true, false);
+        assert_eq!(transfer(&list, None), [ids[3]]);
+        list.select(ids[2], false, true);
+        assert_eq!(transfer(&list, None), ids[..3]);
+        list.query = "  OVERview ".into();
+        list.refresh(&stage);
+        assert_eq!(list.visible, ids[..4]);
+        list.filter = Filter::Files;
+        list.refresh(&stage);
+        assert_eq!(list.visible, [ids[0], ids[3]]);
+        assert_eq!(transfer(&list, None), [ids[0]]);
+        assert!(transfer(&list, Some(ids[1])).is_empty());
+        list.select(ids[3], false, true);
+        assert_eq!(transfer(&list, None), [ids[0], ids[3]]);
+        list.filter = Filter::Links;
+        list.refresh(&stage);
+        assert!(list.selected.is_empty());
+        assert_eq!(transfer(&list, None), [ids[2]]);
+        list.filter = Filter::Text;
+        list.refresh(&stage);
+        assert_eq!(transfer(&list, None), [ids[1]]);
+        list.filter = Filter::All;
+        list.query = "报告".into();
+        list.refresh(&stage);
+        assert_eq!(transfer(&list, None), [ids[0], ids[4]]);
+        list.query = "没有匹配".into();
+        list.refresh(&stage);
+        assert!(transfer(&list, None).is_empty());
+    }
+
+    #[test]
+    fn missing_selected_item_does_not_fall_back_to_unselected_items() {
+        let mut stage = Stage::new();
+        let ids = stage.push_many_unchecked([file(r"\\offline\docs\item"), file("local")]);
+        let mut list = ItemList::default();
+        list.refresh(&stage);
+        list.select(ids[0], true, false);
+        assert!(stage.apply_missing(&[(ids[0], true)]));
+        assert!(list.targets(&stage, None).is_empty());
+        assert!(list.targets(&stage, Some(ids[0])).is_empty());
+        assert_eq!(list.targets(&stage, Some(ids[1]))[0].id, ids[1]);
+        assert!(stage.apply_missing(&[(ids[0], false)]));
+        assert_eq!(list.targets(&stage, None)[0].id, ids[0]);
+    }
+
+    #[test]
+    fn lock_blocks_removal_and_allows_reuse_until_explicit_unlock() {
+        let mut stage = Stage::new();
+        let ids = stage.push_many_unchecked([file("first"), file("second")]);
+        stage.toggle_lock(ids[0]);
+        assert!(stage.remove(ids[0]).is_none());
+        assert!(stage.remove(ids[1]).is_some());
+        let mut list = ItemList::default();
+        list.refresh(&stage);
+        assert_eq!(list.targets(&stage, None)[0].id, ids[0]);
+        stage.toggle_lock(ids[0]);
+        assert!(stage.remove(ids[0]).is_some());
+        assert!(stage.is_empty());
     }
 
     #[test]

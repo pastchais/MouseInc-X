@@ -67,6 +67,9 @@ fn run() -> Result<()> {
             SetProcessDpiAwarenessContext(dpi)?;
         }
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(bongocat::RENDERER_ARG)) {
+        return bongocat::run();
+    }
     let mut args = env::args_os().skip(1);
     let mut path = None;
     let mut mode = String::new();
@@ -193,7 +196,12 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             diagnostics::record(diagnostics::Event::StartupFailed);
-            if cli || mcp_mode || env::var_os("MOUSEINC_UPDATE_PROBE").is_some() {
+            if cli
+                || mcp_mode
+                || env::var_os("MOUSEINC_UPDATE_PROBE").is_some()
+                || env::args_os().nth(1).as_deref()
+                    == Some(std::ffi::OsStr::new(bongocat::RENDERER_ARG))
+            {
                 eprintln!("[ERROR] {e:#}");
             } else {
                 unsafe {

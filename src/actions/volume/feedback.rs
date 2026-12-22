@@ -2,22 +2,36 @@ use crate::config::{VolumeConfig, VolumeSoundStyle};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
+};
+use windows::{
+    Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
+    core::{PCWSTR, w},
 };
 
 const SAMPLE_RATE: u32 = 48_000;
 const MAX_CUSTOM_WAV_BYTES: u64 = 2 * 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Level {
-    pub device: String,
+    pub scalar: f32,
     pub percent: u8,
     pub muted: bool,
 }
 
 impl Level {
+    pub fn new(scalar: f32, muted: bool) -> Self {
+        let scalar = scalar.clamp(0.0, 1.0);
+        Self {
+            scalar,
+            percent: (scalar * 100.0).round() as u8,
+            muted,
+        }
+    }
+
     pub fn audible(&self) -> bool {
         !self.muted && self.percent > 0
     }
@@ -25,28 +39,6 @@ impl Level {
     pub fn stepped(&self, steps: i16, step_percent: u8) -> u8 {
         let delta = i32::from(steps) * i32::from(step_percent);
         (i32::from(self.percent) + delta).clamp(0, 100) as u8
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum SoundPayload {
-    Static(&'static [u8]),
-    Owned(Arc<Vec<u8>>),
-    SystemAlias,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SoundSpec {
-    pub style: VolumeSoundStyle,
-    pub custom_path: Option<PathBuf>,
-}
-
-impl SoundSpec {
-    pub fn from_config(cfg: &VolumeConfig) -> Self {
-        Self {
-            style: cfg.sound_style,
-            custom_path: cfg.custom_sound_path.clone(),
-        }
     }
 }
 
@@ -146,68 +138,120 @@ pub(crate) fn crisp_wav() -> Vec<u8> {
     encode_mono_pcm_wav(&pcm)
 }
 
-pub(crate) fn validate_wav_bytes(bytes: &[u8]) -> Result<()> {
+struct WaveData {
+    data_offset: usize,
+    data_size: usize,
+    sample_rate: u32,
+    block_align: usize,
+    silence: u8,
+}
+
+fn wave_data(bytes: &[u8]) -> Result<WaveData> {
     ensure!(
         bytes.len() >= 44 && bytes.len() as u64 <= MAX_CUSTOM_WAV_BYTES,
-        "WAV 文件大小无效（需在 44 字节至 2 MiB 之间）"
+        "WAV 文件大小需在 44 字节至 2 MiB 之间"
     );
     ensure!(
         &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
         "文件不是有效的 RIFF/WAVE 音频"
     );
-    let mut offset = 12usize;
-    let mut has_fmt = false;
-    let mut has_data = false;
-    while offset + 8 <= bytes.len() {
+    let read_u32 = |index| u32::from_le_bytes(bytes[index..index + 4].try_into().unwrap());
+    ensure!(read_u32(4) as usize == bytes.len() - 8, "WAV 文件长度不符");
+    let mut offset = 12;
+    let mut format = None;
+    let mut data = None;
+    while offset < bytes.len() {
+        ensure!(bytes.len() - offset >= 8, "WAV 块头不完整");
         let id = &bytes[offset..offset + 4];
-        let size = u32::from_le_bytes([
-            bytes[offset + 4],
-            bytes[offset + 5],
-            bytes[offset + 6],
-            bytes[offset + 7],
-        ]) as usize;
+        let size = read_u32(offset + 4) as usize;
         offset += 8;
-        ensure!(offset.saturating_add(size) <= bytes.len(), "WAV 块长度越界");
+        ensure!(size <= bytes.len() - offset, "WAV 块长度越界");
         if id == b"fmt " {
-            ensure!(size >= 16, "WAV 格式块不完整");
-            has_fmt = true;
+            ensure!(format.is_none() && size >= 16, "WAV 格式块无效");
+            format = Some(&bytes[offset..offset + size]);
         } else if id == b"data" {
-            ensure!(size > 0, "WAV 音频数据为空");
-            has_data = true;
+            ensure!(data.is_none() && size > 0, "WAV 音频数据重复或为空");
+            data = Some((offset, size));
         }
-        offset = offset.saturating_add(size + (size & 1));
+        offset += size + (size & 1);
     }
-    ensure!(has_fmt && has_data, "WAV 缺少 fmt 或 data 音频块");
-    Ok(())
+    ensure!(offset == bytes.len(), "WAV 音频块缺少对齐字节");
+    let format = format.context("WAV 缺少格式块")?;
+    let (data_offset, data_size) = data.context("WAV 缺少音频数据")?;
+    let read_u16 = |index| u16::from_le_bytes([format[index], format[index + 1]]);
+    let tag = read_u16(0);
+    let pcm_extensible = tag == 0xfffe
+        && format.len() >= 40
+        && read_u16(16) >= 22
+        && format[24..40] == [1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113];
+    ensure!(tag == 1 || pcm_extensible, "请选择未压缩的 PCM WAV 文件");
+    ensure!(
+        format.len() == 16
+            || (format.len() >= 18 && usize::from(read_u16(16)) + 18 <= format.len()),
+        "WAV 扩展格式长度无效"
+    );
+    let channels = read_u16(2);
+    let sample_rate = u32::from_le_bytes(format[4..8].try_into().unwrap());
+    let byte_rate = u32::from_le_bytes(format[8..12].try_into().unwrap());
+    let bits = read_u16(14);
+    ensure!(
+        matches!(channels, 1 | 2) && matches!(bits, 8 | 16 | 24 | 32),
+        "仅支持 8、16、24 或 32 位单声道或双声道 PCM WAV"
+    );
+    let block_align = channels * (bits / 8);
+    ensure!(
+        (8_000..=192_000).contains(&sample_rate)
+            && byte_rate == sample_rate * u32::from(block_align)
+            && read_u16(12) == block_align
+            && data_size.is_multiple_of(usize::from(block_align)),
+        "WAV 采样率、字节率或采样帧长度无效"
+    );
+    Ok(WaveData {
+        data_offset,
+        data_size,
+        sample_rate,
+        block_align: usize::from(block_align),
+        silence: if bits == 8 { 128 } else { 0 },
+    })
 }
 
-fn cached_bubble() -> &'static [u8] {
-    static BUBBLE: OnceLock<Vec<u8>> = OnceLock::new();
-    BUBBLE.get_or_init(bubble_wav).as_slice()
+fn prepend_silence(bytes: &[u8], lead_ms: u8) -> Result<Vec<u8>> {
+    let wave = wave_data(bytes)?;
+    let frames = (wave.sample_rate * u32::from(lead_ms)).div_ceil(2000) * 2;
+    let length = frames as usize * wave.block_align;
+    let mut out = Vec::with_capacity(bytes.len() + length);
+    out.extend_from_slice(&bytes[..wave.data_offset]);
+    out.resize(wave.data_offset + length, wave.silence);
+    out.extend_from_slice(&bytes[wave.data_offset..]);
+    let file_size = (out.len() - 8) as u32;
+    out[4..8].copy_from_slice(&file_size.to_le_bytes());
+    out[wave.data_offset - 4..wave.data_offset]
+        .copy_from_slice(&((wave.data_size + length) as u32).to_le_bytes());
+    Ok(out)
 }
 
-fn cached_crisp() -> &'static [u8] {
-    static CRISP: OnceLock<Vec<u8>> = OnceLock::new();
-    CRISP.get_or_init(crisp_wav).as_slice()
-}
-
-fn cached_system_wav() -> Option<&'static [u8]> {
-    static SYSTEM: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-    SYSTEM
-        .get_or_init(|| {
-            let root = std::env::var_os("SystemRoot")?;
-            let path = PathBuf::from(root)
-                .join("Media")
-                .join("Windows Background.wav");
-            let meta = fs::metadata(&path).ok()?;
-            if meta.len() > MAX_CUSTOM_WAV_BYTES {
-                return None;
-            }
-            let bytes = fs::read(&path).ok()?;
-            validate_wav_bytes(&bytes).ok()?;
-            Some(bytes)
-        })
-        .as_deref()
+fn system_sound_path() -> Result<PathBuf> {
+    let mut path = vec![0u16; 32_768];
+    let mut size = std::mem::size_of_val(path.as_slice()) as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"AppEvents\Schemes\Apps\.Default\.Default\.Current"),
+            PCWSTR::null(),
+            RRF_RT_REG_SZ,
+            None,
+            Some(path.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .ok()
+        .context("无法读取 Windows 默认提示音")?;
+    }
+    let end = path
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(path.len());
+    ensure!(end > 0, "Windows 默认提示音已关闭");
+    Ok(PathBuf::from(String::from_utf16(&path[..end])?))
 }
 
 struct CustomWavCache {
@@ -217,18 +261,19 @@ struct CustomWavCache {
     bytes: Arc<Vec<u8>>,
 }
 
-fn load_custom_wav(path: &Path) -> Result<Arc<Vec<u8>>> {
+fn load_wav(path: &Path) -> Result<Arc<Vec<u8>>> {
     static CACHE: Mutex<Option<CustomWavCache>> = Mutex::new(None);
-    let meta =
-        fs::metadata(path).with_context(|| format!("找不到自定义音效文件：{}", path.display()))?;
-    ensure!(meta.is_file(), "自定义音效路径不是文件：{}", path.display());
+    let file = fs::File::open(path).context("无法打开提示音文件")?;
+    let meta = file.metadata().context("无法读取提示音文件信息")?;
+    ensure!(meta.is_file(), "提示音路径不是文件");
     ensure!(
-        meta.len() > 0 && meta.len() <= MAX_CUSTOM_WAV_BYTES,
-        "自定义 WAV 文件过大（上限 2 MiB）"
+        (44..=MAX_CUSTOM_WAV_BYTES).contains(&meta.len()),
+        "WAV 文件大小需在 44 字节至 2 MiB 之间"
     );
     let modified = meta.modified().ok();
     let len = meta.len();
-    if let Ok(guard) = CACHE.lock()
+    if modified.is_some()
+        && let Ok(guard) = CACHE.lock()
         && let Some(cached) = guard.as_ref()
         && cached.path == path
         && cached.modified == modified
@@ -236,9 +281,10 @@ fn load_custom_wav(path: &Path) -> Result<Arc<Vec<u8>>> {
     {
         return Ok(cached.bytes.clone());
     }
-    let bytes =
-        fs::read(path).with_context(|| format!("读取自定义音效失败：{}", path.display()))?;
-    validate_wav_bytes(&bytes)?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(MAX_CUSTOM_WAV_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    wave_data(&bytes)?;
     let shared = Arc::new(bytes);
     if let Ok(mut guard) = CACHE.lock() {
         *guard = Some(CustomWavCache {
@@ -251,107 +297,114 @@ fn load_custom_wav(path: &Path) -> Result<Arc<Vec<u8>>> {
     Ok(shared)
 }
 
-pub(crate) fn resolve_payload(spec: &SoundSpec, strict_custom: bool) -> Result<SoundPayload> {
-    match spec.style {
-        VolumeSoundStyle::Bubble => Ok(SoundPayload::Static(cached_bubble())),
-        VolumeSoundStyle::Crisp => Ok(SoundPayload::Static(cached_crisp())),
-        VolumeSoundStyle::System => Ok(match cached_system_wav() {
-            Some(bytes) => SoundPayload::Static(bytes),
-            None => SoundPayload::SystemAlias,
-        }),
-        VolumeSoundStyle::Custom => {
-            let Some(path) = spec.custom_path.as_deref() else {
-                if strict_custom {
-                    anyhow::bail!("请先选择自定义 WAV 提示音文件");
-                }
-                return Ok(SoundPayload::Static(cached_bubble()));
-            };
-            match load_custom_wav(path) {
-                Ok(bytes) => Ok(SoundPayload::Owned(bytes)),
-                Err(err) if strict_custom => Err(err),
-                Err(_) => Ok(SoundPayload::Static(cached_bubble())),
-            }
-        }
+#[cfg(feature = "settings-ui")]
+pub(crate) fn validate_custom_sound(path: &Path) -> Result<()> {
+    ensure!(
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav")),
+        "请选择 WAV 音频文件"
+    );
+    load_wav(path).map(drop)
+}
+
+pub(super) fn sound_bytes(options: &VolumeConfig, cold: bool) -> Result<Arc<Vec<u8>>> {
+    static BUBBLE: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+    static CRISP: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+    let bytes = match options.sound_style {
+        VolumeSoundStyle::Bubble => BUBBLE.get_or_init(|| Arc::new(bubble_wav())).clone(),
+        VolumeSoundStyle::Crisp => CRISP.get_or_init(|| Arc::new(crisp_wav())).clone(),
+        VolumeSoundStyle::System => load_wav(&system_sound_path()?)?,
+        VolumeSoundStyle::Custom => load_wav(
+            options
+                .custom_sound_path
+                .as_deref()
+                .context("请先选择自定义 WAV 提示音文件")?,
+        )?,
+    };
+    if cold && options.cold_start_ms > 0 {
+        return Ok(Arc::new(prepend_silence(&bytes, options.cold_start_ms)?));
     }
+    Ok(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn level(percent: u8) -> Level {
-        Level {
-            device: "speaker".into(),
-            percent,
-            muted: false,
-        }
-    }
-
     #[test]
     fn steps_clamp_both_ends_and_keep_mute() {
-        let muted = Level {
-            muted: true,
-            ..level(56)
-        };
+        let muted = Level::new(0.56, true);
         assert_eq!(muted.stepped(1, 2), 58);
         assert_eq!(muted.stepped(-3, 5), 41);
         assert_eq!(muted.stepped(-273, 1), 0);
         assert_eq!(muted.stepped(273, 5), 100);
         assert!(!muted.audible());
-        assert!(level(1).audible());
-        assert!(!level(0).audible());
+        assert!(Level::new(0.01, false).audible());
+        assert!(!Level::new(0., false).audible());
     }
 
     #[test]
     fn synthesized_presets_are_valid_distinct_waves_with_silent_edges() -> Result<()> {
         let bubble = bubble_wav();
         let crisp = crisp_wav();
-        validate_wav_bytes(&bubble)?;
-        validate_wav_bytes(&crisp)?;
         assert_ne!(bubble, crisp);
         for bytes in [&bubble, &crisp] {
+            wave_data(bytes)?;
             assert_eq!(&bytes[44..46], &[0, 0]);
             assert_eq!(&bytes[bytes.len() - 2..], &[0, 0]);
-            assert!(bytes[46..bytes.len() - 2].iter().any(|&v| v != 0));
+            assert!(bytes[46..bytes.len() - 2].iter().any(|&value| value != 0));
         }
         Ok(())
     }
 
     #[test]
-    fn custom_wav_validation_accepts_valid_file_and_rejects_corrupt() -> Result<()> {
+    fn cold_lead_keeps_a_single_intact_tone_and_warm_audio_is_unchanged() -> Result<()> {
+        let options = VolumeConfig {
+            cold_start_ms: 80,
+            sound_style: VolumeSoundStyle::Crisp,
+            ..Default::default()
+        };
+        let warm = sound_bytes(&options, false)?;
+        assert_eq!(*warm, crisp_wav());
+        let cold = sound_bytes(&options, true)?;
+        let extra = 48 * 80 * 2;
+        assert_eq!(wave_data(&cold)?.data_size, warm.len() - 44 + extra);
+        assert!(cold[44..44 + extra].iter().all(|&byte| byte == 0));
+        assert_eq!(&cold[44 + extra..], &warm[44..]);
+        Ok(())
+    }
+
+    #[test]
+    fn wav_rejects_bad_lengths_encoding_and_alignment() {
+        for index in [4, 16, 20, 22, 24, 28, 32, 34, 40] {
+            let mut bytes = crisp_wav();
+            bytes[index] ^= 0xff;
+            assert!(wave_data(&bytes).is_err(), "invalid WAV byte {index}");
+        }
+        let mut bytes = crisp_wav();
+        bytes[28..32].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
+        bytes[32..34].copy_from_slice(&1u16.to_le_bytes());
+        bytes[34..36].copy_from_slice(&8u16.to_le_bytes());
+        let padded = prepend_silence(&bytes, 80).unwrap();
+        assert!(padded[44..44 + 3840].iter().all(|&byte| byte == 128));
+    }
+
+    #[test]
+    fn custom_wav_errors_never_substitute_another_sound() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let valid = dir.path().join("custom.wav");
-        let invalid = dir.path().join("broken.wav");
-        fs::write(&valid, bubble_wav())?;
-        fs::write(&invalid, b"not a wav file")?;
-
-        let ok = resolve_payload(
-            &SoundSpec {
-                style: VolumeSoundStyle::Custom,
-                custom_path: Some(valid),
-            },
-            true,
-        )?;
-        assert!(matches!(ok, SoundPayload::Owned(_)));
-
-        let bad_strict = resolve_payload(
-            &SoundSpec {
-                style: VolumeSoundStyle::Custom,
-                custom_path: Some(invalid.clone()),
-            },
-            true,
-        );
-        assert!(bad_strict.is_err());
-
-        // 运行时自定义音频损坏或缺失时优雅回退到内置泡泡音，不中断音量调节。
-        let bad_fallback = resolve_payload(
-            &SoundSpec {
-                style: VolumeSoundStyle::Custom,
-                custom_path: Some(invalid),
-            },
-            false,
-        )?;
-        assert!(matches!(bad_fallback, SoundPayload::Static(_)));
+        let path = dir.path().join("custom.wav");
+        let mut options = VolumeConfig {
+            sound_style: VolumeSoundStyle::Custom,
+            ..Default::default()
+        };
+        assert!(sound_bytes(&options, false).is_err());
+        options.custom_sound_path = Some(path.clone());
+        fs::write(&path, crisp_wav())?;
+        assert_eq!(*sound_bytes(&options, false)?, crisp_wav());
+        fs::write(&path, b"not a wav file")?;
+        assert!(sound_bytes(&options, false).is_err());
+        fs::remove_file(&path)?;
+        assert!(sound_bytes(&options, true).is_err());
         Ok(())
     }
 }

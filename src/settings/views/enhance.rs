@@ -1,9 +1,47 @@
-use super::{bongocat::choose_file, *};
+use super::*;
 use crate::{
     actions::hotkey_parse,
     config::{Action, EdgeBinding, HotkeyRule, VolumeOp, VolumeOsdMode, VolumeSoundStyle},
+    hotkeys::SideShortcut,
 };
-use windows::core::w;
+use std::os::windows::ffi::OsStringExt;
+use windows::{
+    Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::GetActiveWindow},
+    core::{PCWSTR, PWSTR, w},
+};
+
+pub(super) fn choose_file(filter: PCWSTR) -> Result<Option<PathBuf>> {
+    let mut path = vec![0u16; 32_768];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: unsafe { GetActiveWindow() },
+        lpstrFilter: filter,
+        lpstrFile: PWSTR(path.as_mut_ptr()),
+        nMaxFile: path.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_EXPLORER,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        let end = path
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(path.len());
+        return Ok(Some(PathBuf::from(std::ffi::OsString::from_wide(
+            &path[..end],
+        ))));
+    }
+    let error = unsafe { CommDlgExtendedError() };
+    ensure!(error.0 == 0, "打开文件选择框失败，错误码 {}", error.0);
+    Ok(None)
+}
+
+fn choose_volume_sound() -> Result<Option<PathBuf>> {
+    let Some(path) = choose_file(w!("PCM WAV 音频\0*.wav\0\0"))? else {
+        return Ok(None);
+    };
+    crate::actions::volume::validate_custom_sound(&path)?;
+    Ok(Some(path))
+}
 
 fn truncated_file_name(path: &std::path::Path) -> String {
     let name = path
@@ -91,11 +129,12 @@ impl Settings {
                 "导入旧版增强设置",
                 move |s| {
                     let suite = config::legacy_import::import_suite(&builtin)?;
-                    s.draft.hotkeys = suite.hotkeys;
-                    s.draft.wheel_edge = suite.wheel_edge;
-                    s.draft.hot_corner = suite.hot_corner;
-                    s.draft.window_enhance = suite.window_enhance;
-                    s.open_review();
+                    let mut next = s.draft.clone();
+                    next.hotkeys = suite.hotkeys;
+                    next.wheel_edge = suite.wheel_edge;
+                    next.hot_corner = suite.hot_corner;
+                    next.window_enhance = suite.window_enhance;
+                    s.review_changes(next)?;
                     let mut summary = format!("已导入增强设置 · {} 条热键", suite.report.hotkeys);
                     if suite.report.unsupported_enhancements > 0 {
                         summary.push_str(&format!(
@@ -161,6 +200,8 @@ impl Settings {
         );
         for (i, rule) in rules.iter().enumerate() {
             let sel = self.enhance_item == i;
+            let trigger =
+                SideShortcut::parse(&rule.keys).map_or(rule.keys.as_str(), |key| key.label());
             let summary = rule
                 .actions
                 .first()
@@ -191,7 +232,7 @@ impl Settings {
                                         row()
                                             .min_w_0()
                                             .child(
-                                                note(rule.keys.clone(), cx)
+                                                note(trigger.to_owned(), cx)
                                                     .text_color(active)
                                                     .truncate(),
                                             )
@@ -226,6 +267,13 @@ impl Settings {
         let mut right = card(cx).w(px(360.)).gap_2().child(heading("编辑选中热键"));
         if let Some(rule) = rules.get(self.enhance_item).cloned() {
             let idx = self.enhance_item;
+            let side = SideShortcut::parse(&rule.keys);
+            let mut labels = vec!["键盘快捷键".to_owned()];
+            labels.extend(SideShortcut::ALL.map(|key| key.label().to_owned()));
+            let selected = SideShortcut::ALL
+                .iter()
+                .position(|&key| Some(key) == side)
+                .map_or(0, |index| index + 1);
             right = right
                 .child(note("名称", cx))
                 .child(
@@ -233,8 +281,32 @@ impl Settings {
                         s.draft.hotkeys.rules[idx].name = v;
                     }),
                 )
-                .child(note("组合键", cx))
-                .child(
+                .child(self.select(
+                    "热键触发方式",
+                    labels,
+                    selected,
+                    win,
+                    cx,
+                    move |settings, choice| {
+                        if choice == selected {
+                            return;
+                        }
+                        let keys = &mut settings.draft.hotkeys.rules[idx].keys;
+                        if choice == 0 {
+                            *keys = settings.controls.keyboard_chord.take().unwrap_or_default();
+                        } else {
+                            if selected == 0 {
+                                settings.controls.keyboard_chord = Some(keys.clone());
+                            }
+                            *keys = SideShortcut::ALL[choice - 1].key().to_owned();
+                        }
+                        settings.recording_hotkey = None;
+                        settings.controls.inputs.remove("热键组合");
+                        settings.controls.selects.remove("热键触发方式");
+                    },
+                ));
+            if side.is_none() {
+                right = right.child(
                     row()
                         .child(div().flex_1().min_w_0().child(self.input(
                             "热键组合",
@@ -243,6 +315,7 @@ impl Settings {
                             cx,
                             move |s, v| {
                                 s.draft.hotkeys.rules[idx].keys = v;
+                                s.controls.selects.remove("热键触发方式");
                             },
                         )))
                         .child(self.hotkey_recorder_btn(
@@ -251,7 +324,10 @@ impl Settings {
                             cx,
                         )),
                 );
-            if let Err(e) = hotkey_parse::parse(&rule.keys) {
+            }
+            if side.is_none()
+                && let Err(e) = hotkey_parse::parse(&rule.keys)
+            {
                 right = right.child(
                     div()
                         .text_size(px(12.))
@@ -287,7 +363,7 @@ impl Settings {
         let mode = volume.effective_osd_mode();
         let mut modes = segment_group(cx);
         for (value, label) in [
-            (VolumeOsdMode::Native, "系统原生"),
+            (VolumeOsdMode::Native, "系统原生 · 2%"),
             (VolumeOsdMode::Compact, "紧凑浮层"),
             (VolumeOsdMode::Off, "关闭"),
         ] {
@@ -297,6 +373,9 @@ impl Settings {
                 label,
                 mode == value,
                 move |s| {
+                    if value == VolumeOsdMode::Native {
+                        s.draft.wheel_edge.volume.step_percent = 2;
+                    }
                     // 同步旧字段，保证回退旧版本时“关闭”语义仍然成立。
                     s.draft.wheel_edge.volume.osd_mode = value;
                     s.draft.wheel_edge.volume.show_osd = value != VolumeOsdMode::Off;
@@ -312,7 +391,20 @@ impl Settings {
                 style.label(),
                 volume.sound_style == style,
                 move |s| {
-                    s.draft.wheel_edge.volume.sound_style = style;
+                    let volume = &mut s.draft.wheel_edge.volume;
+                    if style == VolumeSoundStyle::Custom {
+                        if let Some(path) = &volume.custom_sound_path
+                            && crate::actions::volume::validate_custom_sound(path).is_ok()
+                        {
+                            volume.sound_style = style;
+                            return Ok(());
+                        }
+                        let Some(path) = choose_volume_sound()? else {
+                            return Ok(());
+                        };
+                        volume.custom_sound_path = Some(path);
+                    }
+                    volume.sound_style = style;
                     Ok(())
                 },
             ));
@@ -341,9 +433,7 @@ impl Settings {
             );
         if volume.preview_sound {
             let preview = button(cx, "volume-preview", "试听", |settings| {
-                let percent =
-                    crate::actions::volume::preview_once(&settings.draft.wheel_edge.volume)?;
-                settings.toast(format!("默认输出音量 {percent}%"));
+                settings.submit(Job::PreviewVolume(settings.draft.wheel_edge.volume.clone()));
                 Ok(())
             })
             .ghost()
@@ -367,60 +457,79 @@ impl Settings {
                         .flex_wrap()
                         .child(note(label, cx).min_w_0().truncate())
                         .child(button(cx, "volume-wav", "选择 WAV…", |settings| {
-                            let Some(path) = choose_file(w!("WAV 音频\0*.wav\0\0"))? else {
+                            let Some(path) = choose_volume_sound()? else {
                                 return Ok(());
                             };
-                            ensure!(
-                                path.extension()
-                                    .and_then(|ext| ext.to_str())
-                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("wav")),
-                                "请选择 WAV 音频文件"
-                            );
                             settings.draft.wheel_edge.volume.custom_sound_path = Some(path);
                             Ok(())
                         })),
                 );
             }
+            group = group.child(settings_row(cx).border_t_1().child("解除静音时提示").child(
+                toggle(
+                    cx,
+                    "vol-mute-sound",
+                    volume.mute_sound,
+                    |settings, enabled| {
+                        settings.draft.wheel_edge.volume.mute_sound = enabled;
+                    },
+                ),
+            ));
+            let mut lead = segment_group(cx);
+            for (duration, label) in [(0, "关闭"), (80, "80 ms"), (160, "160 ms")] {
+                lead = lead.child(segment(
+                    cx,
+                    format!("volume-lead-{duration}"),
+                    label,
+                    volume.cold_start_ms == duration,
+                    move |settings| {
+                        settings.draft.wheel_edge.volume.cold_start_ms = duration;
+                        Ok(())
+                    },
+                ));
+            }
             group = group.child(
                 settings_row(cx)
                     .border_t_1()
-                    .child("静音时提示")
-                    .child(toggle(
-                        cx,
-                        "vol-mute-sound",
-                        volume.mute_sound,
-                        |settings, enabled| {
-                            settings.draft.wheel_edge.volume.mute_sound = enabled;
-                        },
-                    )),
+                    .flex_wrap()
+                    .child("冷启动前导")
+                    .child(lead),
             );
         }
-        section("音量反馈", group)
+        self.anchor_setting(search::Setting::Volume, section("音量反馈", group), cx)
     }
 
     fn tab_wheel_edge(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
-        let we = self.draft.wheel_edge.clone();
+        let display = self.enhance_display.clone();
+        let we = crate::enhance::wheel_edge::for_display(&self.draft, &display).clone();
+        let width = self.slider_with_reset(
+            "边缘宽度",
+            we.edge_width_dp as f32,
+            (2., 48., 1.),
+            config::WheelEdgeConfig::default().edge_width_dp as f32,
+            cx,
+            move |cfg, value| {
+                displays::wheel_mut(cfg, &display).edge_width_dp = value.round() as u32
+            },
+        );
         let head = settings_group(cx).child(
             settings_row(cx)
                 .flex_wrap()
                 .child(practice_button(cx, practice::Kind::WheelEdge))
                 .child(
                     row()
-                        .child(note("边缘宽度 dp", cx))
-                        .child(div().w(px(68.)).child(self.input(
+                        .gap_3()
+                        .child("边缘宽度")
+                        .child(div().w(px(180.)).child(width))
+                        .child(div().w(px(68.)).child(self.number_input(
                             "边缘宽度",
-                            we.edge_width_dp.to_string(),
+                            we.edge_width_dp,
+                            2..=48,
                             win,
                             cx,
-                            |s, v| {
-                                if let Ok(n) = v.parse::<u32>() {
-                                    s.numbers.remove("边缘宽度");
-                                    s.draft.wheel_edge.edge_width_dp = n;
-                                } else {
-                                    s.numbers.insert("边缘宽度", v);
-                                }
-                            },
-                        ))),
+                            |settings, width| settings.wheel_mut().edge_width_dp = width,
+                        )))
+                        .child(note("dp", cx)),
                 ),
         );
 
@@ -434,7 +543,7 @@ impl Settings {
                         "we-app-volume",
                         we.app_volume,
                         |settings, enabled| {
-                            settings.draft.wheel_edge.app_volume = enabled;
+                            settings.wheel_mut().app_volume = enabled;
                         },
                     )),
             )
@@ -447,7 +556,7 @@ impl Settings {
                         "we-brightness",
                         we.monitor_brightness,
                         |settings, enabled| {
-                            settings.draft.wheel_edge.monitor_brightness = enabled;
+                            settings.wheel_mut().monitor_brightness = enabled;
                         },
                     )),
             )
@@ -460,7 +569,7 @@ impl Settings {
                         "we-taskbar",
                         we.taskbar_switch,
                         |settings, enabled| {
-                            settings.draft.wheel_edge.taskbar_switch = enabled;
+                            settings.wheel_mut().taskbar_switch = enabled;
                         },
                     )),
             );
@@ -607,34 +716,25 @@ impl Settings {
                         cx,
                         format!("edge-on-{idx}"),
                         current.valid,
-                        move |s, v| match idx {
-                            0 => s.draft.wheel_edge.left.valid = v,
-                            1 => s.draft.wheel_edge.right.valid = v,
-                            2 => s.draft.wheel_edge.top.valid = v,
-                            _ => s.draft.wheel_edge.bottom.valid = v,
-                        },
+                        move |settings, enabled| settings.edge_mut(idx).valid = enabled,
                     ))),
             )
-            .child(
-                self.input("边缘名称", current.name, win, cx, move |s, v| match idx {
-                    0 => s.draft.wheel_edge.left.name = v,
-                    1 => s.draft.wheel_edge.right.name = v,
-                    2 => s.draft.wheel_edge.top.name = v,
-                    _ => s.draft.wheel_edge.bottom.name = v,
-                }),
-            );
+            .child(self.input(
+                "边缘名称",
+                current.name,
+                win,
+                cx,
+                move |settings, name| {
+                    settings.edge_mut(idx).name = name;
+                },
+            ));
         if migrate {
             right = right.child(button(
                 cx,
                 "volume-switch-edge",
                 "切换为系统音量动作",
                 move |s| {
-                    let edge = match idx {
-                        0 => &mut s.draft.wheel_edge.left,
-                        1 => &mut s.draft.wheel_edge.right,
-                        2 => &mut s.draft.wheel_edge.top,
-                        _ => &mut s.draft.wheel_edge.bottom,
-                    };
+                    let edge = s.edge_mut(idx);
                     ensure!(
                         legacy_volume_triplet(edge),
                         "此边缘的动作已变化，请重新检查"
@@ -651,28 +751,25 @@ impl Settings {
         }
         right = right.child(slot_tabs);
         right = self.append_action_list_editor(right, actions, win, cx, move |s| {
-            let e = match idx {
-                0 => &mut s.draft.wheel_edge.left,
-                1 => &mut s.draft.wheel_edge.right,
-                2 => &mut s.draft.wheel_edge.top,
-                _ => &mut s.draft.wheel_edge.bottom,
-            };
+            let edge = s.edge_mut(idx);
             match slot {
-                0 => &mut e.up_actions,
-                1 => &mut e.down_actions,
-                _ => &mut e.press_actions,
+                0 => &mut edge.up_actions,
+                1 => &mut edge.down_actions,
+                _ => &mut edge.press_actions,
             }
         });
 
         col()
             .gap_5()
+            .child(self.display_selector(ModuleId::WheelEdge, win, cx))
             .child(head)
             .child(row().items_start().gap_3().child(left).child(right))
             .child(self.volume_controls(cx))
     }
 
     fn tab_hot_corner(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
-        let hc = self.draft.hot_corner.clone();
+        let hc =
+            crate::enhance::hot_corner::for_display(&self.draft, &self.enhance_display).clone();
         let head = settings_group(cx).child(
             settings_row(cx)
                 .flex_wrap()
@@ -681,34 +778,22 @@ impl Settings {
                     row()
                         .gap_2()
                         .child(note("角落尺寸 dp", cx))
-                        .child(div().w(px(62.)).child(self.input(
+                        .child(div().w(px(62.)).child(self.number_input(
                             "触发角尺寸",
-                            hc.corner_size_dp.to_string(),
+                            hc.corner_size_dp,
+                            2..=48,
                             win,
                             cx,
-                            |s, v| {
-                                if let Ok(n) = v.parse::<u32>() {
-                                    s.numbers.remove("触发角尺寸");
-                                    s.draft.hot_corner.corner_size_dp = n;
-                                } else {
-                                    s.numbers.insert("触发角尺寸", v);
-                                }
-                            },
+                            |settings, value| settings.corners_mut().corner_size_dp = value,
                         )))
                         .child(note("停留 ms", cx))
-                        .child(div().w(px(72.)).child(self.input(
+                        .child(div().w(px(72.)).child(self.number_input(
                             "停留毫秒",
-                            hc.dwell_ms.to_string(),
+                            hc.dwell_ms,
+                            0..=2000,
                             win,
                             cx,
-                            |s, v| {
-                                if let Ok(n) = v.parse::<u64>() {
-                                    s.numbers.remove("停留毫秒");
-                                    s.draft.hot_corner.dwell_ms = n;
-                                } else {
-                                    s.numbers.insert("停留毫秒", v);
-                                }
-                            },
+                            |settings, value| settings.corners_mut().dwell_ms = value,
                         ))),
                 ),
         );
@@ -852,32 +937,25 @@ impl Settings {
                         cx,
                         format!("hc-on-{idx}"),
                         current.valid,
-                        move |s, v| match idx {
-                            0 => s.draft.hot_corner.top_left.valid = v,
-                            1 => s.draft.hot_corner.top_right.valid = v,
-                            2 => s.draft.hot_corner.bottom_left.valid = v,
-                            _ => s.draft.hot_corner.bottom_right.valid = v,
-                        },
+                        move |settings, enabled| settings.corner_mut(idx).valid = enabled,
                     ))),
             )
-            .child(
-                self.input("触发角名称", current.name, win, cx, move |s, v| match idx {
-                    0 => s.draft.hot_corner.top_left.name = v,
-                    1 => s.draft.hot_corner.top_right.name = v,
-                    2 => s.draft.hot_corner.bottom_left.name = v,
-                    _ => s.draft.hot_corner.bottom_right.name = v,
-                }),
-            );
-        right =
-            self.append_action_list_editor(right, current.actions, win, cx, move |s| match idx {
-                0 => &mut s.draft.hot_corner.top_left.actions,
-                1 => &mut s.draft.hot_corner.top_right.actions,
-                2 => &mut s.draft.hot_corner.bottom_left.actions,
-                _ => &mut s.draft.hot_corner.bottom_right.actions,
-            });
+            .child(self.input(
+                "触发角名称",
+                current.name,
+                win,
+                cx,
+                move |settings, name| {
+                    settings.corner_mut(idx).name = name;
+                },
+            ));
+        right = self.append_action_list_editor(right, current.actions, win, cx, move |settings| {
+            &mut settings.corner_mut(idx).actions
+        });
 
         col()
             .gap_3()
+            .child(self.display_selector(ModuleId::HotCorner, win, cx))
             .child(head)
             .child(row().items_start().gap_3().child(grid).child(right))
     }
@@ -1009,34 +1087,22 @@ impl Settings {
                 .flex_wrap()
                 .gap_3()
                 .child(note("最大保留条数", cx))
-                .child(div().w(px(76.)).child(self.input(
+                .child(div().w(px(76.)).child(self.number_input(
                     "剪贴板条数",
-                    cb.max_items.to_string(),
+                    cb.max_items,
+                    6..=100,
                     win,
                     cx,
-                    |s, v| {
-                        if let Ok(n) = v.parse::<usize>() {
-                            s.numbers.remove("剪贴板条数");
-                            s.draft.clipboard.max_items = n;
-                        } else {
-                            s.numbers.insert("剪贴板条数", v);
-                        }
-                    },
+                    |settings, value| settings.draft.clipboard.max_items = value,
                 )))
                 .child(note("单条最大字符数", cx))
-                .child(div().w(px(96.)).child(self.input(
+                .child(div().w(px(96.)).child(self.number_input(
                     "剪贴板字符上限",
-                    cb.max_chars.to_string(),
+                    cb.max_chars,
+                    256..=262144,
                     win,
                     cx,
-                    |s, v| {
-                        if let Ok(n) = v.parse::<usize>() {
-                            s.numbers.remove("剪贴板字符上限");
-                            s.draft.clipboard.max_chars = n;
-                        } else {
-                            s.numbers.insert("剪贴板字符上限", v);
-                        }
-                    },
+                    |settings, value| settings.draft.clipboard.max_chars = value,
                 ))),
         );
         settings_card = settings_card.child(row().child(excl_in).child(button(

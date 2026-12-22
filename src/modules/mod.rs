@@ -53,7 +53,6 @@ impl ModuleId {
         Self::SelectionBar,
     ];
 
-    // 伴随程序由用户手动打开，只有内置模块参与监听、应用规则和动作开关。
     pub fn builtins() -> impl Iterator<Item = Self> {
         Self::AVAILABLE.into_iter().filter(|id| id.is_builtin())
     }
@@ -133,6 +132,10 @@ impl ModuleId {
                 built_in: true,
             },
         }
+    }
+
+    pub const fn supports_scenario(self) -> bool {
+        self.is_builtin() || matches!(self, Self::BongoCat)
     }
 
     pub const fn is_builtin(self) -> bool {

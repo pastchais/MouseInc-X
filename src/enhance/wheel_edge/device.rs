@@ -15,14 +15,18 @@ use windows::Win32::{
     },
     Foundation::{HWND, LPARAM, POINT, WPARAM},
     Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONULL, MonitorFromPoint},
-    UI::WindowsAndMessaging::PostMessageW,
+    UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, PostMessageW},
 };
 
 use super::super::WHEEL_EDGE_EVENT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Command {
-    Volume(u32, u8),
+    Volume {
+        window: isize,
+        process: u32,
+        step: u8,
+    },
     Brightness(isize),
 }
 
@@ -58,7 +62,18 @@ impl Worker {
                         break;
                     }
                     let result = match command {
-                        Command::Volume(pid, step) => volume::adjust_process(pid, steps, step),
+                        Command::Volume {
+                            window,
+                            process,
+                            step,
+                        } => volume::adjust_process(process, steps, step, || {
+                            let current = unsafe { GetForegroundWindow() };
+                            let mut pid = 0;
+                            unsafe { GetWindowThreadProcessId(current, Some(&mut pid)) };
+                            active.strong_count() > 0
+                                && current.0 as isize == window
+                                && pid == process
+                        }),
                         Command::Brightness(monitor) => {
                             adjust_brightness(HMONITOR(monitor as _), steps, &active)
                         }

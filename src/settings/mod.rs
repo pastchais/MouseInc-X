@@ -212,6 +212,14 @@ pub fn run(path: PathBuf, module: Option<ModuleId>) -> Result<()> {
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         for _ in 0..60 {
             if let Ok(hwnd) = unsafe { FindWindowW(None, &HSTRING::from(TITLE)) } {
+                let owner = crate::modules::context::process_path(hwnd)?;
+                ensure!(
+                    config::storage::paths_equal(
+                        std::path::Path::new(&owner),
+                        &std::env::current_exe()?
+                    ),
+                    "另一个版本的设置中心仍在运行。请先关闭旧设置窗口，再从当前托盘打开设置中心。"
+                );
                 if let Some(id) = module {
                     request_module(hwnd, id)?;
                 }

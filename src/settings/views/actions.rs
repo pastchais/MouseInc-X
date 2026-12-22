@@ -144,27 +144,15 @@ impl Settings {
             match self.enhance_tab {
                 Some(0) => &mut self.draft.hotkeys.rules[self.enhance_item].actions[act_idx],
                 Some(1) => {
-                    let edge = match self.enhance_item {
-                        0 => &mut self.draft.wheel_edge.left,
-                        1 => &mut self.draft.wheel_edge.right,
-                        2 => &mut self.draft.wheel_edge.top,
-                        _ => &mut self.draft.wheel_edge.bottom,
-                    };
-                    match self.enhance_slot {
+                    let slot = self.enhance_slot;
+                    let edge = self.edge_mut(self.enhance_item);
+                    match slot {
                         0 => &mut edge.up_actions[act_idx],
                         1 => &mut edge.down_actions[act_idx],
                         _ => &mut edge.press_actions[act_idx],
                     }
                 }
-                Some(2) => {
-                    let corner = match self.enhance_item {
-                        0 => &mut self.draft.hot_corner.top_left,
-                        1 => &mut self.draft.hot_corner.top_right,
-                        2 => &mut self.draft.hot_corner.bottom_left,
-                        _ => &mut self.draft.hot_corner.bottom_right,
-                    };
-                    &mut corner.actions[act_idx]
-                }
+                Some(2) => &mut self.corner_mut(self.enhance_item).actions[act_idx],
                 _ => unreachable!("当前增强页没有动作编辑器"),
             }
         } else {

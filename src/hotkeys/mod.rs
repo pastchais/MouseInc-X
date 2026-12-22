@@ -1,10 +1,9 @@
+pub mod side;
+
 use crate::{
     actions::hotkey_parse::parse,
     config::{Action, Config, Internal},
-    modules::{
-        ModuleId,
-        context::{self, InvocationContext},
-    },
+    modules::{ModuleId, context::InvocationContext},
 };
 use windows::Win32::{
     Foundation::HWND,
@@ -14,6 +13,63 @@ use windows::Win32::{
 };
 
 pub const BASE_ID: i32 = 0x5100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SideShortcut {
+    X1,
+    X1Double,
+    X1Hold,
+    X2,
+    X2Double,
+    X2Hold,
+}
+
+impl SideShortcut {
+    pub const ALL: [Self; 6] = [
+        Self::X1,
+        Self::X1Double,
+        Self::X1Hold,
+        Self::X2,
+        Self::X2Double,
+        Self::X2Hold,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::X1 => "X1",
+            Self::X1Double => "X1Double",
+            Self::X1Hold => "X1Hold",
+            Self::X2 => "X2",
+            Self::X2Double => "X2Double",
+            Self::X2Hold => "X2Hold",
+        }
+    }
+
+    pub fn parse(keys: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|entry| keys.trim().eq_ignore_ascii_case(entry.key()))
+    }
+
+    pub fn button(self) -> crate::gesture::trigger::Button {
+        use crate::gesture::trigger::Button;
+        match self {
+            Self::X1 | Self::X1Double | Self::X1Hold => Button::X1,
+            Self::X2 | Self::X2Double | Self::X2Hold => Button::X2,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::X1 => "侧键 X1 单击",
+            Self::X1Double => "侧键 X1 双击",
+            Self::X1Hold => "侧键 X1 长按",
+            Self::X2 => "侧键 X2 单击",
+            Self::X2Double => "侧键 X2 双击",
+            Self::X2Hold => "侧键 X2 长按",
+        }
+    }
+}
 
 pub struct Hotkeys {
     hwnd: HWND,
@@ -47,9 +103,11 @@ impl Hotkeys {
                 .rules
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.valid)
+                .filter(|(_, rule)| rule.valid && !rule.actions.is_empty())
             {
-                if pause_only && !rule_contains_pause_all(rule) {
+                if SideShortcut::parse(&rule.keys).is_some()
+                    || (pause_only && !is_pause_command(&rule.actions))
+                {
                     continue;
                 }
                 self.register(BASE_ID + idx as i32, &rule.name, &rule.keys);
@@ -98,36 +156,24 @@ impl Hotkeys {
             return None;
         }
         let ctx = InvocationContext::capture().ok()?;
-        let is_pause = rule_contains_pause_all(rule);
-        if !is_pause {
-            if !cfg
-                .module_policy(ModuleId::Hotkeys, &ctx.process_name)
-                .effective
-            {
-                return None;
-            }
-            if cfg.fullscreen_pause.enabled
-                && context::fullscreen_matches(ctx.target_hwnd, &cfg.fullscreen_pause.excluded_apps)
-            {
-                return None;
-            }
+        let is_pause = is_pause_command(&rule.actions);
+        if !is_pause && !cfg.enabled_for(ModuleId::Hotkeys, &ctx.process_name) {
+            return None;
         }
         Some((ctx, rule.actions.clone()))
     }
 }
 
-pub fn actions_contain_pause_all(actions: &[Action]) -> bool {
-    actions.iter().any(|a| match a {
-        Action::Internal {
-            command: Internal::PauseAll,
-        } => true,
-        Action::Sequence { steps } => actions_contain_pause_all(steps),
+pub fn is_pause_command(actions: &[Action]) -> bool {
+    match actions {
+        [
+            Action::Internal {
+                command: Internal::PauseAll,
+            },
+        ] => true,
+        [Action::Sequence { steps }] => is_pause_command(steps),
         _ => false,
-    })
-}
-
-fn rule_contains_pause_all(rule: &crate::config::HotkeyRule) -> bool {
-    actions_contain_pause_all(&rule.actions)
+    }
 }
 
 impl Drop for Hotkeys {
@@ -149,7 +195,9 @@ mod tests {
             name: "坏热键".into(),
             keys: "InvalidKey+???".into(),
             valid: true,
-            actions: vec![],
+            actions: vec![Action::Internal {
+                command: Internal::OpenSettings,
+            }],
         }];
         hk.sync(false, false, &cfg);
         assert_eq!(hk.registered_count(), 0);
@@ -160,7 +208,60 @@ mod tests {
         assert_eq!(hk.conflicts().len(), 1);
         assert!(hk.conflicts()[0].contains("坏热键"));
 
+        cfg.hotkeys.rules[0].actions.clear();
+        hk.sync(true, false, &cfg);
+        assert!(hk.conflicts().is_empty());
+        assert_eq!(hk.registered_count(), 0);
         hk.disable();
         assert!(hk.conflicts().is_empty());
+    }
+
+    #[test]
+    fn side_shortcuts_are_separate_from_keyboard_chords_and_gesture_triggers() -> anyhow::Result<()>
+    {
+        use crate::config::validate;
+        use crate::gesture::trigger::{Button, Trigger};
+        let mut cfg = Config::default();
+        cfg.set_enabled(ModuleId::Hotkeys, true)?;
+        cfg.set_enabled(ModuleId::MouseGesture, true)?;
+        cfg.hotkeys.rules = SideShortcut::ALL
+            .into_iter()
+            .map(|key| HotkeyRule {
+                name: key.label().into(),
+                keys: key.key().into(),
+                valid: true,
+                actions: vec![Action::Internal {
+                    command: Internal::OpenSettings,
+                }],
+            })
+            .collect();
+        validate(&cfg)?;
+        let mut hotkeys = Hotkeys::new(HWND::default());
+        hotkeys.sync(true, false, &cfg);
+        assert_eq!(hotkeys.registered_count(), 0);
+        assert!(hotkeys.conflicts().is_empty());
+        cfg.hotkeys.rules.push(cfg.hotkeys.rules[0].clone());
+        assert!(validate(&cfg).is_err());
+        cfg.hotkeys.rules.last_mut().unwrap().valid = false;
+        cfg.gesture.triggers.push(Trigger {
+            button: Button::X1,
+            ..Default::default()
+        });
+        assert!(validate(&cfg).is_err());
+        cfg.gesture.triggers.last_mut().unwrap().modifiers = crate::gesture::trigger::ALT;
+        validate(&cfg)
+    }
+
+    #[test]
+    fn only_a_standalone_pause_can_interrupt_a_sequence() {
+        let pause = Action::Internal {
+            command: Internal::PauseAll,
+        };
+        assert!(is_pause_command(std::slice::from_ref(&pause)));
+        assert!(is_pause_command(&[Action::Sequence {
+            steps: vec![pause.clone()]
+        }]));
+        assert!(!is_pause_command(&[pause, Action::Delay { ms: 100 }]));
+        assert!(!is_pause_command(&[]));
     }
 }

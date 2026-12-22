@@ -39,7 +39,7 @@ fn detail(cfg: &Config, id: ModuleId) -> String {
             format!("{count} 项已启用")
         }
         ModuleId::ClipboardTools => format!("最近 {} 条", cfg.clipboard.max_items),
-        ModuleId::BongoCat => String::new(),
+        ModuleId::BongoCat => cfg.pet.model.label().into(),
         ModuleId::LiveEcho => format!("停留 {} 毫秒", cfg.live_echo.hold_ms),
         ModuleId::SuperDrag => match cfg.drag_tools.edge {
             crate::drag_tools::Edge::Left => "左侧停靠".into(),
@@ -61,25 +61,33 @@ fn module_exception(
     cfg: &Config,
     status: &Status,
     busy: bool,
-    bongocat_status: BongoCatStatus,
     id: ModuleId,
 ) -> Option<(&'static str, bool)> {
     if !cfg.installed(id) {
         return None;
     }
-    if id == ModuleId::BongoCat {
-        if !cfg.modules.get(&id).copied().unwrap_or(false) {
-            return None;
-        }
-        return match bongocat_status {
-            BongoCatStatus::Pending => Some(("待绑定", false)),
-            BongoCatStatus::NeedsRepair => Some(("需要修复", true)),
-            _ => None,
-        };
-    }
     if status.compatibility_error.is_some() {
         return (cfg.needs_listener(id) || cfg.modules.get(&id).copied().unwrap_or(false))
-            .then_some(("核心需更新", true));
+            .then_some(("核心不匹配", true));
+    }
+    if id == ModuleId::BongoCat && cfg.modules[&id] && status.online {
+        if !status.supports_pet {
+            return Some(("核心需更新", true));
+        }
+        if status.pet_error.is_some() {
+            return Some((
+                if status.running.contains(&id) {
+                    "桌宠异常"
+                } else {
+                    "桌宠未启动"
+                },
+                true,
+            ));
+        }
+        if status.running.contains(&id) {
+            return None;
+        }
+        return Some((status.pause_label().unwrap_or("启动中"), false));
     }
     let app_only = !cfg.modules[&id] && cfg.needs_listener(id);
     if app_only {
@@ -132,13 +140,7 @@ fn status_badge(label: &'static str, issue: bool, cx: &App) -> Div {
 
 impl Settings {
     fn module_exception(&self, id: ModuleId) -> Option<(&'static str, bool)> {
-        module_exception(
-            &self.draft,
-            &self.status,
-            self.busy,
-            self.bongocat.status,
-            id,
-        )
+        module_exception(&self.draft, &self.status, self.busy, id)
     }
 
     pub fn overview_count(&self) -> String {
@@ -387,13 +389,8 @@ impl Settings {
                 );
             }
             if removing {
-                let prompt = if id == ModuleId::BongoCat {
-                    "确认移除本机集成？"
-                } else {
-                    "确认移除？参数会保留"
-                };
                 line = line
-                    .child(note(prompt, cx))
+                    .child(note("确认移除？参数会保留", cx))
                     .child(button(cx, "cancel-remove", "取消", |settings| {
                         settings.removing = None;
                         Ok(())
@@ -406,16 +403,9 @@ impl Settings {
                     ));
             } else if !present {
                 line = line.child(
-                    button(
-                        cx,
-                        format!("install-{id:?}"),
-                        if id == ModuleId::BongoCat {
-                            "添加集成"
-                        } else {
-                            "添加"
-                        },
-                        move |settings| settings.set_module_installed(id, true),
-                    )
+                    button(cx, format!("install-{id:?}"), "添加", move |settings| {
+                        settings.set_module_installed(id, true)
+                    })
                     .accessibility_label(format!("添加 {}", id.label())),
                 );
             } else {
@@ -425,8 +415,6 @@ impl Settings {
                         && self.status.compatibility_error.is_none()
                     {
                         line = line.child(status_badge(label, issue, cx));
-                    } else if id == ModuleId::BongoCat && self.bongocat_failure.is_some() {
-                        line = line.child(status_badge("安装失败", true, cx));
                     }
                     let mut open = Button::new(SharedString::from(format!("edit-{id:?}")))
                         .compact()
@@ -455,6 +443,9 @@ impl Settings {
                     );
                 }
             }
+            if id == ModuleId::BongoCat && !present {
+                line = self.anchor_setting(search::Setting::PetInstall, line, cx);
+            }
             group = group.child(line);
         }
         group
@@ -464,8 +455,8 @@ impl Settings {
         self.draft.set_installed(id, installed)?;
         self.removing = None;
         self.clear_controls();
-        if id == ModuleId::BongoCat {
-            self.refresh_bongocat_status();
+        if installed && id == ModuleId::BongoCat {
+            self.go(search::BONGOCAT);
         }
         if !installed && id == ModuleId::ClipboardTools {
             self.clipboard_items.clear();
@@ -481,7 +472,7 @@ impl Settings {
         let mut options: Vec<_> = ModuleId::AVAILABLE
             .into_iter()
             .map(|module| TrayPin::ToggleModule { module })
-            .chain([TrayPin::OpenRadial, TrayPin::OpenBongoCat])
+            .chain([TrayPin::OpenRadial])
             .filter(|pin| self.draft.tray_pin_available(*pin) || pins.contains(pin))
             .collect();
         options.sort_by_key(|pin| pin.label());
@@ -626,45 +617,33 @@ mod tests {
         let mut runtime = Status::default();
         let id = ModuleId::ClipboardTools;
         cfg.set_installed(id, false)?;
-        assert_eq!(
-            module_exception(&cfg, &runtime, false, BongoCatStatus::Pending, id),
-            None
-        );
+        assert_eq!(module_exception(&cfg, &runtime, false, id), None);
         cfg.set_installed(id, true)?;
-        assert_eq!(
-            module_exception(&cfg, &runtime, false, BongoCatStatus::Pending, id),
-            None
-        );
+        assert_eq!(module_exception(&cfg, &runtime, false, id), None);
         cfg.set_enabled(id, true)?;
-        assert_eq!(
-            module_exception(&cfg, &runtime, false, BongoCatStatus::Pending, id),
-            None
-        );
+        assert_eq!(module_exception(&cfg, &runtime, false, id), None);
 
         runtime.online = true;
         assert_eq!(
-            module_exception(&cfg, &runtime, false, BongoCatStatus::Pending, id),
+            module_exception(&cfg, &runtime, false, id),
             Some(("需要修复", true))
         );
         runtime.running.push(id);
-        assert_eq!(
-            module_exception(&cfg, &runtime, false, BongoCatStatus::Pending, id),
-            None
-        );
+        assert_eq!(module_exception(&cfg, &runtime, false, id), None);
 
         runtime.paused = true;
         assert_eq!(
-            module_exception(&cfg, &runtime, false, BongoCatStatus::Pending, id),
+            module_exception(&cfg, &runtime, false, id),
             Some(("已暂停", false))
         );
         runtime.fullscreen_paused = true;
         assert_eq!(
-            module_exception(&cfg, &runtime, false, BongoCatStatus::Pending, id),
+            module_exception(&cfg, &runtime, false, id),
             Some(("全屏自动暂停", false))
         );
         runtime.manual_paused = true;
         assert_eq!(
-            module_exception(&cfg, &runtime, false, BongoCatStatus::Pending, id),
+            module_exception(&cfg, &runtime, false, id),
             Some(("已暂停", false))
         );
         runtime.manual_paused = false;
@@ -673,8 +652,8 @@ mod tests {
 
         runtime.compatibility_error = Some("需更新".into());
         assert_eq!(
-            module_exception(&cfg, &runtime, false, BongoCatStatus::Pending, id),
-            Some(("核心需更新", true))
+            module_exception(&cfg, &runtime, false, id),
+            Some(("核心不匹配", true))
         );
         runtime.compatibility_error = None;
 
@@ -685,7 +664,7 @@ mod tests {
             .modules
             .insert(id, true);
         assert_eq!(
-            module_exception(&cfg, &runtime, false, BongoCatStatus::Pending, id),
+            module_exception(&cfg, &runtime, false, id),
             Some(("仅按应用", false))
         );
 
@@ -694,66 +673,40 @@ mod tests {
         runtime.running.push(ModuleId::Hotkeys);
         runtime.hotkey_conflicts.push("Ctrl+K 冲突".into());
         assert_eq!(
-            module_exception(
-                &cfg,
-                &runtime,
-                false,
-                BongoCatStatus::Pending,
-                ModuleId::Hotkeys
-            ),
+            module_exception(&cfg, &runtime, false, ModuleId::Hotkeys),
             Some(("热键冲突", true))
         );
         Ok(())
     }
 
     #[::core::prelude::v1::test]
-    fn bongocat_status_uses_the_external_integration_lifecycle() -> anyhow::Result<()> {
+    fn pet_status_tracks_the_render_process() -> anyhow::Result<()> {
         let mut cfg = Config::default();
-        let status = Status::default();
-        cfg.set_installed(ModuleId::BongoCat, false)?;
+        let id = ModuleId::BongoCat;
+        cfg.set_installed(id, true)?;
+        cfg.set_enabled(id, true)?;
+        let mut status = Status::default();
+        status.online = true;
+        status.supports_pet = true;
         assert_eq!(
-            module_exception(
-                &cfg,
-                &status,
-                false,
-                BongoCatStatus::NotAdded,
-                ModuleId::BongoCat,
-            ),
-            None
+            module_exception(&cfg, &status, false, id),
+            Some(("启动中", false))
         );
-        cfg.set_installed(ModuleId::BongoCat, true)?;
-        cfg.set_enabled(ModuleId::BongoCat, true)?;
-        for state in [
-            BongoCatStatus::Pending,
-            BongoCatStatus::Bound,
-            BongoCatStatus::Running,
-        ] {
-            assert_eq!(
-                module_exception(&cfg, &status, false, state, ModuleId::BongoCat),
-                (state == BongoCatStatus::Pending).then_some(("待绑定", false))
-            );
-        }
+        status.running.push(id);
+        assert_eq!(module_exception(&cfg, &status, false, id), None);
+        status.pet_error = Some("表情试播失败".into());
         assert_eq!(
-            module_exception(
-                &cfg,
-                &status,
-                false,
-                BongoCatStatus::NeedsRepair,
-                ModuleId::BongoCat,
-            ),
-            Some(("需要修复", true))
+            module_exception(&cfg, &status, false, id),
+            Some(("桌宠异常", true))
         );
-        cfg.set_enabled(ModuleId::BongoCat, false)?;
+        status.running.clear();
+        status.pet_error = Some("桌宠进程已退出".into());
         assert_eq!(
-            module_exception(
-                &cfg,
-                &status,
-                false,
-                BongoCatStatus::Running,
-                ModuleId::BongoCat,
-            ),
-            None
+            module_exception(&cfg, &status, false, id),
+            Some(("桌宠未启动", true))
         );
+        cfg.set_enabled(id, false)?;
+        assert_eq!(module_exception(&cfg, &status, false, id), None);
         Ok(())
     }
 }

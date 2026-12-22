@@ -179,7 +179,8 @@ impl Review {
                 let rules = edit::rules(g, scope);
                 for (i, rule) in rules.iter().enumerate().filter(|(_, r)| r.valid) {
                     let source = Binding::Gesture(scope, i);
-                    let winner = *first.entry(&rule.sign).or_insert(i);
+                    let key = rule.sign.to_ascii_uppercase();
+                    let winner = *first.entry(key).or_insert(i);
                     if winner != i {
                         review.issues.push((
                             format!(
@@ -220,7 +221,7 @@ impl Review {
                 .rules
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.valid)
+                .filter(|(_, rule)| rule.valid && !rule.actions.is_empty())
             {
                 register(&r.keys, &r.name, Binding::Hotkey(i));
             }
@@ -468,7 +469,9 @@ mod tests {
         let mut cfg = Config::default();
         let mut off = rule("停用项");
         off.valid = false;
-        cfg.gesture.global_rules = vec![off, rule("第一条"), rule("重复")];
+        let mut case_variant = rule("重复");
+        case_variant.sign = "up".into();
+        cfg.gesture.global_rules = vec![off, rule("第一条"), case_variant];
         for name in ["第一组", "第二组"] {
             cfg.gesture.app_groups.push(GestureAppGroup {
                 name: name.into(),

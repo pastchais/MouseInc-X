@@ -95,7 +95,23 @@ fn serve(file: File, owner: u64, hwnd: usize, queue: Sender<Call>) -> Result<()>
     let mut preview = false;
     let mut practice = false;
     let result = (|| -> Result<()> {
-        while let Some(msg) = read::<Request>(&mut reader)? {
+        while let Some(bytes) = read_frame(&mut reader)? {
+            let msg = match serde_json::from_slice::<Message<Request>>(&bytes) {
+                Ok(msg) => msg,
+                Err(error) => {
+                    let envelope: Message<serde::de::IgnoredAny> = serde_json::from_slice(&bytes)?;
+                    let reason = if envelope.version != VERSION {
+                        "不支持的协议版本".to_owned()
+                    } else {
+                        format!(
+                            "设置请求格式不兼容（第 {} 列）。请关闭旧设置窗口，从当前托盘重新打开设置中心。",
+                            error.column()
+                        )
+                    };
+                    write(reader.get_mut(), envelope.request_id, Reply::Error(reason))?;
+                    continue;
+                }
+            };
             let exiting = matches!(msg.body, Request::ExitForUpdate(_));
             let next_practice = match &msg.body {
                 Request::SetPractice(active) => *active,
@@ -103,7 +119,10 @@ fn serve(file: File, owner: u64, hwnd: usize, queue: Sender<Call>) -> Result<()>
             };
             let next = match msg.body {
                 Request::ApplyPreview(_) => true,
-                Request::CancelPreview | Request::SaveConfig(_) | Request::ReloadConfig => false,
+                Request::CancelPreview
+                | Request::SaveConfig(_)
+                | Request::SaveChanges { .. }
+                | Request::ReloadConfig => false,
                 _ => preview,
             };
             let answer = if msg.version == VERSION {
@@ -111,7 +130,7 @@ fn serve(file: File, owner: u64, hwnd: usize, queue: Sender<Call>) -> Result<()>
             } else {
                 Reply::Error("不支持的协议版本".into())
             };
-            if matches!(answer, Reply::Ok) {
+            if matches!(answer, Reply::Ok | Reply::Config(_)) {
                 preview = next;
                 practice = next_practice;
             }

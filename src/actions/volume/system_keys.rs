@@ -1,338 +1,335 @@
-use super::feedback::{SoundPayload, SoundSpec, resolve_payload};
-use crate::{
-    config::{VolumeConfig, VolumeOp},
-    pointer::down,
+use super::{
+    Endpoint,
+    feedback::{Level, sound_bytes},
 };
-use anyhow::{Context, Result, ensure};
+use crate::{
+    actions::input_sim,
+    config::{VolumeConfig, VolumeOp},
+    diagnostics::{Event, record},
+};
+use anyhow::{Result, ensure};
 use std::{
-    marker::PhantomData,
-    sync::{Arc, Condvar, Mutex, OnceLock},
+    sync::{Arc, Condvar, LazyLock, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
 use windows::{
-    Win32::{
-        Foundation::RPC_E_CHANGED_MODE,
-        Media::Audio::Endpoints::IAudioEndpointVolume,
-        Media::Audio::{
-            IMMDeviceEnumerator, MMDeviceEnumerator, PlaySoundA, PlaySoundW, SND_ALIAS, SND_ASYNC,
-            SND_MEMORY, SND_NODEFAULT, SND_SYNC, eMultimedia, eRender,
-        },
-        System::Com::{
-            CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-        },
-        UI::Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-            KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
-        },
-    },
-    core::{PCSTR, w},
+    Win32::Media::Audio::{PlaySoundA, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_SYNC},
+    core::PCSTR,
 };
 
 pub(crate) const VOLUME_UP: u16 = 175;
 pub(crate) const VOLUME_DOWN: u16 = 174;
 pub(crate) const VOLUME_MUTE: u16 = 173;
 const MIN_FEEDBACK_GAP: Duration = Duration::from_millis(65);
+const COLD_AFTER: Duration = Duration::from_secs(5);
+const VERIFY_LIMIT: Duration = Duration::from_millis(120);
+const VERIFY_INTERVAL: Duration = Duration::from_millis(4);
 
-struct Apartment(PhantomData<*mut ()>);
-
-impl Apartment {
-    fn enter() -> Result<Option<Self>> {
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        if hr == RPC_E_CHANGED_MODE {
-            return Ok(None);
-        }
-        hr.ok().context("初始化 Windows 音频组件失败")?;
-        Ok(Some(Self(PhantomData)))
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        unsafe { CoUninitialize() };
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Level {
-    pub(crate) scalar: f32,
-    pub(crate) percent: u8,
-    pub(crate) muted: bool,
-}
-
-impl Level {
-    pub(crate) fn audible(self) -> bool {
-        !self.muted && self.percent > 0 && self.scalar > 0.0
-    }
-}
-
-pub(crate) fn should_play(vk: u16, before: Level, after: Level, mute_sound: bool) -> bool {
-    if vk == VOLUME_MUTE {
-        return mute_sound && !after.muted && after.audible();
-    }
-    before.scalar != after.scalar
-        && (after.audible() || (mute_sound && after.muted && after.percent > 0))
-}
-
-pub(crate) fn is_volume_key(vk: u16) -> bool {
-    matches!(vk, VOLUME_UP | VOLUME_DOWN | VOLUME_MUTE)
-}
-
-fn endpoint() -> Result<IAudioEndpointVolume> {
-    unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                .context("无法连接 Windows 音频服务")?;
-        let device = enumerator
-            .GetDefaultAudioEndpoint(eRender, eMultimedia)
-            .context("默认音频输出设备不可用")?;
-        device
-            .Activate(CLSCTX_ALL, None)
-            .context("默认输出设备不支持系统音量控制")
-    }
-}
-
-fn read_level(endpoint: &IAudioEndpointVolume) -> Result<Level> {
-    let scalar = unsafe {
-        endpoint
-            .GetMasterVolumeLevelScalar()
-            .context("读取输出音量失败")?
-    };
-    let muted = unsafe { endpoint.GetMute().context("读取静音状态失败")? }.as_bool();
-    let scalar = scalar.clamp(0.0, 1.0);
-    Ok(Level {
-        scalar,
-        percent: (scalar * 100.0).round() as u8,
-        muted,
-    })
-}
-
-fn key_input(vk: u16, up: bool) -> INPUT {
-    let mut flags = KEYBD_EVENT_FLAGS::default();
-    if up {
-        flags |= KEYEVENTF_KEYUP;
-    }
-    if matches!(vk, 173..=179 | 91 | 92 | 163 | 165) {
-        flags |= KEYEVENTF_EXTENDEDKEY;
-    }
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk),
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
-    }
-}
-
-/// 注入原生媒体音量键，唤醒 Windows 原生音量变化条。
-/// 发送前先释放当前按下的修饰键，避免热键场景下壳层忽略带修饰的音量键。
-pub(crate) fn send_native_volume_key(vk: u16, repeat: usize) -> Result<()> {
-    ensure!(is_volume_key(vk), "无效的系统音量键");
-    let count = repeat.clamp(1, 25);
-    let mut events = Vec::with_capacity(8 + count * 2);
-    for (generic, left, right) in [(18, 164, 165), (17, 162, 163), (16, 160, 161), (0, 91, 92)] {
-        let start = events.len();
-        for mod_vk in [left, right] {
-            if down(mod_vk) {
-                events.push(key_input(mod_vk, true));
-            }
-        }
-        if generic != 0 && events.len() == start && down(generic) {
-            events.push(key_input(generic, true));
+fn native_key(op: VolumeOp) -> (u16, usize) {
+    match op {
+        VolumeOp::Up => (VOLUME_UP, 1),
+        VolumeOp::Down => (VOLUME_DOWN, 1),
+        VolumeOp::ToggleMute => (VOLUME_MUTE, 1),
+        VolumeOp::WheelSteps(steps) => {
+            let key = if steps > 0 { VOLUME_UP } else { VOLUME_DOWN };
+            (key, usize::from(steps.unsigned_abs().min(25)))
         }
     }
-    for _ in 0..count {
-        events.push(key_input(vk, false));
-        events.push(key_input(vk, true));
+}
+
+pub(super) fn send_native_volume_key(op: VolumeOp) -> Result<()> {
+    let (key, count) = native_key(op);
+    if count != 0 {
+        input_sim::media_key(key, count)?;
     }
-    let sent = unsafe { SendInput(&events, size_of::<INPUT>() as i32) };
-    ensure!(sent as usize == events.len(), "发送系统音量按键失败");
     Ok(())
 }
 
-fn expects_level_change(vk: u16, before: Level) -> bool {
-    match vk {
-        VOLUME_UP => before.percent < 100 || before.muted,
-        VOLUME_DOWN => before.percent > 0 || before.muted,
-        VOLUME_MUTE => true,
-        _ => false,
+fn expects_change(op: VolumeOp, before: Level) -> bool {
+    match op {
+        VolumeOp::Up | VolumeOp::WheelSteps(1..) => before.scalar < 1.0 || before.muted,
+        VolumeOp::Down | VolumeOp::WheelSteps(..=-1) => before.scalar > 0.0 || before.muted,
+        VolumeOp::ToggleMute => true,
+        VolumeOp::WheelSteps(0) => false,
     }
 }
 
-fn poll_after_level(endpoint: &IAudioEndpointVolume, vk: u16, before: Level) -> Result<Level> {
-    if !expects_level_change(vk, before) {
-        return read_level(endpoint);
+fn should_play(op: VolumeOp, before: Level, after: Level, on_unmute: bool) -> bool {
+    if !after.audible() {
+        return false;
     }
-    let start = Instant::now();
+    if op == VolumeOp::ToggleMute || before.muted && before.scalar == after.scalar {
+        return on_unmute && before.muted;
+    }
+    before.scalar != after.scalar
+}
+
+fn verify_native(
+    before: Level,
+    mut read: impl FnMut() -> Result<Level>,
+    elapsed: impl Fn() -> Duration,
+    mut wait: impl FnMut(Duration) -> bool,
+) -> Result<Level, Event> {
     loop {
-        let after = read_level(endpoint)?;
-        if after.percent != before.percent || after.muted != before.muted {
+        let after = read().map_err(|_| Event::VolumeReadFailed)?;
+        if after.scalar != before.scalar || after.muted != before.muted {
             return Ok(after);
         }
-        if start.elapsed() >= Duration::from_millis(32) {
-            return Ok(after);
+        let remaining = VERIFY_LIMIT.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Err(Event::VolumeVerifyTimeout);
         }
-        thread::sleep(Duration::from_millis(4));
+        if wait(VERIFY_INTERVAL.min(remaining)) {
+            return Err(Event::VolumeCancelled);
+        }
     }
 }
 
-/// 异步抢占式播放：停止/覆盖上一帧音频避免叠加，同时保证 `Owned` 缓冲区在播放结束前绝不被释放。
+static PLAYER: LazyLock<Mutex<Player>> = LazyLock::new(Mutex::default);
+
+#[derive(Default)]
 struct Player {
-    owned: Option<Arc<Vec<u8>>>,
+    playing: Option<Arc<Vec<u8>>>,
+    last_start: Option<Instant>,
+    audible_at: Option<Instant>,
+    device: String,
 }
 
 impl Player {
-    fn new() -> Self {
-        Self { owned: None }
+    fn stop(&mut self) -> Result<()> {
+        if self.playing.is_some() {
+            ensure!(
+                unsafe { PlaySoundA(PCSTR::null(), None, SND_SYNC) }.as_bool(),
+                "无法停止上次提示音"
+            );
+            self.playing = None;
+        }
+        self.audible_at = None;
+        Ok(())
     }
 
-    fn stop_if_owned_changes(&mut self, incoming: Option<&Arc<Vec<u8>>>) {
-        let must_stop = match (&self.owned, incoming) {
-            (Some(prev), Some(next)) => !Arc::ptr_eq(prev, next),
-            (Some(_), None) => true,
-            (None, _) => false,
+    fn cold(&self, device: &str, now: Instant) -> bool {
+        self.device != device
+            || self
+                .last_start
+                .is_none_or(|start| now.duration_since(start) >= COLD_AFTER)
+    }
+
+    fn play(&mut self, device: &str, bytes: Arc<Vec<u8>>, lead_ms: u8) -> Result<()> {
+        if self
+            .playing
+            .as_ref()
+            .is_some_and(|previous| !Arc::ptr_eq(previous, &bytes))
+        {
+            self.stop()?;
+        }
+        let started = unsafe {
+            PlaySoundA(
+                PCSTR(bytes.as_ptr()),
+                None,
+                SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+            )
         };
-        if must_stop {
-            unsafe {
-                let _ = PlaySoundA(PCSTR::null(), None, SND_SYNC);
-            }
-            self.owned = None;
-        }
-    }
-
-    fn play_payload(&mut self, payload: SoundPayload) -> bool {
-        match payload {
-            SoundPayload::Static(bytes) => {
-                self.stop_if_owned_changes(None);
-                unsafe {
-                    PlaySoundA(
-                        PCSTR(bytes.as_ptr()),
-                        None,
-                        SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-                    )
-                    .as_bool()
-                }
-            }
-            SoundPayload::Owned(bytes) => {
-                self.stop_if_owned_changes(Some(&bytes));
-                let ptr = bytes.as_ptr();
-                self.owned = Some(bytes);
-                unsafe {
-                    PlaySoundA(PCSTR(ptr), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT).as_bool()
-                }
-            }
-            SoundPayload::SystemAlias => {
-                self.stop_if_owned_changes(None);
-                unsafe {
-                    PlaySoundW(
-                        w!("SystemDefault"),
-                        None,
-                        SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
-                    )
-                    .as_bool()
-                }
-            }
-        }
+        ensure!(
+            started.as_bool(),
+            "提示音播放失败，请检查默认输出设备和音频服务"
+        );
+        self.playing = Some(bytes);
+        self.device = device.to_owned();
+        let now = Instant::now();
+        self.last_start = Some(now);
+        self.audible_at = Some(now + Duration::from_millis(u64::from(lead_ms)));
+        Ok(())
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum FeedbackTask {
-    Play(SoundSpec),
-    VerifyNative {
-        vk: u16,
-        before: Level,
-        spec: SoundSpec,
-        mute_sound: bool,
-    },
+struct FeedbackTask {
+    device: String,
+    before: Level,
+    op: VolumeOp,
+    after: Option<Level>,
+    options: VolumeConfig,
 }
 
-/// 单槽最新值合并：连续滚动覆盖旧帧，绝不积压拖尾连响。
+#[derive(Default)]
+struct Pending {
+    latest: Option<Arc<FeedbackTask>>,
+    stop: bool,
+}
+
+impl Pending {
+    fn current(&self, task: &Arc<FeedbackTask>) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|last| Arc::ptr_eq(last, task))
+    }
+}
+
+#[derive(Default)]
 struct FeedbackSlot {
-    latest: Mutex<Option<FeedbackTask>>,
+    pending: Mutex<Pending>,
     wake: Condvar,
 }
 
 impl FeedbackSlot {
-    fn new() -> Self {
-        Self {
-            latest: Mutex::new(None),
-            wake: Condvar::new(),
+    fn push(&self, mut task: FeedbackTask) {
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(previous) = &pending.latest
+            && previous.device == task.device
+            && previous.options == task.options
+            && task.op != VolumeOp::ToggleMute
+            && native_key(previous.op).0 == native_key(task.op).0
+        {
+            task.before = previous.before;
         }
-    }
-
-    fn push(&self, task: FeedbackTask) -> Result<()> {
-        let mut slot = self
-            .latest
-            .lock()
-            .map_err(|_| anyhow::anyhow!("音量反馈锁异常"))?;
-        *slot = Some(task);
+        pending.latest = Some(Arc::new(task));
         self.wake.notify_one();
-        Ok(())
     }
 
-    fn take_blocking(&self) -> Option<FeedbackTask> {
-        let mut slot = self.latest.lock().ok()?;
-        while slot.is_none() {
-            slot = self.wake.wait(slot).ok()?;
+    fn cancel(&self) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.latest = None;
+        pending.stop = true;
+        self.wake.notify_one();
+    }
+
+    fn wait(&self) -> Option<Arc<FeedbackTask>> {
+        let pending = self.pending.lock().unwrap();
+        let next = self
+            .wake
+            .wait_while(pending, |queue| !queue.stop && queue.latest.is_none())
+            .unwrap();
+        if next.stop {
+            return None;
         }
-        slot.take()
+        next.latest.clone()
     }
 
-    fn try_take(&self) -> Option<FeedbackTask> {
-        self.latest.lock().ok()?.take()
+    fn take_stop(&self) -> bool {
+        std::mem::take(&mut self.pending.lock().unwrap().stop)
+    }
+
+    fn clear_for_preview(&self) {
+        *self.pending.lock().unwrap() = Pending::default();
+        self.wake.notify_one();
+    }
+
+    fn interrupted(&self, task: &Arc<FeedbackTask>, timeout: Duration) -> bool {
+        let pending = self.pending.lock().unwrap();
+        let (pending, _) = self
+            .wake
+            .wait_timeout_while(pending, timeout, |queue| queue.current(task))
+            .unwrap();
+        !pending.current(task)
+    }
+
+    fn finish(&self, task: &Arc<FeedbackTask>) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        if !pending.current(task) {
+            return false;
+        }
+        pending.latest = None;
+        true
     }
 }
 
-fn resolve_task(task: FeedbackTask) -> Option<SoundSpec> {
-    match task {
-        FeedbackTask::Play(spec) => Some(spec),
-        FeedbackTask::VerifyNative {
-            vk,
-            before,
-            spec,
-            mute_sound,
-        } => {
-            let _apartment = Apartment::enter().ok()?;
-            let ep = endpoint().ok()?;
-            let after = poll_after_level(&ep, vk, before).ok()?;
-            should_play(vk, before, after, mute_sound).then_some(spec)
-        }
+fn check_device(expected: &str, current: &str) -> Result<(), Event> {
+    if current != expected {
+        return Err(Event::VolumeEndpointChanged);
     }
+    Ok(())
 }
 
-fn playback_slot() -> Result<&'static Arc<FeedbackSlot>> {
-    static PLAYBACK: OnceLock<std::result::Result<Arc<FeedbackSlot>, String>> = OnceLock::new();
+fn current_level(expected_device: &str) -> Result<Level, Event> {
+    let endpoint = Endpoint::current().map_err(|_| Event::VolumeEndpointFailed)?;
+    check_device(expected_device, &endpoint.id)?;
+    endpoint.level().map_err(|_| Event::VolumeReadFailed)
+}
+
+fn play_task(task: &Arc<FeedbackTask>, slot: &FeedbackSlot) -> Result<(), Event> {
+    let start = Instant::now();
+    let after = match task.after {
+        Some(level) => Ok(level),
+        None => {
+            let endpoint = Endpoint::current().map_err(|_| Event::VolumeEndpointFailed)?;
+            check_device(&task.device, &endpoint.id)?;
+            verify_native(
+                task.before,
+                || endpoint.level(),
+                || start.elapsed(),
+                |wait| slot.interrupted(task, wait),
+            )
+        }
+    };
+    record(Event::VolumeReadback {
+        mode: task.options.effective_osd_mode(),
+        elapsed_ms: start.elapsed().as_millis() as u32,
+    });
+    let after = after?;
+    if !should_play(task.op, task.before, after, task.options.mute_sound) {
+        return Err(Event::VolumeUnchanged);
+    }
+    let (cold, audible_at) = {
+        let player = PLAYER.lock().unwrap();
+        (player.cold(&task.device, Instant::now()), player.audible_at)
+    };
+    if !cold && let Some(audible) = audible_at {
+        let now = Instant::now();
+        if now < audible
+            || slot.interrupted(
+                task,
+                (audible + MIN_FEEDBACK_GAP).saturating_duration_since(now),
+            )
+        {
+            return Err(Event::VolumeCancelled);
+        }
+    }
+    let bytes = sound_bytes(&task.options, cold).map_err(|_| Event::VolumeSoundInvalid)?;
+    let level = current_level(&task.device)?;
+    if !should_play(task.op, task.before, level, task.options.mute_sound) {
+        return Err(Event::VolumeUnchanged);
+    }
+    let mut player = PLAYER.lock().unwrap();
+    if !slot.finish(task) {
+        return Err(Event::VolumeCancelled);
+    }
+    let lead_ms = if cold { task.options.cold_start_ms } else { 0 };
+    player
+        .play(&task.device, bytes, lead_ms)
+        .map_err(|_| Event::VolumePlayFailed)
+}
+
+static PLAYBACK: OnceLock<Result<Arc<FeedbackSlot>, String>> = OnceLock::new();
+
+fn playback_slot() -> Result<&'static FeedbackSlot> {
     match PLAYBACK.get_or_init(|| {
-        let slot = Arc::new(FeedbackSlot::new());
+        let slot = Arc::new(FeedbackSlot::default());
         let worker_slot = slot.clone();
         thread::Builder::new()
             .name("MouseInc-X volume feedback".into())
             .spawn(move || {
-                let mut player = Player::new();
-                let mut last_played: Option<Instant> = None;
-                while let Some(mut task) = worker_slot.take_blocking() {
-                    if let Some(last) = last_played {
-                        let elapsed = last.elapsed();
-                        if elapsed < MIN_FEEDBACK_GAP {
-                            thread::sleep(MIN_FEEDBACK_GAP - elapsed);
-                            if let Some(newer) = worker_slot.try_take() {
-                                task = newer;
-                            }
+                loop {
+                    let Some(task) = worker_slot.wait() else {
+                        let mut player = PLAYER.lock().unwrap();
+                        if worker_slot.take_stop() && player.stop().is_err() {
+                            record(Event::VolumePlayFailed);
                         }
-                    }
-                    let Some(spec) = resolve_task(task) else {
                         continue;
                     };
-                    let Ok(payload) = resolve_payload(&spec, false) else {
-                        continue;
-                    };
-                    last_played = Some(Instant::now());
-                    if !player.play_payload(payload) {
-                        crate::diagnostics::record(crate::diagnostics::Event::DispatchFailed);
+                    match play_task(&task, &worker_slot) {
+                        Ok(()) => record(Event::VolumePlayStarted),
+                        Err(event) => {
+                            let mut player = PLAYER.lock().unwrap();
+                            if worker_slot.finish(&task)
+                                && event == Event::VolumeEndpointChanged
+                                && player.stop().is_err()
+                            {
+                                record(Event::VolumePlayFailed);
+                            }
+                            drop(player);
+                            record(event);
+                        }
                     }
                 }
             })
@@ -344,235 +341,239 @@ fn playback_slot() -> Result<&'static Arc<FeedbackSlot>> {
     }
 }
 
-pub(crate) fn queue_feedback(options: &VolumeConfig) -> Result<()> {
-    playback_slot()?.push(FeedbackTask::Play(SoundSpec::from_config(options)))
+pub(super) fn cancel_feedback() {
+    if let Some(Ok(slot)) = PLAYBACK.get() {
+        slot.cancel();
+    } else if PLAYER.lock().unwrap().stop().is_err() {
+        record(Event::VolumePlayFailed);
+    }
 }
 
-pub(crate) fn queue_native_verify(
-    op: VolumeOp,
+pub(super) fn queue_feedback(
+    device: String,
     before: Level,
+    op: VolumeOp,
+    after: Option<Level>,
     options: &VolumeConfig,
 ) -> Result<()> {
-    let vk = match op {
-        VolumeOp::Up | VolumeOp::WheelSteps(1..) => VOLUME_UP,
-        VolumeOp::Down | VolumeOp::WheelSteps(..=-1) => VOLUME_DOWN,
-        VolumeOp::ToggleMute => VOLUME_MUTE,
-        VolumeOp::WheelSteps(0) => return Ok(()),
-    };
-    playback_slot()?.push(FeedbackTask::VerifyNative {
-        vk,
-        before,
-        spec: SoundSpec::from_config(options),
-        mute_sound: options.mute_sound,
-    })
-}
-
-#[cfg(feature = "settings-ui")]
-pub(crate) fn play_preview_immediate(options: &VolumeConfig) -> Result<()> {
-    static PREVIEW_PLAYER: OnceLock<Mutex<Player>> = OnceLock::new();
-    let payload = resolve_payload(&SoundSpec::from_config(options), true)?;
-    let mutex = PREVIEW_PLAYER.get_or_init(|| Mutex::new(Player::new()));
-    let mut player = mutex
-        .lock()
-        .map_err(|_| anyhow::anyhow!("音量试听播放器状态异常"))?;
-    ensure!(
-        player.play_payload(payload),
-        "试听播放失败，请检查默认输出设备和音频服务"
-    );
-    Ok(())
-}
-
-pub(crate) fn adjust_key(vk: u16) -> Result<()> {
-    ensure!(is_volume_key(vk), "无效的系统音量键");
-    let _apartment = Apartment::enter()?;
-    let ep = endpoint()?;
-    let before = read_level(&ep)?;
-    send_native_volume_key(vk, 1)?;
-    let defaults = VolumeConfig::default();
-    if expects_level_change(vk, before) {
-        playback_slot()?.push(FeedbackTask::VerifyNative {
-            vk,
-            before,
-            spec: SoundSpec::from_config(&defaults),
-            mute_sound: defaults.mute_sound,
-        })?;
+    if !options.preview_sound
+        || op == VolumeOp::ToggleMute && (!options.mute_sound || !before.muted)
+    {
+        cancel_feedback();
+        return Ok(());
     }
+    if after.is_some_and(|level| !should_play(op, before, level, options.mute_sound))
+        || !expects_change(op, before)
+    {
+        record(Event::VolumeUnchanged);
+        if !after.unwrap_or(before).audible() {
+            cancel_feedback();
+        }
+        return Ok(());
+    }
+    playback_slot()?.push(FeedbackTask {
+        device,
+        before,
+        op,
+        after,
+        options: options.clone(),
+    });
     Ok(())
+}
+
+pub(super) fn play_preview_immediate(options: &VolumeConfig, device: &str) -> Result<()> {
+    let cold = PLAYER.lock().unwrap().cold(device, Instant::now());
+    let bytes = sound_bytes(options, cold).inspect_err(|_| record(Event::VolumeSoundInvalid))?;
+    let level = current_level(device).map_err(|event| {
+        record(event);
+        anyhow::anyhow!("默认输出设备已变化或不可用，请重新试听")
+    })?;
+    ensure!(level.audible(), "默认输出已静音或音量为零");
+    let mut player = PLAYER.lock().unwrap();
+    if let Some(Ok(slot)) = PLAYBACK.get() {
+        slot.clear_for_preview();
+    }
+    player
+        .play(device, bytes, if cold { options.cold_start_ms } else { 0 })
+        .inspect_err(|_| record(Event::VolumePlayFailed))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::VolumeSoundStyle;
+    use std::cell::Cell;
 
     #[test]
-    fn recognizes_only_plain_system_volume_keys() {
-        assert!(is_volume_key(VOLUME_UP));
-        assert!(is_volume_key(VOLUME_DOWN));
-        assert!(is_volume_key(VOLUME_MUTE));
-        assert!(!is_volume_key(179));
-    }
-
-    #[test]
-    fn muted_or_zero_levels_are_not_audible() {
-        assert!(
-            !Level {
-                scalar: 0.0,
-                percent: 0,
-                muted: false
+    fn native_readback_handles_delayed_changes_and_times_out_without_playing() {
+        let before = Level::new(0.5, false);
+        let after = Level::new(0.52, false);
+        for delay in [0, 8, 24, 32, 36, 60, 100, 120, 124] {
+            let now = Cell::new(Duration::ZERO);
+            let result = verify_native(
+                before,
+                || {
+                    Ok(if now.get() >= Duration::from_millis(delay) {
+                        after
+                    } else {
+                        before
+                    })
+                },
+                || now.get(),
+                |step| {
+                    now.set(now.get() + step);
+                    false
+                },
+            );
+            if delay > 120 {
+                assert_eq!(result, Err(Event::VolumeVerifyTimeout));
+            } else {
+                assert_eq!(result, Ok(after));
             }
-            .audible()
-        );
-        assert!(
-            !Level {
-                scalar: 0.8,
-                percent: 80,
-                muted: true
-            }
-            .audible()
-        );
-        assert!(
-            Level {
-                scalar: 0.8,
-                percent: 80,
-                muted: false
-            }
-            .audible()
-        );
+            assert_eq!(now.get(), Duration::from_millis(delay.min(120)));
+        }
     }
 
     #[test]
-    fn volume_feedback_skips_mute_zero_and_unchanged_levels_unless_mute_sound_enabled() {
-        let normal = Level {
-            scalar: 0.5,
-            percent: 50,
-            muted: false,
+    fn native_readback_compares_raw_level_and_mute_and_stops_on_new_requests() {
+        let before = Level::new(0.995, false);
+        let full = Level::new(1.0, false);
+        let muted = Level {
+            muted: true,
+            ..before
         };
-        assert!(should_play(
-            VOLUME_UP,
-            normal,
-            Level {
-                scalar: 0.52,
-                percent: 52,
-                ..normal
-            },
-            false,
-        ));
-        assert!(!should_play(VOLUME_UP, normal, normal, false));
-        assert!(!should_play(
-            VOLUME_MUTE,
-            normal,
-            Level {
-                scalar: 0.5,
-                muted: true,
-                ..normal
-            },
-            false,
-        ));
-        assert!(should_play(
-            VOLUME_MUTE,
-            Level {
-                muted: true,
-                ..normal
-            },
-            normal,
-            true,
-        ));
-        assert!(!should_play(
-            VOLUME_DOWN,
-            Level {
-                scalar: 0.02,
-                percent: 2,
-                ..normal
-            },
-            Level {
-                scalar: 0.0,
-                percent: 0,
-                ..normal
-            },
-            false,
-        ));
-        assert!(!should_play(
-            VOLUME_UP,
-            Level {
-                scalar: 1.0,
-                percent: 100,
-                ..normal
-            },
-            Level {
-                scalar: 1.0,
-                percent: 100,
-                ..normal
-            },
-            false,
-        ));
-        assert!(!should_play(
-            VOLUME_UP,
-            Level {
-                scalar: 0.4,
-                percent: 40,
-                muted: true,
-            },
-            Level {
-                scalar: 0.42,
-                percent: 42,
-                muted: true,
-            },
-            false,
-        ));
-        assert!(should_play(
-            VOLUME_UP,
-            Level {
-                scalar: 0.4,
-                percent: 40,
-                muted: true,
-            },
-            Level {
-                scalar: 0.42,
-                percent: 42,
-                muted: true,
-            },
-            true,
-        ));
-    }
-
-    #[test]
-    fn raw_scalar_detects_changes_hidden_by_rounded_percent() {
-        let before = Level {
-            scalar: 0.995,
-            percent: 100,
-            muted: false,
-        };
-        let after = Level {
-            scalar: 1.0,
-            percent: 100,
-            muted: false,
-        };
-        assert!(should_play(VOLUME_UP, before, after, false));
-        assert!(!should_play(VOLUME_UP, after, after, false));
-    }
-
-    #[test]
-    fn single_slot_coalesces_rapid_requests_to_latest_value() -> Result<()> {
-        let slot = FeedbackSlot::new();
-        for style in [
-            VolumeSoundStyle::Bubble,
-            VolumeSoundStyle::Crisp,
-            VolumeSoundStyle::System,
-        ] {
-            slot.push(FeedbackTask::Play(SoundSpec {
-                style,
-                custom_path: None,
-            }))?;
+        assert_eq!(before.percent, full.percent);
+        assert!(expects_change(VolumeOp::Up, before));
+        assert!(!expects_change(VolumeOp::Up, full));
+        assert!(should_play(VolumeOp::Up, before, full, false));
+        for after in [full, muted] {
+            assert_eq!(
+                verify_native(before, || Ok(after), || Duration::ZERO, |_| panic!()),
+                Ok(after)
+            );
         }
         assert_eq!(
-            slot.try_take(),
-            Some(FeedbackTask::Play(SoundSpec {
-                style: VolumeSoundStyle::System,
-                custom_path: None,
-            }))
+            verify_native(before, || Ok(before), || Duration::ZERO, |_| true),
+            Err(Event::VolumeCancelled)
         );
-        assert_eq!(slot.try_take(), None);
-        Ok(())
+        assert_eq!(
+            verify_native(
+                before,
+                || anyhow::bail!("read"),
+                || Duration::ZERO,
+                |_| panic!()
+            ),
+            Err(Event::VolumeReadFailed)
+        );
+        assert_eq!(
+            check_device("speaker", "headset"),
+            Err(Event::VolumeEndpointChanged)
+        );
+    }
+
+    #[test]
+    fn both_paths_require_an_audible_change_and_unmute_is_opt_in() {
+        let normal = Level::new(0.5, false);
+        let muted = Level::new(0.5, true);
+        for sound in [true, false] {
+            assert!(!should_play(VolumeOp::ToggleMute, normal, muted, sound));
+            assert_eq!(
+                should_play(VolumeOp::ToggleMute, muted, normal, sound),
+                sound
+            );
+            assert!(!should_play(
+                VolumeOp::Down,
+                normal,
+                Level::new(0., false),
+                sound
+            ));
+            assert!(!should_play(VolumeOp::Up, normal, normal, sound));
+            assert!(!should_play(
+                VolumeOp::Up,
+                muted,
+                Level::new(0.6, true),
+                sound
+            ));
+            assert!(should_play(
+                VolumeOp::Up,
+                normal,
+                Level::new(0.6, false),
+                sound
+            ));
+        }
+        assert_eq!(native_key(VolumeOp::WheelSteps(-2)), (VOLUME_DOWN, 2));
+        assert_eq!(native_key(VolumeOp::WheelSteps(90)), (VOLUME_UP, 25));
+    }
+
+    fn task(op: VolumeOp, percent: u8) -> FeedbackTask {
+        FeedbackTask {
+            device: "speaker".into(),
+            before: Level::new(f32::from(percent) / 100.0, false),
+            op,
+            after: None,
+            options: VolumeConfig::default(),
+        }
+    }
+
+    #[test]
+    fn latest_task_preserves_first_level_even_during_verification() {
+        let slot = FeedbackSlot::default();
+        slot.push(task(VolumeOp::Up, 94));
+        let first = slot.wait().unwrap();
+        slot.push(task(VolumeOp::WheelSteps(2), 96));
+        slot.push(task(VolumeOp::Up, 98));
+        assert!(slot.interrupted(&first, VERIFY_INTERVAL));
+        assert!(!slot.finish(&first));
+        let final_step = slot.wait().unwrap();
+        assert_eq!(final_step.before.percent, 94);
+        let full = Level::new(1.0, false);
+        assert!(should_play(final_step.op, final_step.before, full, false));
+        assert!(!expects_change(VolumeOp::Up, full));
+        assert!(slot.finish(&final_step));
+        assert!(!slot.finish(&final_step));
+    }
+
+    #[test]
+    fn reversal_starts_a_new_batch_and_stop_precedes_resumed_audio() {
+        let slot = FeedbackSlot::default();
+        slot.push(task(VolumeOp::Up, 94));
+        slot.push(task(VolumeOp::Down, 96));
+        let latest = slot.wait().unwrap();
+        assert_eq!(latest.op, VolumeOp::Down);
+        assert_eq!(latest.before.percent, 96);
+        slot.cancel();
+        slot.push(task(VolumeOp::Up, 80));
+        assert!(slot.interrupted(&latest, VERIFY_INTERVAL));
+        assert!(!slot.finish(&latest));
+        assert!(slot.wait().is_none());
+        assert!(slot.take_stop());
+        let active = slot.wait().unwrap();
+        assert_eq!(active.before.percent, 80);
+        assert!(slot.finish(&active));
+    }
+
+    #[test]
+    fn preview_supersedes_queued_and_in_flight_feedback_and_stale_stops() {
+        let slot = FeedbackSlot::default();
+        slot.push(task(VolumeOp::Up, 50));
+        let old = slot.wait().unwrap();
+        slot.clear_for_preview();
+        assert!(!slot.finish(&old));
+        slot.cancel();
+        assert!(slot.wait().is_none());
+        slot.clear_for_preview();
+        assert!(!slot.take_stop());
+    }
+
+    #[test]
+    fn cold_lead_only_follows_idle_or_a_new_device() {
+        let now = Instant::now();
+        let player = Player {
+            last_start: Some(now),
+            device: "speaker".into(),
+            ..Player::default()
+        };
+        assert!(!player.cold("speaker", now + MIN_FEEDBACK_GAP));
+        assert!(player.cold("speaker", now + COLD_AFTER));
+        assert!(player.cold("headset", now));
     }
 }

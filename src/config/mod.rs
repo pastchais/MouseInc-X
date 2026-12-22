@@ -3,9 +3,15 @@ pub mod backup;
 pub mod diff;
 #[cfg(any(feature = "settings-ui", test))]
 pub mod legacy_import;
+mod merge;
 mod migrate;
+mod pet_library;
+pub use merge::merge_changes;
+#[cfg(any(feature = "settings-ui", test))]
+pub use merge::resolve_changes;
 #[cfg(feature = "settings-ui")]
 pub(crate) use migrate::upgrade_share;
+pub use pet_library::PetLibrary;
 pub mod schema;
 pub mod storage;
 use crate::{actions::hotkey_parse::parse, modules::ModuleId};
@@ -30,6 +36,7 @@ pub enum ModulePolicySource {
     UnknownProcess,
     ExclusionList,
     ApplicationRule,
+    Scenario,
     GlobalDefault,
 }
 
@@ -39,6 +46,7 @@ pub struct ModulePolicy {
     pub builtin: bool,
     pub global_enabled: bool,
     pub application_override: Option<bool>,
+    pub scenario_override: Option<bool>,
     pub excluded: bool,
     pub effective: bool,
     pub source: ModulePolicySource,
@@ -61,7 +69,39 @@ fn excluded_apps(cfg: &Config, id: ModuleId) -> &[String] {
     }
 }
 
+pub const SCENARIO_PRESETS: [(&str, &[ModuleId]); 3] = [
+    (
+        "工作",
+        &[
+            ModuleId::PointerLocator,
+            ModuleId::RadialMenu,
+            ModuleId::MouseGesture,
+            ModuleId::Hotkeys,
+            ModuleId::WindowEnhance,
+        ],
+    ),
+    ("游戏", &[]),
+    ("录屏", &[ModuleId::PointerLocator, ModuleId::LiveEcho]),
+];
+
 impl Config {
+    #[cfg(feature = "settings-ui")]
+    pub fn scenario_names(&self) -> Vec<String> {
+        SCENARIO_PRESETS
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .chain(self.scenarios.keys().cloned())
+            .collect()
+    }
+
+    fn scenario_switch(&self, policy: &AppPolicy, id: ModuleId) -> Option<bool> {
+        let name = policy.scenario.as_deref()?;
+        if let Some((_, enabled)) = SCENARIO_PRESETS.iter().find(|(preset, _)| *preset == name) {
+            return Some(enabled.contains(&id));
+        }
+        self.scenarios.get(name)?.get(&id).copied()
+    }
+
     #[cfg(feature = "settings-ui")]
     pub fn has_custom_colors(&self) -> bool {
         self.theme.accent_color.is_some() || self.pointer.halo_color.is_some()
@@ -92,11 +132,11 @@ impl Config {
         self.modules.insert(id, false);
         self.uninstalled.insert(id);
         self.tray_pins.retain(|pin| pin.module() != id);
+        if id == ModuleId::BongoCat {
+            self.pet_library.scenarios.clear();
+        }
         for scenario in self.scenarios.values_mut() {
             scenario.remove(&id);
-        }
-        if id == ModuleId::BongoCat {
-            self.bongocat = None;
         }
         for policy in self.app_profiles.values_mut() {
             if policy.modules.get(&id) == Some(&true) {
@@ -109,32 +149,41 @@ impl Config {
         id.is_builtin()
             && self.installed(id)
             && (self.modules[&id]
-                || self
-                    .app_profiles
-                    .values()
-                    .any(|p| p.modules.get(&id) == Some(&true)))
+                || self.app_profiles.values().any(|policy| {
+                    policy
+                        .modules
+                        .get(&id)
+                        .copied()
+                        .or_else(|| self.scenario_switch(policy, id))
+                        == Some(true)
+                }))
     }
     pub fn enabled_for(&self, id: ModuleId, name: &str) -> bool {
         self.module_policy(id, name).effective
+    }
+
+    pub fn has_scoped_shortcuts(&self) -> bool {
+        [ModuleId::Hotkeys, ModuleId::RadialMenu]
+            .into_iter()
+            .any(|id| {
+                self.needs_listener(id)
+                    && self.module_policy(id, "").source == ModulePolicySource::UnknownProcess
+            })
     }
 
     pub fn module_policy(&self, id: ModuleId, name: &str) -> ModulePolicy {
         let installed = self.installed(id);
         let builtin = id.is_builtin();
         let global_enabled = self.modules[&id];
-        let application_override = if builtin {
-            crate::modules::context::policy(self, name)
-                .and_then(|policy| policy.modules.get(&id).copied())
-        } else {
-            None
-        };
+        let policy = crate::modules::context::policy(self, name).filter(|_| builtin);
+        let application_override = policy.and_then(|policy| policy.modules.get(&id).copied());
+        let scenario = policy.and_then(|policy| self.scenario_switch(policy, id));
         let unknown_process = name.is_empty()
             && builtin
             && (!excluded_apps(self, id).is_empty()
-                || self
-                    .app_profiles
-                    .values()
-                    .any(|policy| policy.modules.contains_key(&id)));
+                || self.app_profiles.values().any(|policy| {
+                    policy.modules.contains_key(&id) || self.scenario_switch(policy, id).is_some()
+                }));
         let excluded = builtin
             && excluded_apps(self, id)
                 .iter()
@@ -149,6 +198,8 @@ impl Config {
             ModulePolicySource::ExclusionList
         } else if application_override.is_some() {
             ModulePolicySource::ApplicationRule
+        } else if scenario.is_some() {
+            ModulePolicySource::Scenario
         } else {
             ModulePolicySource::GlobalDefault
         };
@@ -156,12 +207,13 @@ impl Config {
             && builtin
             && !unknown_process
             && !excluded
-            && application_override.unwrap_or(global_enabled);
+            && application_override.or(scenario).unwrap_or(global_enabled);
         ModulePolicy {
             installed,
             builtin,
             global_enabled,
             application_override,
+            scenario_override: scenario,
             excluded,
             effective,
             source,
@@ -197,15 +249,6 @@ impl Config {
 
     pub fn tray_pin_available(&self, pin: TrayPin) -> bool {
         self.installed(pin.module())
-            && match pin {
-                TrayPin::OpenBongoCat => {
-                    self.modules[&ModuleId::BongoCat] && self.bongocat.is_some()
-                }
-                TrayPin::ToggleModule {
-                    module: ModuleId::BongoCat,
-                } => false,
-                _ => true,
-            }
     }
 }
 pub fn resolve(path: Option<PathBuf>) -> Result<PathBuf> {
@@ -240,7 +283,11 @@ pub fn load(path: &Path) -> Result<Config> {
 fn load_config(path: &Path) -> Result<Config> {
     check_path(path)?;
     if !path.try_exists()? {
-        save(
+        let _guard = write_lock(path)?;
+        if path.try_exists()? {
+            return read_validated(path);
+        }
+        write_config(
             path,
             &Config {
                 setup_pending: true,
@@ -259,7 +306,46 @@ fn read_validated(path: &Path) -> Result<Config> {
     Ok(cfg)
 }
 
+#[cfg(test)]
 pub fn save(path: &Path, cfg: &Config) -> Result<()> {
+    let _guard = write_lock(path)?;
+    write_config(path, cfg)
+}
+
+fn write_lock(path: &Path) -> Result<fs::File> {
+    check_path(path)?;
+    let directory = path.parent().context("无效配置目录")?.join(".backups");
+    fs::create_dir_all(&directory)?;
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(".settings.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub fn save_changes(path: &Path, base: &Config, edited: &Config) -> Result<Config> {
+    let _guard = write_lock(path)?;
+    let current = read_validated(path)?;
+    let next = merge_changes(base, edited, &current)?;
+    if next != current {
+        write_config(path, &next)?;
+    }
+    Ok(next)
+}
+
+pub fn save_checked(path: &Path, expected: &Config, edited: &Config) -> Result<()> {
+    let _guard = write_lock(path)?;
+    ensure!(
+        read_validated(path)? == *expected,
+        "磁盘配置已更改，请重新加载后再保存"
+    );
+    write_config(path, edited)
+}
+
+fn write_config(path: &Path, cfg: &Config) -> Result<()> {
     use crate::diagnostics::{Event, record};
     let result = save_config(path, cfg);
     record(if result.is_ok() {
@@ -295,27 +381,50 @@ fn save_config(path: &Path, cfg: &Config) -> Result<()> {
 pub fn validate(cfg: &Config) -> Result<()> {
     ensure!(cfg.schema_version == 1, "schema_version 必须为 1");
     cfg.live_echo.validate()?;
+    cfg.pet_library.validate(cfg)?;
     cfg.gesture.validate_triggers()?;
     cfg.window_enhance.snap.validate()?;
+    validate_wheel(&cfg.wheel_edge)?;
+    validate_corners(&cfg.hot_corner)?;
+    for (name, options) in &cfg.displays {
+        ensure!(
+            !name.trim().is_empty() && !name.chars().any(char::is_control),
+            "显示器名称无效"
+        );
+        if let Some(snap) = &options.snap {
+            snap.validate()
+                .with_context(|| format!("{name} 窗口吸附"))?;
+        }
+        if let Some(edge) = &options.wheel_edge {
+            validate_wheel(edge).with_context(|| format!("{name} 边缘滚轮"))?;
+        }
+        if let Some(corners) = &options.hot_corner {
+            validate_corners(corners).with_context(|| format!("{name} 触发角"))?;
+        }
+    }
     for (name, switches) in &cfg.scenarios {
         ensure!(
             !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control),
             "场景名称为空或含无效字符"
         );
         ensure!(
-            !matches!(name.as_str(), "工作" | "游戏" | "录屏"),
+            !SCENARIO_PRESETS.iter().any(|(preset, _)| *preset == name),
             "「{name}」是内置场景名"
         );
         ensure!(
             switches
                 .keys()
-                .all(|id| id.is_builtin() && cfg.installed(*id)),
+                .all(|id| id.supports_scenario() && cfg.installed(*id)),
             "场景「{name}」含不可用模块"
         );
     }
     ensure!(
         matches!(cfg.wheel_edge.volume.step_percent, 1 | 2 | 5),
         "音量步长应为 1、2 或 5 个百分点"
+    );
+    ensure!(
+        matches!(cfg.wheel_edge.volume.cold_start_ms, 0 | 80 | 160),
+        "提示音前导时长应为 0、80 或 160 毫秒"
     );
     if let Some(sound_path) = &cfg.wheel_edge.volume.custom_sound_path {
         let text = sound_path.to_string_lossy();
@@ -365,12 +474,6 @@ pub fn validate(cfg: &Config) -> Result<()> {
             "请先添加{}",
             pin.module().label()
         );
-        ensure!(
-            pin != (TrayPin::ToggleModule {
-                module: ModuleId::BongoCat
-            }),
-            "请使用打开 BongoCat 的置顶动作"
-        );
         ensure!(pins.insert(pin), "托盘置顶动作重复");
     }
     ensure!(
@@ -378,10 +481,6 @@ pub fn validate(cfg: &Config) -> Result<()> {
             .values()
             .any(|p| p.modules.contains_key(&ModuleId::BongoCat)),
         "BongoCat 桌宠仅使用全局开关"
-    );
-    ensure!(
-        cfg.bongocat.is_none() || cfg.installed(ModuleId::BongoCat),
-        "请先添加 BongoCat 桌宠"
     );
     for &id in &cfg.uninstalled {
         ensure!(ModuleId::AVAILABLE.contains(&id), "{}尚不可用", id.label());
@@ -432,49 +531,26 @@ pub fn validate(cfg: &Config) -> Result<()> {
             validate_action(action)?;
         }
     }
+    let mut side_keys = std::collections::BTreeSet::new();
     for rule in &cfg.hotkeys.rules {
         ensure!(!rule.name.trim().is_empty(), "全局热键名称为空");
-        parse(&rule.keys).with_context(|| rule.name.clone())?;
+        if let Some(side) = crate::hotkeys::SideShortcut::parse(&rule.keys) {
+            if rule.valid && !rule.actions.is_empty() {
+                ensure!(side_keys.insert(side), "{}已有绑定", side.label());
+                ensure!(
+                    !cfg.needs_listener(ModuleId::MouseGesture)
+                        || !cfg.needs_listener(ModuleId::Hotkeys)
+                        || !cfg.gesture.triggers.iter().any(|trigger| trigger.enabled
+                            && trigger.modifiers == 0
+                            && trigger.button == side.button()),
+                    "{}与手势触发键冲突，请停用其中一个绑定",
+                    side.label()
+                );
+            }
+        } else {
+            parse(&rule.keys).with_context(|| rule.name.clone())?;
+        }
         for action in &rule.actions {
-            validate_action(action)?;
-        }
-    }
-    ensure!(
-        (2..=48).contains(&cfg.wheel_edge.edge_width_dp),
-        "边缘滚轮触发宽度必须在 2 到 48 dp 内"
-    );
-    for edge in [
-        &cfg.wheel_edge.left,
-        &cfg.wheel_edge.right,
-        &cfg.wheel_edge.top,
-        &cfg.wheel_edge.bottom,
-    ] {
-        ensure!(!edge.name.trim().is_empty(), "边缘滚轮名称为空");
-        for action in edge
-            .up_actions
-            .iter()
-            .chain(&edge.down_actions)
-            .chain(&edge.press_actions)
-        {
-            validate_action(action)?;
-        }
-    }
-    ensure!(
-        (2..=48).contains(&cfg.hot_corner.corner_size_dp),
-        "触发角尺寸必须在 2 到 48 dp 内"
-    );
-    ensure!(
-        cfg.hot_corner.dwell_ms <= 2000 && cfg.hot_corner.cooldown_ms <= 10000,
-        "触发角停留或冷却时间越界"
-    );
-    for corner in [
-        &cfg.hot_corner.top_left,
-        &cfg.hot_corner.top_right,
-        &cfg.hot_corner.bottom_left,
-        &cfg.hot_corner.bottom_right,
-    ] {
-        ensure!(!corner.name.trim().is_empty(), "触发角名称为空");
-        for action in &corner.actions {
             validate_action(action)?;
         }
     }
@@ -509,12 +585,61 @@ pub fn validate(cfg: &Config) -> Result<()> {
         validate_pages(pages)?;
     }
     for policy in cfg.app_profiles.values() {
+        if let Some(name) = &policy.scenario {
+            ensure!(
+                cfg.scenarios.contains_key(name)
+                    || SCENARIO_PRESETS.iter().any(|(preset, _)| *preset == name),
+                "未知自动场景 {name}"
+            );
+        }
         if let Some(id) = &policy.profile_id {
             ensure!(cfg.radial.profiles.contains_key(id), "未知圆盘配置 {id}");
         }
     }
     Ok(())
 }
+fn validate_wheel(wheel: &WheelEdgeConfig) -> Result<()> {
+    ensure!(
+        (2..=48).contains(&wheel.edge_width_dp),
+        "边缘滚轮触发宽度必须在 2 到 48 dp 内"
+    );
+    for edge in [&wheel.left, &wheel.right, &wheel.top, &wheel.bottom] {
+        ensure!(!edge.name.trim().is_empty(), "边缘滚轮名称为空");
+        for action in edge
+            .up_actions
+            .iter()
+            .chain(&edge.down_actions)
+            .chain(&edge.press_actions)
+        {
+            validate_action(action)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_corners(corners: &HotCornerConfig) -> Result<()> {
+    ensure!(
+        (2..=48).contains(&corners.corner_size_dp),
+        "触发角尺寸必须在 2 到 48 dp 内"
+    );
+    ensure!(
+        corners.dwell_ms <= 2000 && corners.cooldown_ms <= 10000,
+        "触发角停留或冷却时间越界"
+    );
+    for corner in [
+        &corners.top_left,
+        &corners.top_right,
+        &corners.bottom_left,
+        &corners.bottom_right,
+    ] {
+        ensure!(!corner.name.trim().is_empty(), "触发角名称为空");
+        for action in &corner.actions {
+            validate_action(action)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_pages(pages: &[Page]) -> Result<()> {
     ensure!(!pages.is_empty(), "缺少圆盘页面");
     for page in pages {
@@ -622,6 +747,42 @@ mod tests {
             .collect();
         validate(&cfg)?;
         cfg.extensions.push(copy.extensions[0].clone());
+        assert!(validate(&cfg).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_scenes_follow_the_application_without_overwriting_global_switches() -> Result<()> {
+        let mut cfg = Config::default();
+        let original = cfg.modules.clone();
+        let app = "editor.exe";
+        let id = ModuleId::MouseGesture;
+        cfg.app_profiles.entry(app.into()).or_default().scenario = Some("工作".into());
+        assert!(cfg.needs_listener(id));
+        assert!(cfg.enabled_for(id, "EDITOR.EXE"));
+        assert!(!cfg.enabled_for(id, "other.exe"));
+        assert_eq!(
+            cfg.module_policy(id, app).source,
+            ModulePolicySource::Scenario
+        );
+        cfg.app_profiles
+            .get_mut(app)
+            .unwrap()
+            .modules
+            .insert(id, false);
+        assert!(!cfg.enabled_for(id, app));
+        assert!(!cfg.needs_listener(id));
+        cfg.app_profiles.get_mut(app).unwrap().modules.clear();
+        cfg.scenarios.insert("编辑".into(), [(id, true)].into());
+        cfg.app_profiles.get_mut(app).unwrap().scenario = Some("编辑".into());
+        assert!(cfg.enabled_for(id, app));
+        cfg.gesture.excluded_apps.push(app.into());
+        assert!(!cfg.enabled_for(id, app));
+        assert_eq!(cfg.modules, original);
+        validate(&cfg)?;
+        let restored: Config = serde_json::from_slice(&serde_json::to_vec(&cfg)?)?;
+        assert!(restored == cfg);
+        cfg.scenarios.clear();
         assert!(validate(&cfg).is_err());
         Ok(())
     }

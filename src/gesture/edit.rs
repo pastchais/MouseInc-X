@@ -1,7 +1,24 @@
+use super::recognizer::MatchCandidate;
 use crate::config::{GestureConfig, GestureRule, GestureTemplate};
 use anyhow::{Result, ensure};
 
 pub const WHEEL_SIGNS: [&str; 2] = ["WheelSwitchUp", "WheelSwitchDown"];
+
+pub fn wheel_index(sign: &str) -> Option<usize> {
+    WHEEL_SIGNS
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(sign))
+}
+
+pub fn similar_template<'a>(
+    sign: &str,
+    candidates: &'a [MatchCandidate],
+    threshold: f32,
+) -> Option<&'a MatchCandidate> {
+    candidates.iter().find(|candidate| {
+        candidate.score >= threshold.max(0.85) && !candidate.sign.eq_ignore_ascii_case(sign)
+    })
+}
 
 pub fn rules(gesture: &GestureConfig, scope: usize) -> &[GestureRule] {
     if scope == 0 {
@@ -51,14 +68,14 @@ pub fn add_process(gesture: &mut GestureConfig, index: usize, app: &str) -> Resu
 }
 
 pub fn signs(gesture: &GestureConfig) -> Vec<String> {
-    let mut options = Vec::new();
+    let mut options = Vec::<String>::new();
     for sign in gesture
         .templates
         .iter()
         .map(|t| t.sign.as_str())
         .chain(WHEEL_SIGNS)
     {
-        if !options.iter().any(|s| s == sign) {
+        if !options.iter().any(|name| name.eq_ignore_ascii_case(sign)) {
             options.push(sign.to_owned());
         }
     }
@@ -67,10 +84,52 @@ pub fn signs(gesture: &GestureConfig) -> Vec<String> {
 
 // 导入的配置可能在生效项之前还有同名的停用草稿，编辑时先定位实际命中的规则。
 pub fn binding_index(local: &[GestureRule], sign: &str) -> Option<usize> {
+    active_binding(local, sign)
+        .or_else(|| local.iter().position(|r| r.sign.eq_ignore_ascii_case(sign)))
+}
+
+fn active_binding(local: &[GestureRule], sign: &str) -> Option<usize> {
     local
         .iter()
-        .position(|r| r.valid && r.sign == sign)
-        .or_else(|| local.iter().position(|r| r.sign.eq_ignore_ascii_case(sign)))
+        .position(|rule| rule.valid && rule.sign.eq_ignore_ascii_case(sign))
+}
+
+pub fn related_bindings(
+    gesture: &GestureConfig,
+    scope: usize,
+    index: usize,
+) -> Vec<(usize, usize)> {
+    let local = rules(gesture, scope);
+    let selected = &local[index];
+    let sign = &selected.sign;
+    if let Some(first) = active_binding(local, sign)
+        && first != index
+    {
+        return vec![(scope, first)];
+    }
+    if !selected.valid {
+        return Vec::new();
+    }
+    let mut related = Vec::new();
+    for (other, rule) in local.iter().enumerate().skip(index + 1) {
+        if rule.valid && rule.sign.eq_ignore_ascii_case(sign) {
+            related.push((scope, other));
+        }
+    }
+    if scope == 0 {
+        for (group_index, group) in gesture.app_groups.iter().enumerate() {
+            if !group.ignore_global
+                && let Some(other) = active_binding(&group.rules, sign)
+            {
+                related.push((group_index + 1, other));
+            }
+        }
+    } else if !gesture.app_groups[scope - 1].ignore_global
+        && let Some(other) = active_binding(&gesture.global_rules, sign)
+    {
+        related.push((0, other));
+    }
+    related
 }
 
 pub fn new_rule(gesture: &mut GestureConfig, scope: usize, sign: Option<&str>) -> Result<usize> {
@@ -93,11 +152,9 @@ pub fn new_rule(gesture: &mut GestureConfig, scope: usize, sign: Option<&str>) -
     };
     if scope > 0
         && !gesture.app_groups[scope - 1].ignore_global
-        && let Some(inherited) = gesture
-            .global_rules
-            .iter()
-            .find(|r| r.valid && r.sign == rule.sign)
+        && let Some(index) = active_binding(&gesture.global_rules, &rule.sign)
     {
+        let inherited = &gesture.global_rules[index];
         rule.name.clone_from(&inherited.name);
         rule.actions.clone_from(&inherited.actions);
     }
@@ -117,7 +174,11 @@ pub fn update_binding(
     if enabled {
         ensure!(!local[index].actions.is_empty(), "请先添加动作");
         ensure!(
-            WHEEL_SIGNS.contains(&sign) || gesture.templates.iter().any(|t| t.sign == sign),
+            wheel_index(sign).is_some()
+                || gesture
+                    .templates
+                    .iter()
+                    .any(|template| template.sign.eq_ignore_ascii_case(sign)),
             "请先选择已有模板"
         );
         if let Some((_, other)) = local
@@ -157,10 +218,7 @@ pub fn save_template(
 ) -> Result<usize> {
     let name = name.trim();
     ensure!(!name.is_empty(), "请输入模板名称");
-    ensure!(
-        !WHEEL_SIGNS.iter().any(|s| s.eq_ignore_ascii_case(name)),
-        "此名称已用于右键滚轮"
-    );
+    ensure!(wheel_index(name).is_none(), "此名称已用于右键滚轮");
     ensure!(
         !gesture
             .templates
@@ -200,7 +258,7 @@ pub fn save_template(
                 .iter_mut()
                 .flat_map(|group| &mut group.rules),
         ) {
-            if rule.sign.eq_ignore_ascii_case(old) && !WHEEL_SIGNS.contains(&rule.sign.as_str()) {
+            if rule.sign.eq_ignore_ascii_case(old) && wheel_index(&rule.sign).is_none() {
                 rule.sign = name.into();
             }
         }
@@ -214,9 +272,13 @@ pub fn save_template(
 
 pub fn delete_template(gesture: &mut GestureConfig, index: usize) -> Result<()> {
     let sign = &gesture.templates[index].sign;
-    let duplicates = gesture.templates.iter().filter(|t| t.sign == *sign).count();
+    let duplicates = gesture
+        .templates
+        .iter()
+        .filter(|template| template.sign.eq_ignore_ascii_case(sign))
+        .count();
     if duplicates == 1
-        && !WHEEL_SIGNS.contains(&sign.as_str())
+        && wheel_index(sign).is_none()
         && let Some(rule) = references(gesture, sign).next()
     {
         anyhow::bail!("「{}」仍引用此模板，请先修改绑定或删除规则", rule.name);
@@ -249,6 +311,47 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn related_bindings_follow_scope_order_case_and_global_inheritance() -> Result<()> {
+        let mut gesture = configured();
+        let mut duplicate = gesture.global_rules[0].clone();
+        duplicate.sign = "up".into();
+        duplicate.name = "仍生效的另一组".into();
+        gesture.app_groups[0].rules.push(duplicate.clone());
+        let mut disabled = duplicate.clone();
+        disabled.valid = false;
+        gesture.global_rules.push(disabled);
+        gesture.global_rules.push(duplicate);
+        assert_eq!(related_bindings(&gesture, 0, 0), [(0, 2), (1, 0)]);
+        assert_eq!(related_bindings(&gesture, 0, 1), [(0, 0)]);
+        assert_eq!(related_bindings(&gesture, 0, 2), [(0, 0)]);
+        assert_eq!(related_bindings(&gesture, 1, 0), [(0, 0)]);
+        gesture.app_groups[0].ignore_global = true;
+        assert_eq!(related_bindings(&gesture, 0, 0), [(0, 2)]);
+        assert!(related_bindings(&gesture, 1, 0).is_empty());
+        update_binding(&mut gesture, 0, 0, "UP", false)?;
+        assert_eq!(binding_index(&gesture.global_rules, "UP"), Some(2));
+        update_binding(&mut gesture, 0, 2, "up", true)?;
+        assert_eq!(wheel_index("wheelswitchup"), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn template_diagnostics_ignore_self_and_use_recognition_scores() {
+        let mut gesture = configured();
+        let points = [[20., 310.], [20., 110.]];
+        let scores = crate::gesture::recognizer::recognize(&points, &gesture.templates);
+        assert!(similar_template("up", &scores, 0.78).is_none());
+        gesture.templates.push(GestureTemplate {
+            sign: "向上".into(),
+            points: points.to_vec(),
+        });
+        let scores = crate::gesture::recognizer::recognize(&points, &gesture.templates);
+        let similar = similar_template("up", &scores, 0.78).unwrap();
+        assert_eq!(similar.sign, "向上");
+        assert!(similar.score > 0.99);
     }
 
     #[test]

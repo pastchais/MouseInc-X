@@ -69,7 +69,7 @@ impl Settings {
         value: f32,
         range: (f32, f32, f32),
         cx: &mut Context<Self>,
-        edit: fn(&mut Config, f32),
+        edit: impl Fn(&mut Config, f32) + 'static,
     ) -> Slider {
         let field = self.controls.sliders.entry(key).or_insert_with(|| {
             let field = cx.new(|_| {
@@ -79,17 +79,45 @@ impl Settings {
                     .step(range.2)
                     .default_value(value)
             });
-            cx.subscribe(&field, move |s, _, event: &SliderEvent, cx| {
-                if let SliderEvent::Change(v) = event {
-                    edit(&mut s.draft, v.start());
-                    s.changed();
-                    cx.notify()
+            cx.subscribe(&field, move |settings, field, event: &SliderEvent, cx| {
+                if settings.controls.sliders.get(key) != Some(&field) {
+                    return;
                 }
+                match event {
+                    SliderEvent::Change(value) => settings.adjust_slider(key, value.start(), &edit),
+                    SliderEvent::Release(_) => settings.finish_slider(),
+                }
+                cx.notify();
             })
             .detach();
             field
         });
         Slider::new(field).accessibility_label(key)
+    }
+
+    pub(super) fn slider_with_reset(
+        &mut self,
+        key: &'static str,
+        value: f32,
+        range: (f32, f32, f32),
+        default_value: f32,
+        cx: &mut Context<Self>,
+        edit: impl Fn(&mut Config, f32) + Clone + 'static,
+    ) -> Div {
+        let reset = edit.clone();
+        div()
+            .w_full()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |settings, _, _, cx| {
+                    settings.adjust_slider(key, default_value, &reset);
+                    settings.controls.sliders.remove(key);
+                    settings.finish_slider();
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(self.slider(key, value, range, cx, edit))
     }
 
     pub fn pointer(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -198,10 +226,12 @@ impl Settings {
             ),
             _ => ("最大放大倍率", format!("{:.1}×", p.max_scale)),
         };
-        let scale = self.slider(
+        let defaults = config::PointerConfig::default();
+        let scale = self.slider_with_reset(
             "最大放大倍率",
             p.max_scale,
             (1.5, 5., 0.1),
+            defaults.max_scale,
             cx,
             |cfg, value| {
                 cfg.pointer.max_scale = value;
@@ -250,10 +280,11 @@ impl Settings {
                         .child("快甩触发门槛")
                         .child(kbd(distance(p.fast_move_ratio), cx)),
                 )
-                .child(self.slider(
+                .child(self.slider_with_reset(
                     "快甩阈值",
                     (p.fast_move_ratio * 100.) as f32,
                     (1., 100., 1.),
+                    (defaults.fast_move_ratio * 100.) as f32,
                     cx,
                     |c, v| c.pointer.fast_move_ratio = v as f64 / 100.,
                 ))
@@ -263,10 +294,11 @@ impl Settings {
                         .child("摇动折返段数")
                         .child(kbd(format!("{} 段", p.shake_min_reversals), cx)),
                 )
-                .child(self.slider(
+                .child(self.slider_with_reset(
                     "摇动折返段数",
                     p.shake_min_reversals as f32,
                     (2., 12., 1.),
+                    defaults.shake_min_reversals as f32,
                     cx,
                     |c, v| c.pointer.shake_min_reversals = v.round() as usize,
                 ))
@@ -276,10 +308,11 @@ impl Settings {
                         .child("摇动单段最小幅度")
                         .child(kbd(distance(p.shake_amplitude_ratio), cx)),
                 )
-                .child(self.slider(
+                .child(self.slider_with_reset(
                     "摇动幅度",
                     (p.shake_amplitude_ratio * 100.) as f32,
                     (2., 30., 1.),
+                    (defaults.shake_amplitude_ratio * 100.) as f32,
                     cx,
                     |c, v| c.pointer.shake_amplitude_ratio = v as f64 / 100.,
                 ));
@@ -295,17 +328,13 @@ impl Settings {
             .enumerate()
             {
                 adv = adv.child(row().justify_between().child(name).child(
-                    div().w(px(130.)).child(self.input(
+                    div().w(px(130.)).child(self.number_input(
                         name,
-                        ms.to_string(),
+                        ms,
+                        1..=60000,
                         w,
                         cx,
-                        move |s, text| {
-                            let Ok(value) = text.parse() else {
-                                s.numbers.insert(name, text);
-                                return;
-                            };
-                            s.numbers.remove(name);
+                        move |s, value| {
                             let p = &mut s.draft.pointer;
                             match i {
                                 0 => p.window_ms = value,

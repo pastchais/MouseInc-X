@@ -1,7 +1,121 @@
 //! Pure-Rust build script that renders Logo A (16/32/48/256px supersampled anti-aliased)
 //! and embeds it directly as a Win32 RT_ICON + RT_GROUP_ICON `.res` resource into MouseInc-X.exe.
 
-use std::{env, fs, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    env,
+    error::Error,
+    fmt::Write,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn bongocat_models_dir() -> Result<PathBuf, Box<dyn Error>> {
+    let output = Command::new(env::var("CARGO")?)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--offline",
+            "--locked",
+            "--no-default-features",
+            "--filter-platform",
+        ])
+        .arg(env::var("TARGET")?)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo metadata failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let packages: Vec<_> = metadata["packages"]
+        .as_array()
+        .ok_or("cargo metadata missing packages")?
+        .iter()
+        .filter(|package| package["name"] == "bongocat-model")
+        .collect();
+    let [package] = packages.as_slice() else {
+        return Err("expected exactly one bongocat-model dependency".into());
+    };
+    let manifest = package["manifest_path"]
+        .as_str()
+        .ok_or("bongocat-model missing manifest_path")?;
+    let root = Path::new(manifest)
+        .ancestors()
+        .nth(3)
+        .ok_or("invalid bongocat-model manifest path")?;
+    Ok(root.join("resources/models"))
+}
+
+fn collect_model_files(
+    root: &Path,
+    relative: &str,
+    files: &mut BTreeSet<String>,
+) -> Result<(), Box<dyn Error>> {
+    let path = root.join(relative);
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+    if metadata.is_symlink() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN_OR_REPARSE_POINT: u32 = 0x2 | 0x400;
+        if metadata.file_attributes() & HIDDEN_OR_REPARSE_POINT != 0 {
+            return Ok(());
+        }
+    }
+    if metadata.is_dir() {
+        for entry in fs::read_dir(&path)? {
+            let name = entry?.file_name();
+            let name = name.to_str().ok_or("non-UTF-8 BongoCat resource name")?;
+            if !name.starts_with('.') {
+                collect_model_files(root, &format!("{relative}/{name}"), files)?;
+            }
+        }
+    } else if metadata.is_file()
+        && matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("json" | "moc3" | "png" | "flac")
+        )
+    {
+        files.insert(relative.to_owned());
+    }
+    Ok(())
+}
+
+fn embed_bongocat_models(out_dir: &Path) -> Result<(), Box<dyn Error>> {
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    let root = bongocat_models_dir()?;
+    let mut files = BTreeSet::new();
+    for model in ["standard", "keyboard", "gamepad"] {
+        println!("cargo:rerun-if-changed={}", root.join(model).display());
+        collect_model_files(&root, model, &mut files)?;
+        for required in ["cat.model3.json", "resources/cover.png"] {
+            let name = format!("{model}/{required}");
+            if !files.contains(&name) {
+                return Err(
+                    format!("missing BongoCat resource {}", root.join(name).display()).into(),
+                );
+            }
+        }
+    }
+    let mut source = String::from("&[\n");
+    for name in files {
+        let path = root.join(&name);
+        writeln!(source, "    ({name:?}, include_bytes!({path:?}) as &[u8]),")?;
+    }
+    source.push_str("]\n");
+    fs::write(out_dir.join("bongocat_models.rs"), source)?;
+    Ok(())
+}
 
 fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let vx = bx - ax;
@@ -203,6 +317,8 @@ fn push_res_record(out: &mut Vec<u8>, res_type: u16, res_id: u16, data: &[u8]) {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    embed_bongocat_models(&out_dir).expect("failed to embed BongoCat models");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -238,7 +354,6 @@ fn main() {
 
     push_res_record(&mut res, 14 /* RT_GROUP_ICON */, 1, &group);
 
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let res_path = out_dir.join("mouseinc_x_icon.res");
     fs::write(&res_path, &res).expect("write mouseinc_x_icon.res");
     println!("cargo:rustc-link-arg-bin=MouseInc-X={}", res_path.display());

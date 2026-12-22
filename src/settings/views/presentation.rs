@@ -334,28 +334,32 @@ impl Settings {
                     Ok(())
                 },
             ));
-            let size = self.slider(
+            let defaults = crate::presentation::echo::EchoConfig::default();
+            let size = self.slider_with_reset(
                 "键帽大小",
                 f32::from(options.size),
                 (70., 160., 5.),
+                f32::from(defaults.size),
                 cx,
                 |cfg, v| {
                     cfg.live_echo.size = v.round() as u16;
                 },
             );
-            let opacity = self.slider(
+            let opacity = self.slider_with_reset(
                 "回显不透明度",
                 f32::from(options.opacity),
                 (20., 100., 5.),
+                f32::from(defaults.opacity),
                 cx,
                 |cfg, v| {
                     cfg.live_echo.opacity = v.round() as u8;
                 },
             );
-            let hold = self.slider(
+            let hold = self.slider_with_reset(
                 "键帽停留时间",
                 f32::from(options.hold_ms),
                 (150., 3000., 50.),
+                f32::from(defaults.hold_ms),
                 cx,
                 |cfg, value| cfg.live_echo.hold_ms = value.round() as u16,
             );

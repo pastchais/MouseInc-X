@@ -120,6 +120,20 @@ pub enum Event {
     ModuleStopped(ModuleId),
     ModuleFailed(ModuleId),
     HotkeyConflict,
+    VolumeEndpointFailed,
+    VolumeEndpointChanged,
+    VolumeReadFailed,
+    VolumeUnchanged,
+    VolumeVerifyTimeout,
+    VolumeSoundInvalid,
+    VolumePlayFailed,
+    VolumeNoSession,
+    VolumeCancelled,
+    VolumePlayStarted,
+    VolumeReadback {
+        mode: crate::config::VolumeOsdMode,
+        elapsed_ms: u32,
+    },
     GestureMatched,
     GestureUnbound,
     GestureTrial,
@@ -143,8 +157,20 @@ impl Event {
         match self {
             StartupFailed | Panic | DispatchFailed | PipeFailed | SettingsFailed
             | ConfigReadFailed | ConfigWriteFailed | ModuleFailed(_) | UpdateFailed => Level::Error,
-            HotkeyConflict => Level::Warning,
-            GestureMatched | GestureUnbound | GestureTrial | ConfigLoaded => Level::Diagnostic,
+            VolumeEndpointFailed | VolumeReadFailed | VolumeSoundInvalid | VolumePlayFailed => {
+                Level::Error
+            }
+            HotkeyConflict | VolumeVerifyTimeout => Level::Warning,
+            GestureMatched
+            | GestureUnbound
+            | GestureTrial
+            | ConfigLoaded
+            | VolumeEndpointChanged
+            | VolumeUnchanged
+            | VolumeNoSession
+            | VolumeCancelled
+            | VolumePlayStarted
+            | VolumeReadback { .. } => Level::Diagnostic,
             _ => Level::Info,
         }
     }

@@ -2,6 +2,7 @@ use crate::config::{AppPolicy, Config};
 use anyhow::{Context, Result};
 use std::{
     cell::RefCell,
+    rc::Rc,
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -16,11 +17,12 @@ use windows::{
         System::{SystemServices::SECURITY_MANDATORY_HIGH_RID, Threading::*},
         UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
     },
-    core::PWSTR,
+    core::{BOOL, PWSTR},
 };
 
 const PROCESS_CACHE_TTL: Duration = Duration::from_millis(500);
 const ELEVATED_CACHE_TTL: Duration = Duration::from_secs(2);
+const DISPLAY_CACHE_TTL: Duration = Duration::from_millis(500);
 const CACHE_CAPACITY: usize = 32;
 
 struct ProcessCacheEntry {
@@ -39,6 +41,7 @@ struct ElevatedCacheEntry {
 thread_local! {
     static PROCESS_CACHE: RefCell<Vec<ProcessCacheEntry>> = const { RefCell::new(Vec::new()) };
     static ELEVATED_CACHE: RefCell<Vec<ElevatedCacheEntry>> = const { RefCell::new(Vec::new()) };
+    static LAST_DISPLAY: RefCell<Option<(Display, Instant)>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Default)]
@@ -281,12 +284,89 @@ pub fn monitor_info(m: HMONITOR) -> Result<MONITORINFO> {
     unsafe { GetMonitorInfoW(m, &mut info).ok()? };
     Ok(info)
 }
-pub fn screen(p: POINT) -> Result<(RECT, u32)> {
-    let m = unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) };
-    let mut x = 0;
-    let mut y = 0;
-    unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.context("显示器 DPI")?;
-    Ok((monitor_info(m)?.rcMonitor, x))
+
+#[derive(Clone)]
+pub struct Display {
+    pub id: Rc<str>,
+    pub screen: RECT,
+    pub work: RECT,
+    pub dpi: u32,
+}
+
+pub fn monitor_handles() -> Result<Vec<HMONITOR>> {
+    unsafe extern "system" fn add(handle: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        unsafe { (*(data.0 as *mut Vec<HMONITOR>)).push(handle) };
+        true.into()
+    }
+    let mut handles = Vec::<HMONITOR>::new();
+    unsafe {
+        EnumDisplayMonitors(None, None, Some(add), LPARAM((&raw mut handles) as isize)).ok()?;
+    }
+    Ok(handles)
+}
+
+pub fn monitor_device(handle: HMONITOR) -> Result<(String, MONITORINFO)> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    unsafe { GetMonitorInfoW(handle, &mut info.monitorInfo).ok()? };
+    let end = info
+        .szDevice
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(info.szDevice.len());
+    Ok((String::from_utf16(&info.szDevice[..end])?, info.monitorInfo))
+}
+
+pub fn invalidate_display() {
+    LAST_DISPLAY.with_borrow_mut(Option::take);
+}
+
+#[cfg(feature = "settings-ui")]
+pub fn named_display(name: &str) -> Result<Display> {
+    for handle in monitor_handles()? {
+        let (id, info) = monitor_device(handle)?;
+        if id == name {
+            return read_display(handle, id, info);
+        }
+    }
+    anyhow::bail!("所选显示器已断开，请重新选择显示器")
+}
+
+pub fn display(point: POINT) -> Result<Display> {
+    let cached = LAST_DISPLAY.with_borrow(|cache| {
+        let (display, at) = cache.as_ref()?;
+        let screen = display.screen;
+        ((screen.left..screen.right).contains(&point.x)
+            && (screen.top..screen.bottom).contains(&point.y)
+            && at.elapsed() < DISPLAY_CACHE_TTL)
+            .then(|| display.clone())
+    });
+    if let Some(display) = cached {
+        return Ok(display);
+    }
+    let handle = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    let (id, info) = monitor_device(handle)?;
+    let display = read_display(handle, id, info)?;
+    LAST_DISPLAY.set(Some((display.clone(), Instant::now())));
+    Ok(display)
+}
+
+fn read_display(handle: HMONITOR, id: String, info: MONITORINFO) -> Result<Display> {
+    let mut dpi = 0;
+    let mut vertical_dpi = 0;
+    unsafe { GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi, &mut vertical_dpi) }
+        .context("显示器 DPI")?;
+    Ok(Display {
+        id: id.into(),
+        screen: info.rcMonitor,
+        work: info.rcWork,
+        dpi,
+    })
+}
+
+pub fn screen(point: POINT) -> Result<(RECT, u32)> {
+    let display = display(point)?;
+    Ok((display.screen, display.dpi))
 }
 pub fn process_excluded(process: &str, excluded_apps: &[String]) -> bool {
     if process.is_empty() {

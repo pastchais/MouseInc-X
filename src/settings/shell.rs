@@ -234,11 +234,7 @@ pub fn heading(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 pub fn module_switch(cx: &Context<Settings>, id: ModuleId, on: bool) -> Switch {
-    let accessible_name = if id == ModuleId::BongoCat {
-        format!("启用 {} 集成", id.label())
-    } else {
-        format!("全局开关：{}", id.label())
-    };
+    let accessible_name = format!("全局开关：{}", id.label());
     Switch::new(SharedString::from(format!("module-{id:?}")))
         .checked(on)
         .accessibility_label(accessible_name)
@@ -684,6 +680,16 @@ pub fn nav_svg(view: usize) -> &'static [u8] {
     }
 }
 
+fn parse_number<T: std::str::FromStr + PartialOrd>(
+    text: &str,
+    range: &std::ops::RangeInclusive<T>,
+) -> Option<T> {
+    text.trim()
+        .parse::<T>()
+        .ok()
+        .filter(|value| range.contains(value))
+}
+
 impl Settings {
     pub fn hotkey_recorder_btn(
         &self,
@@ -731,16 +737,49 @@ impl Settings {
                     .default_value(initial)
             });
             cx.subscribe(&field, move |s, field, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    edit(s, field.read(cx).value().to_string());
-                    s.changed();
-                    cx.notify();
+                if s.controls.inputs.get(key) != Some(&field) {
+                    return;
                 }
+                match event {
+                    InputEvent::Change => {
+                        edit(s, field.read(cx).value().to_string());
+                        if !s.numbers.contains_key(key) {
+                            s.changed();
+                        }
+                    }
+                    InputEvent::Blur if s.numbers.remove(key).is_some() => {
+                        s.controls.inputs.remove(key);
+                    }
+                    _ => return,
+                }
+                cx.notify();
             })
             .detach();
             field
         });
         Input::new(state)
+    }
+    pub fn number_input<T>(
+        &mut self,
+        key: &'static str,
+        value: T,
+        range: std::ops::RangeInclusive<T>,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+        edit: impl Fn(&mut Self, T) + 'static,
+    ) -> Input
+    where
+        T: std::str::FromStr + std::fmt::Display + PartialOrd + 'static,
+    {
+        self.input(key, value.to_string(), win, cx, move |settings, text| {
+            let Some(parsed) = parse_number(&text, &range) else {
+                settings.numbers.insert(key, text);
+                return;
+            };
+            settings.numbers.remove(key);
+            settings.controls.sliders.remove(key);
+            edit(settings, parsed);
+        })
     }
     pub fn select(
         &mut self,
@@ -890,7 +929,7 @@ impl Settings {
 
     fn core_status(&self, pal: &BrandPalette, cx: &Context<Self>) -> Div {
         let (dot, label, action) = if self.status.compatibility_error.is_some() {
-            (pal.muted, "核心需更新", None)
+            (pal.muted, "核心不匹配", None)
         } else if !self.status.online {
             (pal.muted, "未启动", Some(CoreAction::Start))
         } else if let Some(label) = self.status.pause_label() {
@@ -1180,7 +1219,7 @@ impl Render for Settings {
             7 => self.agent_view(cx),
             8 => self.practice_page(cx),
             9 => self.extensions(w, cx),
-            search::BONGOCAT => self.bongocat_view(cx),
+            search::BONGOCAT => self.bongocat_view(w, cx),
             search::PRESENTATION => self.presentation(w, cx),
             search::ABOUT => self.about(w, cx),
             search::SUPER_DRAG => self.drag_tools(ModuleId::SuperDrag, cx),
@@ -1231,19 +1270,19 @@ impl Render for Settings {
                 .pb(px(32.))
                 .child(page),
         );
-        let dirty = self.dirty();
-        let invalid = if dirty { self.validation().err() } else { None };
+        let invalid = self.input_error();
         let error = invalid
-            .as_ref()
-            .map(|e| format!("{e:#}"))
+            .clone()
+            .or_else(|| self.save_error.clone())
             .or_else(|| (!self.error.is_empty()).then(|| self.error.clone()))
             .or(self.status.compatibility_error.clone())
             .or(self.status.hotkey_error.clone());
         if let Some(error) = error {
             let danger = cx.theme().danger;
-            let can_dismiss = invalid.is_none() && !self.error.is_empty();
+            let valid = invalid.is_none();
             let mut banner = row()
                 .items_start()
+                .flex_wrap()
                 .gap_2()
                 .px(px(12.))
                 .py(px(8.))
@@ -1262,7 +1301,23 @@ impl Render for Settings {
                         .bg(danger),
                 )
                 .child(div().flex_1().min_w_0().child(error));
-            if can_dismiss {
+            if self.conflict.is_some() && valid {
+                banner = banner
+                    .child(button(
+                        cx,
+                        "conflict-local",
+                        "保留我的修改",
+                        |settings| settings.resolve_conflict(true),
+                    ))
+                    .child(button(
+                        cx,
+                        "conflict-external",
+                        "采用外部修改",
+                        |settings| settings.resolve_conflict(false),
+                    ));
+            } else if self.save_error.is_some() && valid {
+                banner = banner.child(button(cx, "retry-save", "重试保存", Self::save_draft));
+            } else if valid && !self.error.is_empty() {
                 banner = banner.child(
                     div()
                         .id("error-dismiss")
@@ -1279,6 +1334,14 @@ impl Render for Settings {
                             s.error.clear();
                             cx.notify();
                         })),
+                );
+            }
+            if self.close_blocked {
+                banner = banner.child(
+                    Button::new("close-without-saving")
+                        .compact()
+                        .label("放弃更改并关闭")
+                        .on_click(cx.listener(|_, _, window, _| window.remove_window())),
                 );
             }
             main = main.child(
@@ -1385,7 +1448,7 @@ impl Render for Settings {
                     s.palette_key(&e.keystroke.key, w, c);
                     return;
                 }
-                if e.keystroke.modifiers.control {
+                if e.keystroke.modifiers.control && s.numbers.is_empty() {
                     let key = e.keystroke.key.as_str();
                     let shift = e.keystroke.modifiers.shift;
                     if key == "z" && !shift {
@@ -1421,6 +1484,16 @@ impl Render for Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn numeric_edits_only_accept_values_inside_the_control_range() {
+        for text in ["", " ", "-1", "0", "49", "2.5", "a"] {
+            assert_eq!(parse_number(text, &(2_u32..=48)), None);
+        }
+        assert_eq!(parse_number(" 48 ", &(2_u32..=48)), Some(48));
+        assert_eq!(parse_number("NaN", &(1.0_f32..=12.0)), None);
+        assert_eq!(parse_number("2.5", &(1.0_f32..=12.0)), Some(2.5));
+    }
 
     #[::core::prelude::v1::test]
     fn formats_recorded_keystrokes_cleanly() {

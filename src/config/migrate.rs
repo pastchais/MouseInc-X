@@ -55,6 +55,7 @@ pub(super) fn upgrade(value: &mut Value) {
             }
         }
     }
+    config.remove("bongocat");
     if let Some(uninstalled) = config.get_mut("uninstalled").and_then(Value::as_array_mut) {
         uninstalled.retain(|id| !id.as_str().is_some_and(retired_module));
     }
@@ -65,6 +66,11 @@ pub(super) fn upgrade(value: &mut Value) {
     }
     if let Some(pins) = config.get_mut("tray_pins").and_then(Value::as_array_mut) {
         pins.retain(|pin| !retired_toggle(pin));
+        for pin in pins {
+            if pin["type"] == "OpenBongoCat" {
+                *pin = json!({"type": "ToggleModule", "module": "BongoCat"});
+            }
+        }
     }
     if let Some(apps) = config
         .get_mut("app_profiles")
@@ -331,6 +337,30 @@ mod tests {
     }
 
     #[test]
+    fn bongocat_legacy_binding_migrates_without_launching_an_executable() -> Result<()> {
+        let mut old = serde_json::to_value(Config::default())?;
+        old["uninstalled"] = json!([]);
+        old["modules"]["BongoCat"] = true.into();
+        old["bongocat"] = json!(r"C:\Tools\BongoCat\bongocat-app.exe");
+        old["tray_pins"] = json!([{"type": "OpenBongoCat"}]);
+        upgrade(&mut old);
+        let mut config: Config = serde_json::from_value(old)?;
+        validate(&config)?;
+        let module = ModuleId::BongoCat;
+        assert!(config.modules[&module]);
+        assert_eq!(config.tray_pins, [TrayPin::ToggleModule { module }]);
+        assert!(serde_json::to_value(&config)?.get("bongocat").is_none());
+        config.pet.model = PetModel::Keyboard;
+        config.set_installed(module, false)?;
+        assert!(!config.modules[&module]);
+        assert!(config.tray_pins.is_empty());
+        config.set_installed(module, true)?;
+        assert!(!config.modules[&module]);
+        assert_eq!(config.pet.model, PetModel::Keyboard);
+        Ok(())
+    }
+
+    #[test]
     fn discards_only_the_obsolete_selection_language() -> Result<()> {
         let mut old = serde_json::to_value(Config::default())?;
         old["drag_tools"]["local_only"] = true.into();
@@ -427,7 +457,7 @@ mod tests {
         assert_eq!(cfg.clipboard.max_items, 32);
         let saved = serde_json::to_value(&cfg)?;
         assert!(!saved.to_string().to_lowercase().contains("keycast"));
-        assert!(cfg.bongocat.is_none());
+        assert_eq!(cfg.pet, PetConfig::default());
         assert_eq!(saved["scenarios"], json!({"演示": {"LiveEcho": false}}));
         assert_eq!(cfg.tray_pins, [TrayPin::OpenRadial]);
         assert!(saved["modules"].get(RETIRED_HISTORY_MODULE).is_none());

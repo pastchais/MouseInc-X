@@ -1,6 +1,7 @@
 mod bay;
 mod drag_source;
 mod drop_target;
+mod search;
 mod selection;
 mod stage;
 mod surface;
@@ -9,7 +10,8 @@ use self::bay::BayHit;
 use crate::{
     actions::{launcher, selection::copy_text},
     config::Config,
-    modules::{ModuleId, context},
+    gesture::trigger,
+    modules::{ModuleId, context, pause::fullscreen_blocks_input},
     pointer::{self, detector::drag_horizontal_shake},
 };
 use anyhow::{Result, ensure};
@@ -261,11 +263,13 @@ enum Event {
 enum BayEvent {
     Hover(Option<BayHit>),
     Act(BayHit),
-    Preview(u64),
+    Select(u64, u8),
     Open(u64),
     Menu(u64),
     Wheel(i32),
     DragOut(Option<u64>),
+    SearchChanged(HWND),
+    SearchEnded(HWND, bool),
 }
 
 #[derive(Default)]
@@ -412,6 +416,9 @@ impl Input {
             self.swallow_bay_rbutton_up = false;
             return HookAction::Consume;
         }
+        if self.origin.is_none() && self.bay_press.is_none() && bay::over_editor(point) {
+            return HookAction::BypassToTarget;
+        }
         // 左键拖拽期间按需点按右键或中键就地弹出暂存舱，并消费按键避免中断系统拖拽。
         if self.super_drag_enabled
             && self.click_summon
@@ -472,7 +479,7 @@ impl Input {
                         other => Some(other),
                     };
                     match hit {
-                        BayHit::Panel => {}
+                        BayHit::Panel => self.post(Event::Bay(BayEvent::Act(hit))),
                         // DragAll 与 Row 一致：移动超过 DPI 缩放阈值后再发起 DoDragDrop。
                         other => {
                             self.bay_press = Some((other, point));
@@ -549,6 +556,12 @@ impl Input {
                     }
                     match hit {
                         BayHit::Row(id) => {
+                            let modifiers = trigger::modifiers() & (trigger::CTRL | trigger::SHIFT);
+                            if modifiers != 0 {
+                                self.last_click = None;
+                                self.post(Event::Bay(BayEvent::Select(id, modifiers)));
+                                return;
+                            }
                             let now = Instant::now();
                             let double_click_ms = unsafe { GetDoubleClickTime() } as u64;
                             let width = unsafe { GetSystemMetrics(SM_CXDOUBLECLK) }.max(1) as u32;
@@ -565,7 +578,7 @@ impl Input {
                                 self.post(Event::Bay(BayEvent::Open(id)));
                             } else {
                                 self.last_click = Some((now, id, point));
-                                self.post(Event::Bay(BayEvent::Preview(id)));
+                                self.post(Event::Bay(BayEvent::Select(id, 0)));
                             }
                         }
                         // DragAll 需拖拽超过阈值触发，单击松手时不空跑 DoDragDrop。
@@ -871,6 +884,14 @@ impl DragTools {
         Ok(())
     }
 
+    pub fn search_message(&self, msg: &MSG) -> bool {
+        self.bay.as_ref().is_some_and(|bay| bay.search_message(msg))
+    }
+
+    fn search_active(&self) -> bool {
+        self.bay.as_ref().is_some_and(bay::Bay::search_active)
+    }
+
     pub fn dispatch(&mut self, cfg: &Config) -> Result<()> {
         if menu_open() {
             return Ok(());
@@ -884,7 +905,7 @@ impl DragTools {
     }
 
     fn process(&mut self, cfg: &Config) -> Result<()> {
-        if pointer::down(VK_ESCAPE.0) {
+        if !self.search_active() && pointer::down(VK_ESCAPE.0) {
             if self.bay.as_ref().is_some_and(bay::Bay::preview_open) {
                 if let Some(bay) = &mut self.bay {
                     bay.close_preview();
@@ -938,8 +959,7 @@ impl DragTools {
                     return Ok(());
                 }
                 let fg = unsafe { GetForegroundWindow() };
-                let fullscreen_paused = cfg.fullscreen_pause.enabled
-                    && context::fullscreen_matches(fg, &cfg.fullscreen_pause.excluded_apps);
+                let fullscreen_paused = fullscreen_blocks_input(fg);
                 let super_drag_ready = self.target.is_some()
                     && self.bay.is_some()
                     && !fullscreen_paused
@@ -967,9 +987,7 @@ impl DragTools {
                     return Ok(());
                 }
                 let fg = unsafe { GetForegroundWindow() };
-                if cfg.fullscreen_pause.enabled
-                    && context::fullscreen_matches(fg, &cfg.fullscreen_pause.excluded_apps)
-                {
+                if fullscreen_blocks_input(fg) {
                     return Ok(());
                 }
                 if let Some(bay) = &mut self.bay {
@@ -1042,66 +1060,43 @@ impl DragTools {
     }
 
     fn handle_bay_event(&mut self, cfg: &Config, event: BayEvent) -> Result<()> {
+        let Some(bay) = &mut self.bay else {
+            return Ok(());
+        };
         match event {
-            BayEvent::Hover(hit) => {
-                if let Some(bay) = &mut self.bay {
-                    bay.set_hover(hit, &self.stage, cfg)?;
-                }
-            }
+            BayEvent::Hover(hit) => bay.set_hover(hit, &self.stage, cfg)?,
             BayEvent::Act(hit) => match hit {
                 BayHit::DragAll => self.drag_out(None, cfg)?,
                 BayHit::CopyAll => {
-                    let Some(bay) = &mut self.bay else {
-                        return Ok(());
-                    };
+                    bay.close_search();
                     bay.request_missing_check(&self.stage);
-                    let items = bay.snapshot(&self.stage, None);
+                    let items = bay.targets(&self.stage, None);
                     if !items.is_empty() {
-                        let refs: Vec<&stage::StagedItem> = items.iter().collect();
-                        drag_source::copy_items(self.owner, &refs)?;
+                        drag_source::copy_items(self.owner, &items)?;
                     }
                 }
-                BayHit::Pin | BayHit::Collapse | BayHit::Clear | BayHit::Expand => {
-                    let Some(bay) = &mut self.bay else {
-                        return Ok(());
-                    };
-                    match hit {
-                        BayHit::Pin => bay.toggle_pin(&self.stage, cfg)?,
-                        BayHit::Collapse => bay.collapse(&self.stage, cfg)?,
-                        BayHit::Clear => bay.clear(&mut self.stage, cfg)?,
-                        BayHit::Expand => bay.expand(&self.stage, cfg)?,
-                        _ => {}
-                    }
-                }
-                BayHit::Row(_) | BayHit::Panel => {}
+                BayHit::Pin => bay.toggle_pin(&self.stage, cfg)?,
+                BayHit::Collapse => bay.collapse(&self.stage, cfg)?,
+                BayHit::Clear => bay.clear(&mut self.stage, cfg)?,
+                BayHit::Expand => bay.expand(&self.stage, cfg)?,
+                BayHit::Search => bay.start_search(&self.stage, cfg)?,
+                BayHit::ClearSearch => bay.reset_search(&self.stage, cfg)?,
+                BayHit::Filter => bay.filter_menu(&self.stage, cfg)?,
+                BayHit::Panel => bay.clear_selection(&self.stage, cfg)?,
+                BayHit::Row(_) => {}
             },
-            BayEvent::Preview(id) => {
-                if let Some(bay) = &mut self.bay {
-                    bay.show_preview(&self.stage, id, cfg)?;
-                }
+            BayEvent::Select(id, modifiers) => bay.select(&self.stage, id, modifiers, cfg)?,
+            BayEvent::SearchChanged(window) => bay.update_search(window, &self.stage, cfg)?,
+            BayEvent::SearchEnded(window, cancel) => {
+                bay.finish_search(window, cancel, &self.stage, cfg)?;
             }
             BayEvent::Open(id) => {
-                let item = self
-                    .bay
-                    .as_ref()
-                    .and_then(|bay| bay.snapshot(&self.stage, Some(id)).into_iter().next());
-                if let Some(bay) = &mut self.bay {
-                    bay.close_preview();
-                }
-                if let Some(item) = item {
-                    drag_source::open_item(self.owner, &item)?;
+                if let Some(item) = self.stage.get(id) {
+                    bay.open_item(item, false)?;
                 }
             }
-            BayEvent::Menu(id) => {
-                if let Some(bay) = &mut self.bay {
-                    bay.context_menu(&mut self.stage, id, self.owner, cfg)?;
-                }
-            }
-            BayEvent::Wheel(delta) => {
-                if let Some(bay) = &mut self.bay {
-                    bay.scroll_by(&self.stage, delta, cfg)?;
-                }
-            }
+            BayEvent::Menu(id) => bay.context_menu(&mut self.stage, id, self.owner, cfg)?,
+            BayEvent::Wheel(delta) => bay.scroll_by(&self.stage, delta, cfg)?,
             BayEvent::DragOut(id) => self.drag_out(id, cfg)?,
         }
         Ok(())
@@ -1111,21 +1106,21 @@ impl DragTools {
         let Some(bay) = &mut self.bay else {
             return Ok(());
         };
-        let items = bay.snapshot(&self.stage, id);
+        bay.close_search();
+        let items = bay.targets(&self.stage, id);
         if items.is_empty() {
             return Ok(());
         }
         let ids: Vec<u64> = items.iter().map(|item| item.id).collect();
         bay.set_dragging_out(true);
-        let refs: Vec<&stage::StagedItem> = items.iter().collect();
-        let effect = drag_source::drag(&refs);
+        let outcome = drag_source::drag(&items);
         INPUT.with_borrow_mut(|input| {
             input.bay_press = None;
             input.bay_dragging = false;
             input.bay_hover = None;
         });
-        let effect = match effect {
-            Ok(effect) => effect,
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
             Err(error) => {
                 if let Some(bay) = &mut self.bay {
                     bay.set_dragging_out(false);
@@ -1134,7 +1129,13 @@ impl DragTools {
             }
         };
         if let Some(bay) = &mut self.bay {
-            bay.finish_drag_out(&mut self.stage, effect, &ids, cfg)?;
+            bay.finish_drag_out(
+                &mut self.stage,
+                outcome.effect,
+                &ids,
+                outcome.delivered_mask,
+                cfg,
+            )?;
         }
         Ok(())
     }
@@ -1196,7 +1197,7 @@ impl DragTools {
         if let Some(bay) = &mut self.bay {
             bay.tick(&self.stage, now)?;
         }
-        if pointer::down(VK_ESCAPE.0) {
+        if !self.search_active() && pointer::down(VK_ESCAPE.0) {
             self.abort(cfg);
             return Ok(());
         }
@@ -1251,9 +1252,7 @@ impl DragTools {
     fn track_drag_bay(&mut self, origin: Origin, cfg: &Config) -> Result<()> {
         let cursor = context::cursor_pos()?;
         let fg = unsafe { GetForegroundWindow() };
-        if cfg.fullscreen_pause.enabled
-            && context::fullscreen_matches(fg, &cfg.fullscreen_pause.excluded_apps)
-        {
+        if fullscreen_blocks_input(fg) {
             return Ok(());
         }
         let area = bay::area_at(cursor)?;

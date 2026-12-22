@@ -28,33 +28,26 @@ type Switches = BTreeMap<ModuleId, bool>;
 const SCENARIO: &str = "场景名称";
 const SHARE_BYTES: usize = 4 * 1024 * 1024;
 
-const PRESETS: [(&str, &[ModuleId]); 3] = [
-    (
-        "工作",
-        &[
-            ModuleId::PointerLocator,
-            ModuleId::RadialMenu,
-            ModuleId::MouseGesture,
-            ModuleId::Hotkeys,
-            ModuleId::WindowEnhance,
-        ],
-    ),
-    ("游戏", &[]),
-    ("录屏", &[ModuleId::PointerLocator, ModuleId::LiveEcho]),
-];
+use crate::config::SCENARIO_PRESETS as PRESETS;
 
 fn installed_switches(cfg: &Config) -> Switches {
-    ModuleId::builtins()
-        .filter(|&id| cfg.installed(id))
+    ModuleId::AVAILABLE
+        .into_iter()
+        .filter(|&id| id.supports_scenario() && cfg.installed(id))
         .map(|id| (id, cfg.modules[&id]))
         .collect()
 }
 
 fn apply_scenario(cfg: &mut Config, switches: &Switches, app: Option<&str>) -> Result<()> {
     let mut next = cfg.clone();
-    let available = switches
-        .iter()
-        .filter(|(id, _)| id.is_builtin() && cfg.installed(**id));
+    let available = switches.iter().filter(|(id, _)| {
+        cfg.installed(**id)
+            && if app.is_some() {
+                id.is_builtin()
+            } else {
+                id.supports_scenario()
+            }
+    });
     if let Some(name) = app {
         let policy = next
             .app_profiles
@@ -78,7 +71,7 @@ fn preset_switches(cfg: &Config, enabled: &[ModuleId]) -> Switches {
         .collect()
 }
 
-fn save_scenario(cfg: &mut Config, name: &str) -> Result<()> {
+fn save_scenario(cfg: &mut Config, name: &str, preset: Option<&str>) -> Result<()> {
     let name = name.trim();
     ensure!(!name.is_empty(), "请填写场景名称");
     ensure!(
@@ -94,8 +87,28 @@ fn save_scenario(cfg: &mut Config, name: &str) -> Result<()> {
         "已有同名场景，请改名或先删除原场景"
     );
     let switches = installed_switches(cfg);
-    ensure!(!switches.is_empty(), "请先添加内置模块");
+    ensure!(!switches.is_empty(), "请先添加模块");
+    if let Some(selected) = preset {
+        ensure!(
+            switches.get(&ModuleId::BongoCat) == Some(&true)
+                && cfg.pet_library.presets.contains_key(selected),
+            "请选择可用的桌宠预设"
+        );
+        cfg.pet_library
+            .scenarios
+            .insert(name.to_owned(), selected.to_owned());
+    }
     cfg.scenarios.insert(name.to_owned(), switches);
+    Ok(())
+}
+
+fn apply_global_scenario(cfg: &mut Config, name: &str, switches: &Switches) -> Result<()> {
+    let mut next = cfg.clone();
+    apply_scenario(&mut next, switches, None)?;
+    if let Some(preset) = cfg.pet_library.scenarios.get(name) {
+        next.select_pet_preset(preset)?;
+    }
+    *cfg = next;
     Ok(())
 }
 
@@ -127,12 +140,41 @@ impl Settings {
         for (name, switches) in &self.draft.scenarios {
             panel = panel.child(self.scenario_row(name, switches.clone(), true, cx));
         }
+        const SCENARIO_PET: &str = "场景桌宠预设";
+        if self.draft.modules[&ModuleId::BongoCat] && !self.draft.pet_library.presets.is_empty() {
+            let library = &self.draft.pet_library;
+            if !self.controls.selects.contains_key(SCENARIO_PET) {
+                self.controls.scenario_preset = library
+                    .selected
+                    .clone()
+                    .filter(|name| library.presets.get(name) == Some(&self.draft.pet));
+            }
+            let presets = library.presets.keys().cloned().collect::<Vec<_>>();
+            let index = presets
+                .iter()
+                .position(|name| Some(name) == self.controls.scenario_preset.as_ref())
+                .map_or(0, |index| index + 1);
+            let mut labels = vec!["仅保存开关".into()];
+            labels.extend(presets.iter().map(|name| format!("预设 · {name}")));
+            let select = self.select(SCENARIO_PET, labels, index, win, cx, move |state, index| {
+                state.controls.scenario_preset =
+                    index.checked_sub(1).map(|item| presets[item].clone());
+            });
+            panel = panel.child(
+                settings_row(cx)
+                    .child("桌宠预设")
+                    .child(div().w(px(210.)).child(select)),
+            );
+        } else {
+            self.controls.scenario_preset = None;
+            self.controls.selects.remove(SCENARIO_PET);
+        }
         panel.child(row().child(input).child(button(
             cx,
             "scenario-save",
-            "保存当前开关为场景",
+            "保存当前场景",
             move |s| {
-                save_scenario(&mut s.draft, &name)?;
+                save_scenario(&mut s.draft, &name, s.controls.scenario_preset.as_deref())?;
                 s.controls.inputs.remove(SCENARIO);
                 s.toast(format!("已添加场景「{name}」"));
                 Ok(())
@@ -152,16 +194,22 @@ impl Settings {
             .filter(|(_, enabled)| **enabled)
             .map(|(id, _)| id.label())
             .collect();
-        let summary = if switches.is_empty() {
+        let mut summary = if switches.is_empty() {
             "无可调整的模块".to_owned()
         } else if labels.is_empty() {
             "关闭场景内的全部模块".to_owned()
         } else {
             labels.join("、")
         };
-        let active = switches
-            .iter()
-            .all(|(id, on)| self.draft.modules.get(id) == Some(on));
+        let preset = self.draft.pet_library.scenarios.get(name);
+        if let Some(preset) = preset {
+            summary.push_str(&format!(" · 桌宠预设「{preset}」"));
+        }
+        let active = preset
+            .is_none_or(|name| self.draft.pet_library.presets.get(name) == Some(&self.draft.pet))
+            && switches
+                .iter()
+                .all(|(id, on)| self.draft.modules.get(id) == Some(on));
         let title = name.to_owned();
         let mut line = row().child(
             div()
@@ -171,7 +219,9 @@ impl Settings {
                 .child(note(summary, cx)),
         );
         if !switches.is_empty() {
-            if self.draft.app_profiles.contains_key(&self.app) {
+            if self.draft.app_profiles.contains_key(&self.app)
+                && switches.keys().any(|id| id.is_builtin())
+            {
                 let target = self.app.clone();
                 let values = switches.clone();
                 line = line.child(button(
@@ -194,7 +244,9 @@ impl Settings {
                     "全局应用"
                 },
                 move |s| {
-                    apply_scenario(&mut s.draft, &switches, None)?;
+                    apply_global_scenario(&mut s.draft, &title, &switches)?;
+                    s.clear_controls();
+                    s.pet_ui.reset();
                     s.toast(format!("已应用「{title}」场景"));
                     Ok(())
                 },
@@ -208,6 +260,12 @@ impl Settings {
                 "删除",
                 move |s| {
                     s.draft.scenarios.remove(&key);
+                    s.draft.pet_library.scenarios.remove(&key);
+                    for policy in s.draft.app_profiles.values_mut() {
+                        if policy.scenario.as_ref() == Some(&key) {
+                            policy.scenario = None;
+                        }
+                    }
                     Ok(())
                 },
             ));
@@ -521,28 +579,40 @@ fn read_package(path: &FilePath) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn confirm_commands(category: Category, commands: usize) -> Result<bool> {
-    if commands == 0 {
-        return Ok(true);
+pub(super) fn confirm_batch(
+    title: &str,
+    before: &Config,
+    after: &Config,
+    notice: &str,
+) -> Result<bool> {
+    let changes = config::diff::compute_diff(before, after);
+    ensure!(!changes.is_empty(), "配置没有变化");
+    let mut summary = format!("{title}将影响 {} 项设置。\n", changes.len());
+    for entry in changes.iter().take(6) {
+        let line = format!("{}　{} → {}", entry.field, entry.before, entry.after);
+        summary.push('\n');
+        summary.extend(line.chars().filter(|ch| !ch.is_control()).take(68));
+        if line.chars().count() > 68 {
+            summary.push('…');
+        }
     }
-    let notice = if category == Category::Radial {
-        "选择相应扇区时将执行这些动作。"
-    } else {
-        "含这些动作的规则或扩展将默认停用，可在检查后手动启用。"
-    };
-    let message = HSTRING::from(format!(
-        "「{}」包含 {commands} 项外部操作，可能启动程序、打开链接、执行命令或向窗口发送消息。\n\n{notice}\n\n仅导入可信来源的功能包。要替换当前配置中的这部分吗？",
-        category.name()
-    ));
+    if changes.len() > 6 {
+        summary.push_str(&format!("\n另有 {} 项变更", changes.len() - 6));
+    }
+    if !notice.is_empty() {
+        summary.push_str("\n\n");
+        summary.push_str(notice);
+    }
+    let message = HSTRING::from(format!("{summary}\n\n确认应用这些变更？"));
     let answer = unsafe {
         MessageBoxW(
             Some(GetActiveWindow()),
             &message,
-            w!("导入功能包"),
+            w!("确认批量变更"),
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
         )
     };
-    ensure!(answer.0 != 0, "显示导入确认框失败");
+    ensure!(answer.0 != 0, "显示批量变更确认框失败");
     Ok(answer == IDYES)
 }
 
@@ -566,12 +636,26 @@ impl Settings {
         };
         let data = read_package(&path).with_context(|| format!("无法读取 {}", path.display()))?;
         let (next, commands) = category.import(&self.draft, &data)?;
-        if !confirm_commands(category, commands)? {
+        let mut notice = String::new();
+        if commands > 0 {
+            let behavior = if category == Category::Radial {
+                "选择对应扇区时会执行这些动作。"
+            } else {
+                "含这些动作的规则或扩展将默认停用。"
+            };
+            notice = format!(
+                "含 {commands} 项外部操作，可启动程序、打开链接、执行命令或发送窗口消息。{behavior}仅导入可信来源的功能包。"
+            );
+        }
+        if !confirm_batch(
+            &format!("导入「{}」", category.name()),
+            &self.draft,
+            &next,
+            &notice,
+        )? {
             return Ok(());
         }
-        let before = self.draft.clone();
-        self.replace(next);
-        self.commit_replaced(before, format!("已导入「{}」", category.name()));
+        self.replace_batch(next, format!("已导入「{}」", category.name()));
         Ok(())
     }
 

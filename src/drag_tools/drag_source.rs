@@ -1,6 +1,6 @@
 //! 暂存舱拖出：原生 OLE 拖拽源与系统剪贴板写入。
 //! 默认只提供 COPY；仅当拖出内容含文件且按住 Shift 时升级为 MOVE。
-use super::stage::{ItemKind, StagedItem};
+use super::stage::{Filter, ItemKind, StagedItem};
 use crate::actions::launcher;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -140,6 +140,19 @@ fn format_etc(id: u16) -> FORMATETC {
     }
 }
 
+fn text_categories(items: &[&StagedItem]) -> u8 {
+    items
+        .iter()
+        .filter(|item| !item.is_file())
+        .fold(0, |mask, item| mask | item.kind.category().content_mask())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DragOutcome {
+    pub effect: DROPEFFECT,
+    pub delivered_mask: u8,
+}
+
 #[implement(IDataObject)]
 struct DataObject {
     files: Vec<PathBuf>,
@@ -148,6 +161,8 @@ struct DataObject {
     link_format: u16,
     preferred_format: u16,
     preferred: Rc<Cell<u32>>,
+    text_categories: u8,
+    delivered: Rc<Cell<u8>>,
 }
 
 impl DataObject {
@@ -182,6 +197,19 @@ impl DataObject {
         }
         Ok(preferred_bytes(self.preferred.get()))
     }
+
+    fn record_delivered(&self, format: u16) {
+        let mask = if format == CF_HDROP.0 {
+            Filter::Files.content_mask()
+        } else if format == CF_UNICODETEXT.0 {
+            self.text_categories
+        } else if format == self.link_format && self.url.is_some() {
+            Filter::Links.content_mask()
+        } else {
+            0
+        };
+        self.delivered.set(self.delivered.get() | mask);
+    }
 }
 
 impl IDataObject_Impl for DataObject_Impl {
@@ -197,6 +225,7 @@ impl IDataObject_Impl for DataObject_Impl {
             Ok(handle) => handle,
             Err(_) => return Err(E_OUTOFMEMORY.into()),
         };
+        self.record_delivered(format.cfFormat);
         Ok(STGMEDIUM {
             tymed: TYMED_HGLOBAL.0 as u32,
             u: STGMEDIUM_0 { hGlobal: handle },
@@ -299,14 +328,14 @@ fn register_format(name: windows::core::PCWSTR) -> Result<u16> {
 }
 
 /// 用系统 OLE 发起拖拽；返回实际落点效果（COPY / MOVE / NONE）。
-pub(super) fn drag(items: &[&StagedItem]) -> Result<DROPEFFECT> {
+pub(super) fn drag(items: &[&StagedItem]) -> Result<DragOutcome> {
     let live: Vec<&StagedItem> = items.iter().copied().filter(|item| !item.missing).collect();
     ensure!(!live.is_empty(), "没有可拖出的项目");
     let files: Vec<PathBuf> = live
         .iter()
         .filter_map(|item| item.path().map(Path::to_path_buf))
         .collect();
-    let movable = files.iter().any(|path| path.exists());
+    let movable = !files.is_empty();
     let text = {
         let lines: Vec<String> = live
             .iter()
@@ -315,6 +344,7 @@ pub(super) fn drag(items: &[&StagedItem]) -> Result<DROPEFFECT> {
             .collect();
         (!lines.is_empty()).then(|| lines.join("\r\n"))
     };
+    let text_categories = text_categories(&live);
     let url = match live.as_slice() {
         [item] => match &item.kind {
             ItemKind::Link(url) => Some(url.as_str().to_owned()),
@@ -322,7 +352,6 @@ pub(super) fn drag(items: &[&StagedItem]) -> Result<DROPEFFECT> {
         },
         _ => None,
     };
-    ensure!(movable || text.is_some() || url.is_some(), "原文件已不存在");
     let link_format = if url.is_some() {
         register_format(w!("UniformResourceLocatorW"))?
     } else {
@@ -330,6 +359,7 @@ pub(super) fn drag(items: &[&StagedItem]) -> Result<DROPEFFECT> {
     };
     let preferred_format = register_format(CFSTR_PREFERREDDROPEFFECT)?;
     let preferred = Rc::new(Cell::new(DROPEFFECT_COPY.0));
+    let delivered = Rc::new(Cell::new(0));
     let data: IDataObject = DataObject {
         files,
         text,
@@ -337,6 +367,8 @@ pub(super) fn drag(items: &[&StagedItem]) -> Result<DROPEFFECT> {
         link_format,
         preferred_format,
         preferred: preferred.clone(),
+        text_categories,
+        delivered: delivered.clone(),
     }
     .into();
     let source: IDropSource = DropSource { preferred, movable }.into();
@@ -351,10 +383,14 @@ pub(super) fn drag(items: &[&StagedItem]) -> Result<DROPEFFECT> {
         unsafe { DoDragDrop(&data, &source, allowed, &mut effect) }
     };
     if hr == DRAGDROP_S_CANCEL || hr == DRAGDROP_S_DROP || hr.is_ok() {
-        return Ok(if hr == DRAGDROP_S_CANCEL {
+        let effect = if hr == DRAGDROP_S_CANCEL {
             DROPEFFECT_NONE
         } else {
             effect
+        };
+        return Ok(DragOutcome {
+            effect,
+            delivered_mask: delivered.get(),
         });
     }
     Err(windows::core::Error::from_hresult(hr).into())
@@ -423,20 +459,10 @@ pub(super) fn copy_items(owner: HWND, items: &[&StagedItem]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn open_item(owner: HWND, item: &StagedItem) -> Result<()> {
-    ensure!(!item.missing, "原文件已不存在");
-    match &item.kind {
-        ItemKind::File(path) => {
-            ensure!(path.exists(), "原文件已不存在");
-            launcher::shell(&path.to_string_lossy(), "", "", false)
-        }
-        ItemKind::Link(url) => launcher::shell(url.as_str(), "", "", false),
-        ItemKind::Text(text) => crate::actions::selection::copy_text(owner, text),
+pub(super) fn open_file(path: &Path, reveal: bool) -> Result<()> {
+    if !reveal {
+        return launcher::shell(&path.to_string_lossy(), "", "", false);
     }
-}
-
-pub(super) fn reveal(path: &Path) -> Result<()> {
-    ensure!(path.exists(), "原文件已不存在");
     let buffer = wide(path.as_os_str());
     let pidl = unsafe { ILCreateFromPathW(windows::core::PCWSTR(buffer.as_ptr())) };
     if pidl.is_null() {
@@ -474,5 +500,50 @@ mod tests {
         let text = String::from_utf16_lossy(&units[..units.len() - 1]);
         assert_eq!(text, "C:\\a\\b.txt\0C:\\c\0");
         assert_eq!(*units.last().unwrap(), 0);
+    }
+
+    #[test]
+    fn text_delivery_tracks_link_and_text_categories() {
+        let text = StagedItem {
+            id: 1,
+            kind: ItemKind::Text("notes".into()),
+            missing: false,
+            locked: false,
+        };
+        let link = StagedItem {
+            id: 2,
+            kind: ItemKind::from_dropped_text("https://example.org".into(), true).unwrap(),
+            missing: false,
+            locked: false,
+        };
+        assert_eq!(
+            text_categories(&[&text, &link]),
+            Filter::Text.content_mask() | Filter::Links.content_mask()
+        );
+    }
+
+    #[test]
+    fn data_object_records_requested_content_formats() {
+        let delivered = Rc::new(Cell::new(0));
+        let data = DataObject {
+            files: vec![PathBuf::from("file.txt")],
+            text: Some("notes".into()),
+            url: Some("https://example.org".into()),
+            link_format: 0xC001,
+            preferred_format: 0xC002,
+            preferred: Rc::new(Cell::new(DROPEFFECT_COPY.0)),
+            text_categories: Filter::Text.content_mask() | Filter::Links.content_mask(),
+            delivered: delivered.clone(),
+        };
+        data.record_delivered(CF_HDROP.0);
+        data.record_delivered(CF_UNICODETEXT.0);
+        data.record_delivered(data.link_format);
+        data.record_delivered(data.preferred_format);
+        assert_eq!(
+            delivered.get(),
+            Filter::Files.content_mask()
+                | Filter::Text.content_mask()
+                | Filter::Links.content_mask()
+        );
     }
 }

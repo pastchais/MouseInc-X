@@ -1,12 +1,15 @@
 //! 拖拽暂存舱：边缘停靠浮层、轻摇弹出、点按就地弹出、条目查看与右键操作。
 //! 只保存路径/链接/文本引用，缩略图与系统图标在后台线程按需加载并在清空、移除或卸载时释放。
 use super::{
-    EVENT, Edge, drag_source,
-    stage::{ItemKind, Stage, StagedItem},
+    EVENT, Edge, drag_source, search,
+    stage::{Filter, ItemKind, ItemList, Stage, StagedItem},
 };
 use crate::{
     config::Config,
-    gesture::overlay::{FontFile, draw_centered_text, rounded_rect},
+    gesture::{
+        overlay::{FontFile, draw_centered_text, rounded_rect},
+        trigger,
+    },
     modules::context,
     pointer::detector::critically_damped,
     radial::overlay::Overlay,
@@ -36,12 +39,12 @@ use windows::{
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
             LibraryLoader::GetModuleHandleW,
-            Ole::DROPEFFECT_NONE,
+            Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE},
         },
         UI::WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
             GetForegroundWindow, HMENU, HTCLIENT, HTTRANSPARENT, IDC_ARROW, LoadCursorW,
-            MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW,
+            MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, RegisterClassW,
             SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
             WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
             WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
@@ -54,6 +57,7 @@ const BAY_CLASS: PCWSTR = w!("MouseIncX.DragBay");
 const MARGIN: f32 = 12.0;
 const PANEL_W: f32 = 248.0;
 const HEAD_H: f32 = 40.0;
+const SEARCH_H: f32 = 36.0;
 const ROW_H: f32 = 52.0;
 const FOOT_H: f32 = 42.0;
 const EMPTY_H: f32 = 76.0;
@@ -152,6 +156,9 @@ fn create_bay_window() -> Result<HWND> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum BayHit {
     Row(u64),
+    Search,
+    ClearSearch,
+    Filter,
     Pin,
     Collapse,
     Clear,
@@ -194,6 +201,7 @@ pub(super) fn area_at(point: POINT) -> Result<Area> {
 #[derive(Default)]
 struct HitState {
     main: HWND,
+    edit: HWND,
     bounds: Option<RECT>,
     panel: Option<RECT>,
     entries: Vec<(BayHit, RECT)>,
@@ -249,10 +257,17 @@ pub(super) fn preview_open() -> bool {
     HITS.with(|cell| cell.borrow().preview_open)
 }
 
+pub(super) fn over_editor(point: POINT) -> bool {
+    HITS.with_borrow(|hits| {
+        !hits.edit.is_invalid() && unsafe { WindowFromPoint(point) } == hits.edit
+    })
+}
+
 fn clear_hits() {
     HITS.with(|cell| {
         let mut hits = cell.borrow_mut();
         hits.main = HWND::default();
+        hits.edit = HWND::default();
         hits.bounds = None;
         hits.panel = None;
         hits.entries.clear();
@@ -297,6 +312,11 @@ impl Caches {
 }
 
 enum WorkerRequest {
+    OpenFile {
+        path: PathBuf,
+        reveal: bool,
+        owner: isize,
+    },
     Icon {
         id: u64,
         path: PathBuf,
@@ -318,6 +338,7 @@ enum WorkerRequest {
 }
 
 enum WorkerResult {
+    OpenFailed(anyhow::Error),
     Icon {
         id: u64,
         generation: u64,
@@ -401,8 +422,6 @@ struct Layout {
     panel: RECT,
     unit: f32,
     entries: Vec<(BayHit, RECT)>,
-    rows: usize,
-    empty: bool,
 }
 
 fn header_rects(panel: RECT, unit: f32) -> [(BayHit, RECT); 3] {
@@ -427,6 +446,33 @@ fn header_rects(panel: RECT, unit: f32) -> [(BayHit, RECT); 3] {
         (BayHit::Pin, pin),
         (BayHit::Collapse, collapse),
         (BayHit::Clear, clear),
+    ]
+}
+
+fn search_rects(panel: RECT, unit: f32) -> [(BayHit, RECT); 3] {
+    let pad = (10.0 * unit).round() as i32;
+    let top = panel.top + (HEAD_H * unit).round() as i32;
+    let bottom = top + (28.0 * unit).round() as i32;
+    let filter = RECT {
+        left: panel.right - (70.0 * unit).round() as i32,
+        top,
+        right: panel.right - pad,
+        bottom,
+    };
+    let clear = RECT {
+        left: filter.left - (32.0 * unit).round() as i32,
+        right: filter.left - (6.0 * unit).round() as i32,
+        ..filter
+    };
+    let field = RECT {
+        left: panel.left + pad,
+        right: clear.right,
+        ..filter
+    };
+    [
+        (BayHit::ClearSearch, clear),
+        (BayHit::Search, field),
+        (BayHit::Filter, filter),
     ]
 }
 
@@ -492,6 +538,27 @@ pub(super) fn expanded_keep_open(
     in_band || in_window
 }
 
+fn dragged_ids_to_remove_with_mask(
+    stage: &Stage,
+    ids: &[u64],
+    effect: DROPEFFECT,
+    pinned: bool,
+    auto_remove: bool,
+    delivered_mask: u8,
+) -> Vec<u64> {
+    if pinned || !auto_remove || !matches!(effect, DROPEFFECT_COPY | DROPEFFECT_MOVE) {
+        return Vec::new();
+    }
+    ids.iter()
+        .copied()
+        .filter(|id| {
+            stage
+                .get(*id)
+                .is_some_and(|item| delivered_mask & item.kind.category().content_mask() != 0)
+        })
+        .collect()
+}
+
 pub(super) struct Bay {
     app_owner: HWND,
     main: Overlay,
@@ -512,6 +579,8 @@ pub(super) struct Bay {
     area: Option<Area>,
     hover: Option<BayHit>,
     scroll: usize,
+    list: ItemList,
+    search: Option<search::Editor>,
     preview_item: Option<u64>,
     preview_fg: HWND,
     preview_rect: Option<RECT>,
@@ -530,12 +599,30 @@ impl Bay {
         let (result_tx, result_rx) = mpsc::channel::<WorkerResult>();
         let worker_tx = {
             let shared = generation.clone();
-            let spawned = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("mouseinc-bay-worker".into())
                 .spawn(move || {
                     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
                     while let Ok(request) = request_rx.recv() {
                         match request {
+                            WorkerRequest::OpenFile {
+                                path,
+                                reveal,
+                                owner,
+                            } => {
+                                if let Err(error) = drag_source::open_file(&path, reveal)
+                                    && result_tx.send(WorkerResult::OpenFailed(error)).is_ok()
+                                {
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(HWND(owner as _)),
+                                            EVENT,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                }
+                            }
                             WorkerRequest::Icon {
                                 id,
                                 path,
@@ -637,12 +724,9 @@ impl Bay {
                     if com.is_ok() {
                         unsafe { CoUninitialize() };
                     }
-                });
-            if spawned.is_err() {
-                None
-            } else {
-                Some(request_tx)
-            }
+                })
+                .context("无法启动暂存舱后台线程")?;
+            Some(request_tx)
         };
         let area = context::cursor_pos()
             .ok()
@@ -670,6 +754,8 @@ impl Bay {
             area,
             hover: None,
             scroll: 0,
+            list: ItemList::default(),
+            search: None,
             preview_item: None,
             preview_fg: HWND::default(),
             preview_rect: None,
@@ -721,17 +807,146 @@ impl Bay {
         self.is_visible() && !stage.is_empty() && stage.items().iter().any(StagedItem::is_file)
     }
 
-    pub fn snapshot(&self, stage: &Stage, id: Option<u64>) -> Vec<StagedItem> {
-        stage
-            .items()
-            .iter()
-            .filter(|item| !item.missing && id.is_none_or(|target| item.id == target))
-            .cloned()
-            .collect()
+    pub fn targets<'stage>(
+        &self,
+        stage: &'stage Stage,
+        row: Option<u64>,
+    ) -> Vec<&'stage StagedItem> {
+        self.list.targets(stage, row)
     }
 
-    fn max_scroll(stage: &Stage) -> usize {
-        stage.len().saturating_sub(MAX_ROWS)
+    pub fn select(&mut self, stage: &Stage, id: u64, modifiers: u8, cfg: &Config) -> Result<()> {
+        self.close_search();
+        self.close_preview();
+        self.list.select(
+            id,
+            modifiers & trigger::CTRL != 0,
+            modifiers & trigger::SHIFT != 0,
+        );
+        self.refresh(stage, cfg)?;
+        if modifiers == 0 && self.list.selected.contains(&id) {
+            self.show_preview(stage, id, cfg)?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_selection(&mut self, stage: &Stage, cfg: &Config) -> Result<()> {
+        self.close_search();
+        self.close_preview();
+        self.list.clear_selection();
+        self.refresh(stage, cfg)
+    }
+
+    pub fn search_message(&self, msg: &MSG) -> bool {
+        self.search
+            .as_ref()
+            .is_some_and(|editor| editor.message(msg))
+    }
+
+    pub fn search_active(&self) -> bool {
+        self.search.is_some()
+    }
+
+    pub fn start_search(&mut self, stage: &Stage, cfg: &Config) -> Result<()> {
+        if !self.is_expanded() || self.search.is_some() {
+            return Ok(());
+        }
+        self.close_preview();
+        let layout = self
+            .compute_layout(stage, cfg)
+            .context("无法定位暂存搜索框")?;
+        let [(_, clear), (_, field), _] = search_rects(layout.panel, layout.unit);
+        let rect = RECT {
+            left: field.left + (9.0 * layout.unit).round() as i32,
+            top: field.top + (5.0 * layout.unit).round() as i32,
+            right: clear.left,
+            bottom: field.bottom - (3.0 * layout.unit).round() as i32,
+        };
+        let editor = search::Editor::open(
+            self.main.0,
+            rect,
+            layout.unit,
+            BrandPalette::radial(cfg),
+            &self.list.query,
+        )?;
+        HITS.with_borrow_mut(|hits| hits.edit = editor.edit);
+        self.search = Some(editor);
+        self.refresh(stage, cfg)
+    }
+
+    pub fn update_search(&mut self, window: HWND, stage: &Stage, cfg: &Config) -> Result<()> {
+        if let Some(editor) = &self.search
+            && editor.window == window
+        {
+            self.list.query = editor.query();
+            self.scroll = 0;
+            self.list.refresh(stage);
+            self.refresh(stage, cfg)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish_search(
+        &mut self,
+        window: HWND,
+        cancel: bool,
+        stage: &Stage,
+        cfg: &Config,
+    ) -> Result<()> {
+        if self
+            .search
+            .as_ref()
+            .is_none_or(|editor| editor.window != window)
+        {
+            return Ok(());
+        }
+        self.close_search();
+        if cancel {
+            self.return_to_all(stage);
+        }
+        self.refresh(stage, cfg)
+    }
+
+    pub fn close_search(&mut self) {
+        HITS.with_borrow_mut(|hits| hits.edit = HWND::default());
+        self.search = None;
+    }
+
+    fn return_to_all(&mut self, stage: &Stage) {
+        self.list.query.clear();
+        self.list.filter = Filter::All;
+        self.scroll = 0;
+        self.list.refresh(stage);
+    }
+
+    pub fn reset_search(&mut self, stage: &Stage, cfg: &Config) -> Result<()> {
+        self.close_search();
+        self.close_preview();
+        self.return_to_all(stage);
+        self.refresh(stage, cfg)
+    }
+
+    pub fn open_item(&mut self, item: &StagedItem, reveal: bool) -> Result<()> {
+        self.close_preview();
+        ensure!(!item.missing, "原文件已不存在");
+        match &item.kind {
+            ItemKind::File(path) => self
+                .worker_tx
+                .as_ref()
+                .context("暂存舱后台线程已关闭")?
+                .send(WorkerRequest::OpenFile {
+                    path: path.clone(),
+                    reveal,
+                    owner: self.app_owner.0 as isize,
+                })
+                .map_err(|_| anyhow::anyhow!("暂存舱后台线程已关闭")),
+            ItemKind::Link(url) => crate::actions::launcher::shell(url.as_str(), "", "", false),
+            ItemKind::Text(text) => crate::actions::selection::copy_text(self.app_owner, text),
+        }
+    }
+
+    fn max_scroll(&self) -> usize {
+        self.list.visible.len().saturating_sub(MAX_ROWS)
     }
 
     pub fn request_missing_check(&mut self, stage: &Stage) {
@@ -757,6 +972,7 @@ impl Bay {
 
     /// 暂停/练习恢复后同步暂存区条目到新浮层并按需加载图标与缩略图。
     pub fn restore_from_stage(&mut self, stage: &Stage, cfg: &Config) -> Result<()> {
+        self.list.refresh(stage);
         for item in stage.items() {
             self.prepare_item(stage, item.id);
         }
@@ -788,7 +1004,7 @@ impl Bay {
                 };
                 (
                     (PANEL_W * unit).round() as i32,
-                    ((HEAD_H + body_h + FOOT_H) * unit).round() as i32,
+                    ((HEAD_H + SEARCH_H + body_h + FOOT_H) * unit).round() as i32,
                 )
             }
         };
@@ -841,35 +1057,39 @@ impl Bay {
             bottom: panel.bottom + margin,
         };
         let mut entries = Vec::new();
-        let mut rows = 0;
         match self.mode {
             Mode::Collapsed => entries.push((BayHit::Expand, panel)),
             _ => {
                 for (hit, rect) in header_rects(panel, unit) {
                     entries.push((hit, rect));
                 }
-                let body_top = top + (HEAD_H * unit).round() as i32;
-                if !stage.is_empty() {
-                    let visible = stage.len().min(MAX_ROWS);
-                    rows = visible;
-                    let scroll = self.scroll.min(Self::max_scroll(stage));
-                    let row_h = (ROW_H * unit).round() as i32;
-                    let inset = (4.0 * unit).round() as i32;
-                    for i in 0..visible {
-                        let Some(item) = stage.items().get(scroll + i) else {
-                            break;
-                        };
-                        let ry = body_top + i as i32 * row_h;
-                        entries.push((
-                            BayHit::Row(item.id),
-                            RECT {
-                                left: panel.left + inset,
-                                top: ry,
-                                right: panel.right - inset,
-                                bottom: ry + row_h,
-                            },
-                        ));
+                for (hit, rect) in search_rects(panel, unit) {
+                    if hit != BayHit::ClearSearch || self.list.filtered() || self.search_active() {
+                        entries.push((hit, rect));
                     }
+                }
+                let body_top = top + ((HEAD_H + SEARCH_H) * unit).round() as i32;
+                let scroll = self.scroll.min(self.max_scroll());
+                let row_h = (ROW_H * unit).round() as i32;
+                let inset = (4.0 * unit).round() as i32;
+                for (index, &id) in self
+                    .list
+                    .visible
+                    .iter()
+                    .skip(scroll)
+                    .take(MAX_ROWS)
+                    .enumerate()
+                {
+                    let row_top = body_top + index as i32 * row_h;
+                    entries.push((
+                        BayHit::Row(id),
+                        RECT {
+                            left: panel.left + inset,
+                            top: row_top,
+                            right: panel.right - inset,
+                            bottom: row_top + row_h,
+                        },
+                    ));
                 }
                 for (hit, rect) in footer_rects(panel, unit) {
                     entries.push((hit, rect));
@@ -883,8 +1103,6 @@ impl Bay {
             panel,
             unit,
             entries,
-            rows,
-            empty: stage.is_empty(),
         })
     }
 
@@ -943,6 +1161,9 @@ impl Bay {
     }
 
     fn hide(&mut self) -> Result<()> {
+        self.close_search();
+        self.list = ItemList::default();
+        self.scroll = 0;
         self.mode = Mode::Hidden;
         self.open = false;
         self.temporary = None;
@@ -966,6 +1187,7 @@ impl Bay {
     }
 
     pub fn begin_drag(&mut self) {
+        self.close_search();
         self.during_drag = true;
     }
 
@@ -1134,6 +1356,9 @@ impl Bay {
         }
         if !added.is_empty() {
             self.request_missing_check(stage);
+            self.list.clear_selection();
+            self.return_to_all(stage);
+            self.scroll = self.max_scroll();
         }
         self.temporary = None;
         if stage.is_empty() {
@@ -1149,8 +1374,6 @@ impl Bay {
                 return self.render(stage, cfg, from.map(|p| (p, 0.0)));
             }
         }
-        let max = Self::max_scroll(stage);
-        self.scroll = self.scroll.min(max);
         self.render(stage, cfg, from.map(|p| (p, 1.0)))
     }
 
@@ -1213,6 +1436,7 @@ impl Bay {
         let mut preview_dirty = false;
         while let Ok(result) = self.worker_rx.try_recv() {
             match result {
+                WorkerResult::OpenFailed(error) => return Err(error),
                 WorkerResult::Icon {
                     id,
                     generation,
@@ -1252,17 +1476,19 @@ impl Bay {
                     generation,
                     statuses,
                 } => {
-                    self.missing_pending = false;
                     if generation != self.caches.generation {
                         continue;
                     }
+                    self.missing_pending = false;
                     if stage.apply_missing(&statuses) {
                         for &(id, missing) in &statuses {
                             if missing {
                                 self.caches.remove(id);
-                                if self.preview_item == Some(id) {
-                                    preview_dirty = true;
-                                }
+                            } else {
+                                self.prepare_item(stage, id);
+                            }
+                            if self.preview_item == Some(id) {
+                                preview_dirty = true;
                             }
                         }
                         changed = true;
@@ -1303,6 +1529,9 @@ impl Bay {
     }
 
     pub fn collapse(&mut self, stage: &Stage, cfg: &Config) -> Result<()> {
+        self.close_search();
+        self.list.clear_selection();
+        self.return_to_all(stage);
         self.request_missing_check(stage);
         self.close_preview();
         self.temporary = None;
@@ -1326,47 +1555,46 @@ impl Bay {
     }
 
     pub fn clear(&mut self, stage: &mut Stage, cfg: &Config) -> Result<()> {
-        stage.clear();
-        self.caches.clear();
-        self.missing_pending = false;
-        self.generation
-            .store(self.caches.generation, Ordering::Relaxed);
+        self.close_search();
         self.close_preview();
-        self.scroll = 0;
+        let visible = self.list.visible.clone();
+        self.remove_items(stage, &visible);
         self.temporary = None;
         self.near_edge = false;
-        if cfg.drag_tools.auto_hide_when_empty && !self.pinned {
-            return self.hide();
-        }
-        if self.is_visible() {
-            if self.mode != Mode::Collapsed {
-                self.mode = Mode::Docked;
-                self.open = true;
-            }
-            self.render(stage, cfg, None)?;
-        }
-        Ok(())
+        self.refresh_after_remove(stage, cfg)
     }
 
-    pub fn remove(&mut self, stage: &mut Stage, id: u64, cfg: &Config) -> Result<()> {
-        stage.remove(id);
-        self.caches.remove(id);
-        if self.preview_item == Some(id) {
-            self.close_preview();
+    fn remove_items(&mut self, stage: &mut Stage, ids: &[u64]) {
+        for &id in ids {
+            if stage.remove(id).is_none() {
+                continue;
+            }
+            self.caches.remove(id);
+            if self.preview_item == Some(id) {
+                self.close_preview();
+            }
         }
-        let max = Self::max_scroll(stage);
-        self.scroll = self.scroll.min(max);
+        if stage.is_empty() {
+            self.caches.clear();
+            self.missing_pending = false;
+            self.generation
+                .store(self.caches.generation, Ordering::Relaxed);
+            self.list = ItemList::default();
+        } else {
+            self.list.refresh(stage);
+        }
+        self.scroll = self.scroll.min(self.max_scroll());
+    }
+
+    fn refresh_after_remove(&mut self, stage: &Stage, cfg: &Config) -> Result<()> {
         if stage.is_empty() && cfg.drag_tools.auto_hide_when_empty && !self.pinned {
             return self.hide();
         }
-        if self.is_visible() {
-            self.render(stage, cfg, None)?;
-        }
-        Ok(())
+        self.refresh(stage, cfg)
     }
 
     pub fn scroll_by(&mut self, stage: &Stage, delta: i32, cfg: &Config) -> Result<()> {
-        let max = Self::max_scroll(stage);
+        let max = self.max_scroll();
         if max == 0 || delta == 0 {
             return Ok(());
         }
@@ -1395,21 +1623,22 @@ impl Bay {
     pub fn finish_drag_out(
         &mut self,
         stage: &mut Stage,
-        effect: windows::Win32::System::Ole::DROPEFFECT,
+        effect: DROPEFFECT,
         ids: &[u64],
+        delivered_mask: u8,
         cfg: &Config,
     ) -> Result<()> {
         self.dragging_out = false;
-        if effect.0 != DROPEFFECT_NONE.0 && !self.pinned && cfg.drag_tools.auto_remove_on_drag_out {
-            for id in ids {
-                stage.remove(*id);
-                self.caches.remove(*id);
-                if self.preview_item == Some(*id) {
-                    self.close_preview();
-                }
-            }
-            let max = Self::max_scroll(stage);
-            self.scroll = self.scroll.min(max);
+        let remove_ids = dragged_ids_to_remove_with_mask(
+            stage,
+            ids,
+            effect,
+            self.pinned,
+            cfg.drag_tools.auto_remove_on_drag_out,
+            delivered_mask,
+        );
+        if !remove_ids.is_empty() {
+            self.remove_items(stage, &remove_ids);
         }
         self.request_missing_check(stage);
         let floating = matches!(self.mode, Mode::Floating { .. });
@@ -1707,6 +1936,29 @@ impl Bay {
         Ok(())
     }
 
+    pub fn filter_menu(&mut self, stage: &Stage, cfg: &Config) -> Result<()> {
+        self.close_search();
+        self.close_preview();
+        let menu = unsafe { CreatePopupMenu()? };
+        let _menu_guard = DestroyMenuOnDrop(menu);
+        for (index, filter) in Filter::CHOICES.iter().enumerate() {
+            let flags = if *filter == self.list.filter {
+                MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let label = windows::core::HSTRING::from(filter.label());
+            unsafe { AppendMenuW(menu, flags, index + 1, &label)? };
+        }
+        let command = show_menu(menu, self.app_owner)?;
+        if let Some(&filter) = Filter::CHOICES.get(command.wrapping_sub(1)) {
+            self.list.filter = filter;
+            self.scroll = 0;
+            self.list.refresh(stage);
+        }
+        self.refresh(stage, cfg)
+    }
+
     pub fn context_menu(
         &mut self,
         stage: &mut Stage,
@@ -1714,62 +1966,63 @@ impl Bay {
         owner: HWND,
         cfg: &Config,
     ) -> Result<()> {
+        self.close_search();
+        self.close_preview();
         self.request_missing_check(stage);
-        let Some(item) = stage.get(id).cloned() else {
+        let Some(item) = stage.get(id) else {
             return Ok(());
         };
         let menu = unsafe { CreatePopupMenu()? };
         let _menu_guard = DestroyMenuOnDrop(menu);
-        unsafe {
-            if item.missing {
-                append_menu(menu, 6, "移出暂存")?;
-            } else {
-                append_menu(menu, 1, "快速查看")?;
-                append_menu(menu, 2, "打开")?;
-                if item.is_file() {
+        if !item.missing {
+            append_menu(menu, 1, "快速查看")?;
+            match &item.kind {
+                ItemKind::File(_) => {
+                    append_menu(menu, 2, "打开")?;
                     append_menu(menu, 3, "在文件资源管理器中显示")?;
+                    append_menu(menu, 4, "复制文件")?;
                 }
-                append_menu(menu, 4, "复制文件")?;
-                append_menu(menu, 5, "复制路径")?;
-                AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-                append_menu(menu, 6, "移出暂存")?;
+                ItemKind::Link(_) => {
+                    append_menu(menu, 2, "打开链接")?;
+                    append_menu(menu, 4, "复制链接")?;
+                }
+                ItemKind::Text(_) => append_menu(menu, 4, "复制文本")?,
             }
         }
-        let guard = MenuGuard::enter();
-        unsafe {
-            let _ = SetForegroundWindow(owner);
+        if item.is_file() {
+            append_menu(menu, 5, "复制路径")?;
         }
-        let cursor = context::cursor_pos()?;
-        let command = unsafe {
-            TrackPopupMenu(
-                menu,
-                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-                cursor.x,
-                cursor.y,
-                Some(0),
-                owner,
-                None,
-            )
-        };
-        let command = command.0 as usize;
-        drop(guard);
-        match command {
+        if self.list.selected.contains(&id) && self.list.selected.len() > 1 {
+            append_menu(menu, 8, "复制选中")?;
+        }
+        unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())? };
+        append_menu(
+            menu,
+            7,
+            if item.locked {
+                "解锁此项"
+            } else {
+                "锁定此项"
+            },
+        )?;
+        if !item.locked {
+            append_menu(menu, 6, "移出暂存")?;
+        }
+        match show_menu(menu, owner)? {
             1 => self.show_preview(stage, id, cfg)?,
-            2 => {
-                self.close_preview();
-                drag_source::open_item(owner, &item)?;
+            2 => self.open_item(item, false)?,
+            3 => self.open_item(item, true)?,
+            4 => drag_source::copy_items(owner, &[item])?,
+            5 => crate::actions::selection::copy_text(owner, &item.plain_text())?,
+            6 => {
+                self.remove_items(stage, &[id]);
+                return self.refresh_after_remove(stage, cfg);
             }
-            3 => {
-                if let Some(path) = item.path() {
-                    drag_source::reveal(path)?;
-                }
-            }
-            4 => drag_source::copy_items(owner, &[&item])?,
-            5 => crate::actions::selection::copy_text(owner, &item.path_text())?,
-            6 => self.remove(stage, id, cfg)?,
+            7 => stage.toggle_lock(id),
+            8 => drag_source::copy_items(owner, &self.targets(stage, Some(id)))?,
             _ => {}
         }
-        Ok(())
+        self.refresh(stage, cfg)
     }
 
     fn paint_main(&self, stage: &Stage, cfg: &Config, layout: &Layout) -> Result<Pixmap> {
@@ -1845,10 +2098,17 @@ impl Bay {
             return Ok(pix);
         }
         let head_center = oy + (HEAD_H * unit) / 2.0;
+        let title = if !self.list.selected.is_empty() {
+            format!("已选 {} 项", self.list.selected.len())
+        } else if self.list.filtered() {
+            format!("{TITLE}  {}/{}", self.list.visible.len(), stage.len())
+        } else {
+            TITLE.to_owned()
+        };
         draw_text_left(
             &face,
             &mut pix,
-            TITLE,
+            &title,
             ox + 14.0 * unit,
             head_center,
             13.0 * unit,
@@ -1892,8 +2152,83 @@ impl Bay {
                 ink(color),
             );
         }
-        let body_top = oy + (HEAD_H * unit).round();
-        if layout.empty {
+        let [(_, clear), (_, field), (_, filter)] = search_rects(layout.panel, unit);
+        let search_y = (field.top - layout.window.top) as f32;
+        let search_h = (field.bottom - field.top) as f32;
+        let search_mid = search_y + search_h / 2.0;
+        for rect in [field, filter] {
+            let left = (rect.left - layout.window.left) as f32;
+            let width = (rect.right - rect.left) as f32;
+            if let Some(path) = rounded_rect(left, search_y, width, search_h, 7.0 * unit) {
+                let highlighted = rect == filter && self.hover == Some(BayHit::Filter);
+                paint.set_color(ink(if highlighted {
+                    palette.hover
+                } else {
+                    palette.input
+                }));
+                pix.fill_path(
+                    &path,
+                    &paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+        let search_x = (field.left - layout.window.left) as f32 + 9.0 * unit;
+        let empty = self.list.query.is_empty();
+        if !self.search_active() {
+            draw_text_left(
+                &face,
+                &mut pix,
+                if empty {
+                    "搜索暂存"
+                } else {
+                    &self.list.query
+                },
+                search_x,
+                search_mid,
+                12.0 * unit,
+                (clear.left - layout.window.left) as f32 - search_x,
+                ink(if empty { palette.muted } else { palette.fg }),
+            );
+        }
+        if self.list.filtered() || self.search_active() {
+            let center = (clear.left + clear.right) as f32 / 2.0 - layout.window.left as f32;
+            draw_centered_text(
+                &face,
+                &mut pix,
+                "×",
+                (center, search_mid),
+                (15.0 * unit, 22.0 * unit),
+                ink(palette.fg),
+            );
+        }
+        let filter_mid = (filter.left + filter.right) as f32 / 2.0 - layout.window.left as f32;
+        let filter_color = if self.list.filter == Filter::All {
+            palette.fg
+        } else {
+            palette.accent
+        };
+        draw_centered_text(
+            &face,
+            &mut pix,
+            self.list.filter.label(),
+            (filter_mid - 6.0 * unit, search_mid),
+            (12.0 * unit, 38.0 * unit),
+            ink(filter_color),
+        );
+        draw_glyph(
+            &mut pix,
+            Glyph::Down,
+            filter_mid + 8.0 * unit,
+            search_mid - 8.0 * unit,
+            16.0 * unit,
+            unit,
+            ink(filter_color),
+        );
+        let body_top = oy + ((HEAD_H + SEARCH_H) * unit).round();
+        if stage.is_empty() {
             let size = 28.0 * unit;
             let cx = ox + pw / 2.0;
             let cy = body_top + (EMPTY_H * unit) / 2.0;
@@ -1906,18 +2241,29 @@ impl Bay {
                 unit,
                 ink(palette.muted),
             );
+        } else if self.list.visible.is_empty() {
+            draw_centered_text(
+                &face,
+                &mut pix,
+                "没有匹配项",
+                (ox + pw / 2.0, body_top + ROW_H * unit / 2.0),
+                (12.0 * unit, pw - 24.0 * unit),
+                ink(palette.muted),
+            );
         } else {
-            let row_h = (ROW_H * unit).round();
-            let inset = (4.0 * unit).round();
-            let scroll = self.scroll.min(Self::max_scroll(stage));
-            for i in 0..layout.rows {
-                let Some(item) = stage.items().get(scroll + i) else {
+            for &(hit, rect) in &layout.entries {
+                let BayHit::Row(id) = hit else {
+                    continue;
+                };
+                let Some(item) = stage.get(id) else {
                     break;
                 };
-                let ry = body_top + i as f32 * row_h;
-                let rx = ox + inset;
-                let rw = pw - 2.0 * inset;
-                if self.hover == Some(BayHit::Row(item.id))
+                let row_h = (rect.bottom - rect.top) as f32;
+                let ry = (rect.top - layout.window.top) as f32;
+                let rx = (rect.left - layout.window.left) as f32;
+                let rw = (rect.right - rect.left) as f32;
+                let selected = self.list.selected.contains(&item.id);
+                if (selected || self.hover == Some(hit))
                     && let Some(hl) = rounded_rect(
                         rx + 2.0 * unit,
                         ry + 2.0 * unit,
@@ -1926,7 +2272,11 @@ impl Bay {
                         8.0 * unit,
                     )
                 {
-                    paint.set_color(ink(palette.hover));
+                    paint.set_color(ink(if selected {
+                        palette.nav_active_bg
+                    } else {
+                        palette.hover
+                    }));
                     pix.fill_path(&hl, &paint, FillRule::Winding, Transform::identity(), None);
                 }
                 let box_size = 32.0 * unit;
@@ -1934,9 +2284,23 @@ impl Bay {
                 let by = ry + (row_h - box_size) / 2.0;
                 self.draw_row_icon(&mut pix, item, bx, by, box_size, unit, palette);
                 let tx = bx + box_size + 9.0 * unit;
-                let tw = ((rx + rw - 10.0 * unit) - tx).max(8.0);
+                let padding = if item.locked { 30.0 } else { 10.0 };
+                let tw = ((rx + rw - padding * unit) - tx).max(8.0);
+                if item.locked {
+                    draw_glyph(
+                        &mut pix,
+                        Glyph::Lock,
+                        rx + rw - 25.0 * unit,
+                        ry + (row_h - 16.0 * unit) / 2.0,
+                        16.0 * unit,
+                        unit,
+                        ink(palette.accent),
+                    );
+                }
                 let (title_color, detail_color) = if item.missing {
                     (palette.muted, palette.muted)
+                } else if selected {
+                    (palette.nav_active_fg, palette.nav_active_fg)
                 } else {
                     (palette.fg, palette.muted)
                 };
@@ -1962,12 +2326,19 @@ impl Bay {
                 );
             }
         }
+        let enabled = !self.targets(stage, None).is_empty();
+        let scope = if !self.list.selected.is_empty() {
+            "选中"
+        } else if self.list.filtered() {
+            "结果"
+        } else {
+            "全部"
+        };
         for (hit, rect) in footer_rects(layout.panel, unit) {
             let fx = (rect.left - layout.window.left) as f32;
             let fy = (rect.top - layout.window.top) as f32;
             let fw = (rect.right - rect.left) as f32;
             let fh = (rect.bottom - rect.top) as f32;
-            let enabled = !stage.is_empty();
             if enabled
                 && self.hover == Some(hit)
                 && let Some(hl) = rounded_rect(
@@ -1982,15 +2353,15 @@ impl Bay {
                 pix.fill_path(&hl, &paint, FillRule::Winding, Transform::identity(), None);
             }
             let label = match hit {
-                BayHit::DragAll => "拖出全部",
-                BayHit::CopyAll => "复制全部",
+                BayHit::DragAll => format!("拖出{scope}"),
+                BayHit::CopyAll => format!("复制{scope}"),
                 _ => continue,
             };
             let color = if enabled { palette.fg } else { palette.muted };
             draw_centered_text(
                 &face,
                 &mut pix,
-                label,
+                &label,
                 (fx + fw / 2.0, fy + fh / 2.0),
                 (12.0 * unit, fw - 12.0 * unit),
                 ink(color),
@@ -2042,6 +2413,7 @@ impl Bay {
 
 impl Drop for Bay {
     fn drop(&mut self) {
+        self.close_search();
         self.generation.store(u64::MAX, Ordering::Relaxed);
         self.worker_tx = None;
         self.close_preview();
@@ -2078,6 +2450,28 @@ fn append_menu(menu: HMENU, id: usize, label: &str) -> Result<()> {
     unsafe { AppendMenuW(menu, MF_STRING, id, PCWSTR(buffer.as_ptr())) }
         .context("无法构建暂存舱菜单")?;
     Ok(())
+}
+
+fn show_menu(menu: HMENU, owner: HWND) -> Result<usize> {
+    let _guard = MenuGuard::enter();
+    let cursor = context::cursor_pos()?;
+    unsafe {
+        let previous = GetForegroundWindow();
+        let _ = SetForegroundWindow(owner);
+        let result = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            cursor.x,
+            cursor.y,
+            Some(0),
+            owner,
+            None,
+        );
+        if GetForegroundWindow() == owner && !previous.is_invalid() {
+            let _ = SetForegroundWindow(previous);
+        }
+        Ok(result.0 as usize)
+    }
 }
 
 enum PreviewBlock {
@@ -2127,6 +2521,8 @@ fn ink(color: u32) -> Color {
 #[derive(Clone, Copy)]
 enum Glyph {
     Pin,
+    Lock,
+    Down,
     Collapse,
     Trash,
     Link,
@@ -2142,6 +2538,24 @@ fn draw_glyph(pix: &mut Pixmap, glyph: Glyph, x: f32, y: f32, size: f32, unit: f
     }
     let mut pb = PathBuilder::new();
     match glyph {
+        Glyph::Lock => {
+            pb.move_to(5.0, 10.0);
+            pb.line_to(19.0, 10.0);
+            pb.line_to(19.0, 21.0);
+            pb.line_to(5.0, 21.0);
+            pb.close();
+            pb.move_to(8.0, 10.0);
+            pb.line_to(8.0, 7.0);
+            pb.cubic_to(8.0, 1.0, 16.0, 1.0, 16.0, 7.0);
+            pb.line_to(16.0, 10.0);
+            pb.move_to(12.0, 14.0);
+            pb.line_to(12.0, 17.0);
+        }
+        Glyph::Down => {
+            pb.move_to(6.0, 9.0);
+            pb.line_to(12.0, 15.0);
+            pb.line_to(18.0, 9.0);
+        }
         Glyph::Pin => {
             pb.move_to(8.0, 4.0);
             pb.line_to(16.0, 4.0);
@@ -2427,6 +2841,66 @@ fn wrap_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_drags_remove_only_delivered_categories() {
+        let mut stage = Stage::new();
+        let ids = stage.push_many_unchecked([
+            ItemKind::File("one.txt".into()),
+            ItemKind::File("two.txt".into()),
+            ItemKind::Text("notes".into()),
+            ItemKind::from_dropped_text("https://example.org".into(), true).unwrap(),
+        ]);
+        for effect in [DROPEFFECT_COPY, DROPEFFECT_MOVE] {
+            let remove =
+                |mask: u8| dragged_ids_to_remove_with_mask(&stage, &ids, effect, false, true, mask);
+            assert_eq!(remove(Filter::Files.content_mask()), ids[..2].to_vec());
+            assert_eq!(remove(Filter::Text.content_mask()), ids[2..3].to_vec());
+            assert_eq!(remove(Filter::Links.content_mask()), ids[3..].to_vec());
+            assert_eq!(
+                remove(Filter::Files.content_mask() | Filter::Text.content_mask()),
+                ids[..3].to_vec()
+            );
+            assert_eq!(
+                remove(Filter::Text.content_mask() | Filter::Links.content_mask()),
+                ids[2..].to_vec()
+            );
+            assert_eq!(remove(0), Vec::<u64>::new());
+            assert!(
+                dragged_ids_to_remove_with_mask(
+                    &stage,
+                    &ids[..2],
+                    effect,
+                    true,
+                    true,
+                    Filter::Files.content_mask(),
+                )
+                .is_empty()
+            );
+            assert!(
+                dragged_ids_to_remove_with_mask(
+                    &stage,
+                    &ids[..2],
+                    effect,
+                    false,
+                    false,
+                    Filter::Files.content_mask(),
+                )
+                .is_empty()
+            );
+        }
+        assert!(
+            dragged_ids_to_remove_with_mask(
+                &stage,
+                &ids[..2],
+                windows::Win32::System::Ole::DROPEFFECT_NONE,
+                false,
+                true,
+                Filter::Files.content_mask(),
+            )
+            .is_empty()
+        );
+    }
 
     #[test]
     fn clearing_caches_releases_icons_thumbnails_and_pending() {

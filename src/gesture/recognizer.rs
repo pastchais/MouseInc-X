@@ -308,28 +308,32 @@ impl PreparedTemplates {
         )
     }
 
-    pub(super) fn best_match(&self, points: &[[f32; 2]], sensitive: u8) -> Option<MatchCandidate> {
-        self.best_match_filtered(points, sensitive, |_| true)
+    #[cfg(test)]
+    fn best_match(&self, points: &[[f32; 2]], sensitive: u8) -> Option<MatchCandidate> {
+        self.prefer_bound(points, sensitive, |_| true)
     }
 
-    /// 仅在当前作用域有效绑定的符号集合内评分，防止未绑定模板抢走轻微偏斜的已绑定手势。
-    pub(super) fn best_match_filtered<F>(
+    pub(super) fn prefer_bound<F>(
         &self,
         points: &[[f32; 2]],
         sensitive: u8,
-        allowed: F,
+        is_bound: F,
     ) -> Option<MatchCandidate>
     where
         F: Fn(&str) -> bool,
     {
         let input = normalize(points)?;
-        let (sign, score) = self
-            .0
-            .iter()
-            .filter(|(sign, _)| allowed(sign))
-            .map(|(sign, shape)| (sign, score(&input, shape)))
-            .min_by(|a, b| b.1.total_cmp(&a.1))?;
-        (score >= threshold(sensitive)).then(|| MatchCandidate {
+        let minimum = threshold(sensitive);
+        let best = |bound| {
+            self.0
+                .iter()
+                .filter(|(sign, _)| is_bound(sign) == bound)
+                .map(|(sign, shape)| (sign, score(&input, shape)))
+                .min_by(|left, right| right.1.total_cmp(&left.1))
+                .filter(|(_, score)| *score >= minimum)
+        };
+        let (sign, score) = best(true).or_else(|| best(false))?;
+        Some(MatchCandidate {
             sign: sign.clone(),
             score,
         })
@@ -418,14 +422,12 @@ mod tests {
             arc_up.push([x, y]);
         }
         let bound = |s: &str| matches!(s, "UP" | "DOWN" | "LEFT" | "RIGHT");
-        let hit = prepared.best_match_filtered(&arc_up, 50, bound).unwrap();
+        let hit = prepared.prefer_bound(&arc_up, 50, bound).unwrap();
         assert_eq!(hit.sign, "UP");
 
         // 同样检验 -20° 向左偏斜的向上弧线。
         let arc_up_left: Vec<[f32; 2]> = arc_up.iter().map(|p| [-p[0], p[1]]).collect();
-        let hit = prepared
-            .best_match_filtered(&arc_up_left, 50, bound)
-            .unwrap();
+        let hit = prepared.prefer_bound(&arc_up_left, 50, bound).unwrap();
         assert_eq!(hit.sign, "UP");
     }
 

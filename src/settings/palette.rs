@@ -1,5 +1,11 @@
 use super::*;
-use search::Target;
+use search::{Setting, Target};
+
+pub(crate) struct SettingAnchor {
+    field: Setting,
+    focus: FocusHandle,
+    pending: std::rc::Rc<std::cell::Cell<bool>>,
+}
 
 fn highlight_ranges(
     text: &str,
@@ -72,11 +78,62 @@ impl SearchPalette {
 }
 
 impl Settings {
+    pub(super) fn anchor_setting(&self, field: Setting, body: Div, cx: &Context<Self>) -> Div {
+        let Some(anchor) = self.jump_to.as_ref().filter(|anchor| anchor.field == field) else {
+            return body;
+        };
+        let color = cx.theme().primary;
+        let pending = anchor.pending.clone();
+        let focus = anchor.focus.clone();
+        let scroll = self.page_scroll.clone();
+        div()
+            .min_w_0()
+            .on_children_prepainted(move |bounds, window, cx| {
+                let Some(target) = bounds.first() else {
+                    return;
+                };
+                if !pending.replace(false) {
+                    return;
+                }
+                let top = target.origin.y - window.element_offset().y;
+                let scroll = scroll.clone();
+                let focus = focus.clone();
+                window.defer(cx, move |window, _| {
+                    if focus.is_focused(window) {
+                        let offset = (scroll.bounds().origin.y + px(12.) - top)
+                            .clamp(-scroll.max_offset().y, px(0.));
+                        scroll.set_offset(point(px(0.), offset));
+                        window.refresh();
+                    }
+                });
+            })
+            .child(
+                body.id("setting-focus")
+                    .track_focus(&anchor.focus)
+                    .rounded(px(10.))
+                    .focus(move |style| style.border_1().border_color(color)),
+            )
+    }
+
     pub(super) fn jump(&mut self, target: Target, win: &mut Window, cx: &mut Context<Self>) {
         self.query = None;
         self.go(target.view());
         match target {
             Target::Page(_) => {}
+            Target::Setting(field) => {
+                if field == Setting::PetInstall {
+                    self.extension_tab = 1;
+                }
+                let focus = cx.focus_handle();
+                win.focus(&focus, cx);
+                self.jump_to = Some(SettingAnchor {
+                    field,
+                    focus,
+                    pending: std::rc::Rc::new(std::cell::Cell::new(true)),
+                });
+                cx.notify();
+                return;
+            }
             Target::Manage => self.managing = true,
             Target::Radial(pos) => self.pos = pos,
             Target::RadialOptions => {
@@ -199,9 +256,6 @@ impl Settings {
         let next = !self.draft.modules.get(&id).copied().unwrap_or(false);
         match self.draft.set_enabled(id, next) {
             Ok(()) => {
-                if id == ModuleId::BongoCat {
-                    self.refresh_bongocat_status();
-                }
                 self.changed();
                 cx.notify();
             }

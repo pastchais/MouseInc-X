@@ -1,4 +1,4 @@
-use crate::{enhance, gesture, presentation::echo};
+use crate::{enhance, gesture, hotkeys::side, presentation::echo};
 use anyhow::Result;
 use std::cell::Cell;
 use windows::Win32::{
@@ -15,6 +15,7 @@ pub fn set_radial_visible(visible: bool) {
     let was_visible = RADIAL_VISIBLE.with(|c| c.replace(visible));
     if visible && !was_visible {
         echo::dismiss_mouse();
+        side::cancel();
         crate::drag_tools::cancel();
         enhance::window_enhance::cancel();
     }
@@ -47,6 +48,9 @@ unsafe extern "system" fn shared_hook_proc(code: i32, w: WPARAM, l: LPARAM) -> L
     {
         return unsafe { CallNextHookEx(None, code, w, l) };
     }
+    if msg == WM_XBUTTONUP && side::on_mouse_hook(msg, info) {
+        return LRESULT(1);
+    }
 
     // Priority 0: DragTools Bay / SelectionBar hit priority & click-summon during drag
     match crate::drag_tools::on_mouse_hook(msg, info) {
@@ -60,6 +64,9 @@ unsafe extern "system" fn shared_hook_proc(code: i32, w: WPARAM, l: LPARAM) -> L
 
     // Priority 1: WindowEnhance Alt+Drag / Alt+Resize
     if enhance::window_enhance::on_drag_hook(msg, info) {
+        return LRESULT(1);
+    }
+    if msg == WM_XBUTTONDOWN && side::on_mouse_hook(msg, info) {
         return LRESULT(1);
     }
     // Priority 2: MouseGesture (right-button gestures & right-hold wheel switch)
@@ -111,6 +118,7 @@ impl MouseHook {
     }
 
     pub fn disable(&mut self) {
+        side::cancel();
         if let Some(hook) = self.hook.take() {
             unsafe {
                 let _ = UnhookWindowsHookEx(hook);

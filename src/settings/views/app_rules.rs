@@ -238,25 +238,26 @@ pub(in crate::settings) fn ensure_gesture_scope(
     Ok(gesture.app_groups.len())
 }
 
-// 模块行默认只展示名称与开关；仅例外状态会在开关旁补充说明，常规跟随全局/应用覆盖不再重复。
-fn rule_status(cfg: &Config, app: &str, id: ModuleId) -> Option<&'static str> {
-    let policy = cfg.module_policy(id, app);
-    if policy.excluded {
-        return Some("排除名单优先");
-    }
-    match policy.source {
-        config::ModulePolicySource::ExclusionList => Some("排除名单优先"),
-        config::ModulePolicySource::UnknownProcess => Some("无法识别前台应用"),
-        config::ModulePolicySource::NotAdded => Some("未添加"),
-        config::ModulePolicySource::ExternalIntegration => Some("外部集成"),
-        config::ModulePolicySource::ApplicationRule | config::ModulePolicySource::GlobalDefault => {
-            None
-        }
-    }
+fn rule_status(policy: config::ModulePolicy) -> String {
+    use config::ModulePolicySource;
+    let source = match policy.source {
+        ModulePolicySource::ExclusionList => "排除名单",
+        ModulePolicySource::UnknownProcess => "无法识别前台应用",
+        ModulePolicySource::NotAdded => "未添加",
+        ModulePolicySource::ExternalIntegration => return "外部集成".into(),
+        ModulePolicySource::ApplicationRule => "应用规则",
+        ModulePolicySource::Scenario => "自动场景",
+        ModulePolicySource::GlobalDefault => "全局开关",
+    };
+    let state = if policy.effective { "开启" } else { "关闭" };
+    format!("{state} · {source}")
 }
 
 fn rule_summary(cfg: &Config, name: &str, policy: &config::AppPolicy) -> String {
     let mut parts = Vec::new();
+    if let Some(scenario) = &policy.scenario {
+        parts.push(format!("场景 · {scenario}"));
+    }
     if let Some(profile) = &policy.profile_id {
         parts.push(format!("圆盘 · {profile}"));
     }
@@ -724,10 +725,37 @@ impl Settings {
                 settings.clear_controls();
                 Ok(())
             }));
-        let mut editor = col().child(title);
-        let mut details = settings_group(cx);
-        let has_radial = self.draft.installed(ModuleId::RadialMenu);
-        if has_radial {
+        let scenarios = self.draft.scenario_names();
+        let selected = scenarios
+            .iter()
+            .position(|name| Some(name) == policy.scenario.as_ref())
+            .map_or(0, |index| index + 1);
+        let mut labels = vec!["跟随全局".to_owned()];
+        labels.extend(scenarios.iter().map(|name| {
+            if self.draft.scenarios.contains_key(name) {
+                format!("自定义 · {name}")
+            } else {
+                name.clone()
+            }
+        }));
+        let scenario = self.select(
+            "rule-scenario",
+            labels,
+            selected,
+            w,
+            cx,
+            move |settings, index| {
+                if let Some(rule) = settings.draft.app_profiles.get_mut(&settings.app) {
+                    rule.scenario = (index > 0).then(|| scenarios[index - 1].clone());
+                }
+            },
+        );
+        let mut details = settings_group(cx).child(
+            settings_row(cx)
+                .child("自动场景")
+                .child(div().w(px(252.)).child(scenario)),
+        );
+        if self.draft.installed(ModuleId::RadialMenu) {
             let mut profiles = vec!["跟随全局默认".to_owned()];
             profiles.extend(self.draft.radial.profiles.keys().cloned());
             let index = profiles
@@ -736,6 +764,7 @@ impl Settings {
                 .unwrap_or(0);
             details = details.child(
                 settings_row(cx)
+                    .border_t_1()
                     .child("灵控圆盘配置")
                     .child(div().flex_1())
                     .child(link_btn(
@@ -768,12 +797,16 @@ impl Settings {
                     ))),
             );
         }
-        let mut has_details = has_radial;
         for id in ModuleId::builtins().filter(|&id| self.draft.installed(id)) {
             let module_policy = self.draft.module_policy(id, &self.app);
             let mut seg = segment_group(cx);
+            let inherit = if module_policy.scenario_override.is_some() {
+                "跟随场景"
+            } else {
+                "跟随全局"
+            };
             for (value, title) in [
-                (None, "跟随全局"),
+                (None, inherit),
                 (Some(true), "强制开启"),
                 (Some(false), "强制关闭"),
             ] {
@@ -793,12 +826,11 @@ impl Settings {
                     },
                 ));
             }
-            let mut description = col()
-                .gap_0()
-                .child(id.label())
-                .when_some(rule_status(&self.draft, &self.app, id), |d, status| {
-                    d.child(note(status, cx))
-                });
+            let mut description = row().min_w(px(186.)).flex_wrap().child(id.label()).child(
+                note(rule_status(module_policy), cx).when(module_policy.excluded, |label| {
+                    label.text_color(cx.theme().warning)
+                }),
+            );
             if module_policy.excluded {
                 description = description.child(link_btn(
                     cx,
@@ -820,7 +852,7 @@ impl Settings {
             }
             let line = settings_row(cx)
                 .flex_wrap()
-                .when(has_details, |line| line.border_t_1())
+                .border_t_1()
                 .child(description.flex_1())
                 .when(id == ModuleId::MouseGesture, |line| {
                     let exists = gesture_scope(&self.draft.gesture, &self.app).is_some();
@@ -848,11 +880,8 @@ impl Settings {
                 })
                 .child(seg.flex_shrink_0());
             details = details.child(line);
-            has_details = true;
         }
-        if has_details {
-            editor = editor.child(details);
-        }
+        let editor = col().child(title).child(details);
         body.child(editor)
             .when(self.draft.installed(ModuleId::MouseGesture), |body| {
                 body.child(self.installed_packs(cx))
@@ -905,8 +934,29 @@ mod tests {
         let key = open_profile(&mut cfg, " editor.exe ").unwrap();
         assert_eq!(key, "Editor.EXE");
         assert!(cfg.app_profiles == before);
-        assert_eq!(rule_status(&cfg, &key, id), None);
+        assert_eq!(rule_status(cfg.module_policy(id, &key)), "开启 · 应用规则");
         cfg.clipboard.excluded_apps.push("EDITOR.EXE".into());
-        assert_eq!(rule_status(&cfg, &key, id), Some("排除名单优先"));
+        assert_eq!(rule_status(cfg.module_policy(id, &key)), "关闭 · 排除名单");
+    }
+
+    #[test]
+    fn application_rows_explain_the_active_policy_after_switching_scenarios() {
+        let mut cfg = Config::default();
+        let app = "editor.exe";
+        let id = ModuleId::MouseGesture;
+        assert_eq!(rule_status(cfg.module_policy(id, app)), "关闭 · 全局开关");
+        cfg.app_profiles.entry(app.into()).or_default().scenario = Some("工作".into());
+        assert_eq!(rule_status(cfg.module_policy(id, app)), "开启 · 自动场景");
+        cfg.app_profiles
+            .get_mut(app)
+            .unwrap()
+            .modules
+            .insert(id, false);
+        assert_eq!(rule_status(cfg.module_policy(id, app)), "关闭 · 应用规则");
+        cfg.app_profiles.get_mut(app).unwrap().modules.remove(&id);
+        cfg.app_profiles.get_mut(app).unwrap().scenario = Some("游戏".into());
+        assert_eq!(rule_status(cfg.module_policy(id, app)), "关闭 · 自动场景");
+        cfg.app_profiles.get_mut(app).unwrap().scenario = None;
+        assert_eq!(rule_status(cfg.module_policy(id, app)), "关闭 · 全局开关");
     }
 }

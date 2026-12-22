@@ -27,6 +27,10 @@ pub fn get_rule<'a>(
     })
 }
 
+pub(crate) fn has_bound_rule(rules: &BTreeMap<String, ResolvedRule>, sign: &str) -> bool {
+    get_rule(rules, sign).is_some_and(|resolved| !resolved.rule.actions.is_empty())
+}
+
 pub fn remove_rule(rules: &mut BTreeMap<String, ResolvedRule>, sign: &str) -> Option<ResolvedRule> {
     if let Some(removed) = rules.remove(sign) {
         return Some(removed);
@@ -86,6 +90,7 @@ pub fn blocked_reason(config: &Config, process: &str) -> Option<&'static str> {
         crate::config::ModulePolicySource::UnknownProcess => Some("无法识别前台应用"),
         crate::config::ModulePolicySource::ExclusionList => Some("已排除"),
         crate::config::ModulePolicySource::ApplicationRule => Some("应用规则已禁用"),
+        crate::config::ModulePolicySource::Scenario => Some("自动场景已关闭手势"),
         crate::config::ModulePolicySource::GlobalDefault => Some("全局开关已关闭"),
         crate::config::ModulePolicySource::ExternalIntegration => Some("非内置模块"),
     }
@@ -168,6 +173,10 @@ mod tests {
             .modules
             .insert(id, false);
         assert_eq!(blocked_reason(&cfg, app), Some("应用规则已禁用"));
+        let policy = cfg.app_profiles.get_mut(app).unwrap();
+        policy.modules.remove(&id);
+        policy.scenario = Some("游戏".into());
+        assert_eq!(blocked_reason(&cfg, app), Some("自动场景已关闭手势"));
     }
 
     #[test]

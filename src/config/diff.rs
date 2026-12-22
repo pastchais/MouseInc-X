@@ -9,6 +9,36 @@ pub struct DiffEntry {
 }
 
 #[test]
+fn preset_and_scenario_names_are_not_config_keys() -> anyhow::Result<()> {
+    let mut before = Config::default();
+    before.save_pet_preset("modules", false)?;
+    before.save_pet_preset("accent_color", false)?;
+    before
+        .pet_library
+        .scenarios
+        .insert("model".into(), "modules".into());
+    let mut after = before.clone();
+    after.pet.scale_percent = 125;
+    after.save_pet_preset("modules", true)?;
+    after
+        .pet_library
+        .scenarios
+        .insert("model".into(), "accent_color".into());
+    let changes = compute_diff(&before, &after);
+    assert!(
+        changes
+            .iter()
+            .any(|entry| entry.field == "桌宠预设 · modules · 桌宠大小" && entry.after == "125%")
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|entry| entry.field == "场景桌宠 · model" && entry.after == "accent_color")
+    );
+    Ok(())
+}
+
+#[test]
 fn scenario_diff_keeps_user_labels_and_resolves_module_names() {
     let before = Config::default();
     let mut after = before.clone();
@@ -199,6 +229,8 @@ fn new_volume_drag_and_pack_labels_are_semantic() {
 fn label(key: &str) -> &str {
     match key {
         "scenarios" => "自定义场景",
+        "scenario" => "自动场景",
+        "displays" => "分屏设置",
         "app_volume" => "Ctrl 调节前台应用音量",
         "monitor_brightness" => "Shift 调节显示器亮度",
         "taskbar_switch" => "任务栏滚轮切换窗口",
@@ -264,7 +296,36 @@ fn label(key: &str) -> &str {
         "BottomLeft" => "左下角",
         "BottomRight" => "右下角",
         "tray_pins" => "托盘置顶",
-        "bongocat" => "BongoCat 程序路径",
+        "pet" => "BongoCat 桌宠",
+        "pet_library" => "桌宠偏好",
+        "custom_model" => "本地模型目录",
+        "custom_models" => "本地模型",
+        "presets" => "命名预设",
+        "preferences" => "分模型设置",
+        "monitor" => "显示器",
+        "x_percent" => "水平位置",
+        "y_percent" => "垂直位置",
+        "interaction_key" => "临时交互键",
+        "hover_delay_seconds" => "悬停延迟",
+        "gamepad" => "手柄响应",
+        "mirror_pointer_x" => "反转水平跟随",
+        "mirror_pointer_y" => "反转垂直跟随",
+        "random_behavior" => "随机表现",
+        "random_interval_seconds" => "随机间隔",
+        "motion_sound" => "动作音效",
+        "model" => "桌宠模型",
+        "TopLeft" => "左上角",
+        "TopRight" => "右上角",
+        "scale_percent" => "桌宠大小",
+        "opacity_percent" => "桌宠不透明度",
+        "maximum_fps" => "帧率上限",
+        "always_on_top" => "窗口置顶",
+        "click_through" => "鼠标穿透",
+        "hide_on_pointer_hover" => "悬停时隐藏",
+        "hide_on_idle" => "空闲时隐藏",
+        "hide_on_idle_delay_seconds" => "空闲时间",
+        "mirror" => "水平镜像",
+        "show_all_pressed_keys" => "显示所有按键",
         "reduce_motion" => "减少动效",
         "size" => "尺寸",
         "opacity" => "不透明度",
@@ -312,7 +373,8 @@ fn label(key: &str) -> &str {
         "preview_sound" => "变化提示音",
         "sound_style" => "提示音类型",
         "custom_sound_path" => "自定义音效文件",
-        "mute_sound" => "静音时播放提示音",
+        "mute_sound" => "解除静音时提示",
+        "cold_start_ms" => "冷启动前导",
         "Bubble" => "泡泡",
         "Crisp" => "清脆",
         "osd_mode" => "显示方式",
@@ -442,7 +504,18 @@ fn display(key: &str, v: &Value) -> String {
         Value::Null => "未设置".into(),
         Value::Bool(on) => if *on { "开" } else { "关" }.into(),
         Value::Number(n) if key == "max_scale" => format!("{n}×"),
-        Value::Number(n) if matches!(key, "step_percent" | "opacity") => format!("{n}%"),
+        Value::Number(n)
+            if matches!(
+                key,
+                "step_percent" | "opacity" | "scale_percent" | "opacity_percent"
+            ) =>
+        {
+            format!("{n}%")
+        }
+        Value::String(_) if key == "model" => serde_json::from_value::<PetModel>(v.clone())
+            .expect("桌宠模型来自已校验配置")
+            .label()
+            .into(),
         Value::Number(n) if key == "trace_width" => format!("{n} px"),
         Value::Number(n) if matches!(key, "columns" | "rows") => format!("{n}%"),
         Value::Number(n) if key == "modifiers" => {
@@ -459,6 +532,12 @@ fn display(key: &str, v: &Value) -> String {
             }
         }
         Value::Number(n) if key.ends_with("ms") => format!("{n} ms"),
+        Value::String(_) if key == "sound_style" => {
+            serde_json::from_value::<crate::config::VolumeSoundStyle>(v.clone())
+                .expect("提示音来自已校验配置")
+                .label()
+                .into()
+        }
         Value::String(_) if key == "demo_shortcuts" => {
             let shortcut: crate::presentation::Shortcut =
                 serde_json::from_value(v.clone()).unwrap();
@@ -466,6 +545,7 @@ fn display(key: &str, v: &Value) -> String {
         }
         Value::String(s) if key == "edge" => if s == "Left" { "左侧" } else { "右侧" }.into(),
         Value::String(s) if key == "font" && s == "System" => "系统字体".into(),
+        Value::String(s) if key == "position" && s == "Center" => "居中".into(),
         Value::String(s) if key == "osd_mode" => match s.as_str() {
             "Native" => "系统原生",
             "Compact" => "紧凑浮层",
@@ -534,6 +614,51 @@ fn visit(out: &mut Vec<DiffEntry>, path: &str, key: &str, a: &Value, b: &Value) 
     if a == b {
         return;
     }
+    if key == "pet_library" && path == "桌宠偏好" {
+        for (group, title, field) in [
+            ("presets", "桌宠预设", "pet"),
+            ("scenarios", "场景桌宠", "name"),
+        ] {
+            let names = a[group]
+                .as_object()
+                .into_iter()
+                .chain(b[group].as_object())
+                .flat_map(|map| map.keys())
+                .collect::<BTreeSet<_>>();
+            for name in names {
+                visit(
+                    out,
+                    &format!("{title} · {name}"),
+                    field,
+                    &a[group][name],
+                    &b[group][name],
+                );
+            }
+        }
+        visit(out, "当前桌宠预设", "name", &a["selected"], &b["selected"]);
+        visit(
+            out,
+            "本地桌宠模型",
+            "custom_models",
+            &a["custom_models"],
+            &b["custom_models"],
+        );
+        if a["preferences"] != b["preferences"] {
+            let count = |library: &Value| {
+                library["preferences"]
+                    .as_object()
+                    .map_or(0, |map| map.len())
+            };
+            if count(a) != 0 || count(b) != 0 {
+                out.push(DiffEntry {
+                    field: "分模型设置".into(),
+                    before: format!("{} 项", count(a)),
+                    after: format!("已更新 · {} 项", count(b)),
+                });
+            }
+        }
+        return;
+    }
     if key == "scenarios" && path == "自定义场景" {
         let names = a
             .as_object()
@@ -581,7 +706,11 @@ fn visit(out: &mut Vec<DiffEntry>, path: &str, key: &str, a: &Value, b: &Value) 
                 if k == "show_osd" && x.get("osd_mode") != y.get("osd_mode") {
                     continue;
                 }
-                let name = if path == "键鼠回显" && k == "hold_ms" {
+                let name = if key == "pet" && k == "keyboard" {
+                    "键盘响应"
+                } else if key == "pet" && k == "pointer" {
+                    "跟随指针"
+                } else if path == "键鼠回显" && k == "hold_ms" {
                     "键帽停留时间"
                 } else if matches!(key, "profiles" | "app_profiles") {
                     k.as_str()
@@ -668,13 +797,17 @@ pub fn compute_diff(saved: &Config, draft: &Config) -> Vec<DiffEntry> {
                 after: status(draft).into(),
             });
         }
-        visit(
-            &mut out,
-            "",
-            "",
-            &serde_json::to_value(saved).expect("持久化配置"),
-            &serde_json::to_value(draft).expect("持久化配置"),
-        )
+        let snapshot = |config: &Config| {
+            let mut value = serde_json::to_value(config).expect("持久化配置");
+            if saved.pet != draft.pet {
+                value["pet"] = serde_json::to_value(&config.pet).expect("桌宠配置");
+            }
+            if saved.pet_library != draft.pet_library {
+                value["pet_library"] = serde_json::to_value(&config.pet_library).expect("桌宠偏好");
+            }
+            value
+        };
+        visit(&mut out, "", "", &snapshot(saved), &snapshot(draft))
     }
     out
 }

@@ -14,7 +14,7 @@ pub enum Button {
 }
 
 impl Button {
-    pub(super) fn event(msg: u32, mouse_data: u32) -> Option<Self> {
+    pub(crate) fn event(msg: u32, mouse_data: u32) -> Option<Self> {
         match msg {
             WM_RBUTTONDOWN | WM_RBUTTONUP => Some(Self::Right),
             WM_MBUTTONDOWN | WM_MBUTTONUP => Some(Self::Middle),
@@ -27,7 +27,7 @@ impl Button {
         }
     }
 
-    pub(super) fn click(self) -> [INPUT; 2] {
+    pub(crate) fn click(self) -> [INPUT; 2] {
         let (down, up, data) = match self {
             Self::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
             Self::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),

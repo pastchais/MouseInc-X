@@ -26,6 +26,9 @@ impl Client {
         })
     }
     pub fn request(&mut self, request: Request) -> Result<Reply> {
+        self.exchange(request)
+    }
+    pub(super) fn exchange(&mut self, request: impl Serialize) -> Result<Reply> {
         self.id += 1;
         write(self.stream.get_mut(), self.id, request)?;
         let reply = read(&mut self.stream)?.ok_or_else(|| {

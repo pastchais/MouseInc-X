@@ -22,7 +22,7 @@ fn short_path(path: &std::path::Path, max_chars: usize) -> String {
     out
 }
 
-fn choose_folder() -> Result<Option<PathBuf>> {
+pub(super) fn choose_folder() -> Result<Option<PathBuf>> {
     use windows::{
         Win32::{
             Foundation::{ERROR_CANCELLED, RPC_E_CHANGED_MODE},
@@ -400,7 +400,7 @@ impl Settings {
             }
             return storage;
         };
-        let blocked = self.busy || self.storage_busy || self.draft != self.saved;
+        let blocked = self.busy || self.storage_busy || self.dirty();
         storage = storage
             .child(
                 row()
@@ -439,7 +439,7 @@ impl Settings {
                 .label("更改位置…")
                 .disabled(blocked)
                 .on_click(cx.listener(|s, _, _, cx| {
-                    if s.busy || s.storage_busy || s.draft != s.saved {
+                    if s.busy || s.storage_busy || s.dirty() {
                         return;
                     }
                     s.storage_error = None;
@@ -468,7 +468,7 @@ impl Settings {
                     .label("恢复默认位置")
                     .disabled(blocked)
                     .on_click(cx.listener(|s, _, _, cx| {
-                        if s.busy || s.storage_busy || s.draft != s.saved {
+                        if s.busy || s.storage_busy || s.dirty() {
                             return;
                         }
                         s.storage_error = None;
@@ -632,7 +632,7 @@ impl Settings {
         if self.reviewing {
             let mut actions = row().gap_2();
             actions = actions.child(button(cx, "review-cancel", "放弃更改", |s| {
-                s.replace(s.saved.clone());
+                s.cancel_review();
                 s.go(6);
                 Ok(())
             }));
@@ -643,6 +643,7 @@ impl Settings {
                     .primary()
                     .disabled(
                         self.busy
+                            || self.conflict.is_some()
                             || !self.dirty()
                             || self.status.compatibility_error.is_some()
                             || self.validation().is_err(),
@@ -691,8 +692,7 @@ impl Settings {
                             let suite = config::legacy_import::import_suite(&path)?;
                             let mut cfg = s.draft.clone();
                             let summary = setup::import_settings(&mut cfg, suite)?;
-                            s.replace(cfg);
-                            s.open_review();
+                            s.review_changes(cfg)?;
                             s.toast(summary);
                             Ok(())
                         },
@@ -733,8 +733,7 @@ impl Settings {
                     row()
                         .child(
                             button(cx, "reset-yes", "确认恢复默认", |s| {
-                                s.replace(Config::default());
-                                s.open_review();
+                                s.review_changes(Config::default())?;
                                 Ok(())
                             })
                             .primary(),
@@ -798,8 +797,7 @@ impl Settings {
                             entry.stamp.clone(),
                             "恢复此备份",
                             move |s| {
-                                s.replace(s.read_backup(&stamp)?);
-                                s.open_review();
+                                s.review_changes(s.read_backup(&stamp)?)?;
                                 s.toast("已载入备份，请检查差异");
                                 Ok(())
                             },
