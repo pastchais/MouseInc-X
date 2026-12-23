@@ -65,11 +65,16 @@ pub(crate) fn adjust_process(
     steps: i16,
     step_percent: u8,
     still_active: impl FnOnce() -> bool,
-) -> Result<(String, Option<f32>)> {
+) -> Result<(String, Option<f32>, Option<String>)> {
     ensure!(pid != 0, "无法确定前台进程");
     let _apartment = Apartment::enter()?;
     unsafe {
-        let manager: IAudioSessionManager2 = default_output()?
+        let device = default_output()?;
+        let raw_id = device.GetId().context("无法获取默认输出设备标识")?;
+        let device_id = raw_id.to_string();
+        CoTaskMemFree(Some(raw_id.0.cast()));
+        let device_id = device_id?;
+        let manager: IAudioSessionManager2 = device
             .Activate(CLSCTX_ALL, None)
             .context("无法访问默认输出设备的音频会话")?;
         let sessions = manager.GetSessionEnumerator()?;
@@ -87,11 +92,12 @@ pub(crate) fn adjust_process(
         ensure!(still_active(), "前台应用已变化，已取消音量调节");
         if targets.is_empty() {
             crate::diagnostics::record(crate::diagnostics::Event::VolumeNoSession);
-            return Ok(("前台应用在默认输出上暂无音频会话".into(), None));
+            return Ok(("前台应用在默认输出上暂无音频会话".into(), None, None));
         }
         let mut muted = true;
         let mut min = 100;
         let mut max = 0;
+        let mut changed = false;
         for (index, (target, original, after)) in targets.iter().enumerate() {
             let scalar = f32::from(*after) / 100.0;
             let result = (|| -> Result<Level> {
@@ -114,6 +120,7 @@ pub(crate) fn adjust_process(
                     return Err(error).context("调整前台进程音量失败");
                 }
             };
+            changed |= *original != scalar;
             muted &= level.muted;
             min = min.min(level.percent);
             max = max.max(level.percent);
@@ -129,7 +136,11 @@ pub(crate) fn adjust_process(
             "应用音量"
         };
         let progress = Some(f32::from(max) / 100.0);
-        Ok((format!("{state} {percent}"), progress))
+        Ok((
+            format!("{state} {percent}"),
+            progress,
+            changed.then_some(device_id),
+        ))
     }
 }
 
@@ -368,8 +379,17 @@ pub(crate) fn show_percent(
     point: POINT,
     title: &str,
     progress: Option<f32>,
+    sound_device: Option<&str>,
     cfg: &Config,
 ) -> Result<()> {
+    if let Some(device) = sound_device
+        && cfg.wheel_edge.volume.preview_sound
+        && let Err(error) =
+            system_keys::queue_sound_feedback(device.to_owned(), &cfg.wheel_edge.volume)
+    {
+        record(Event::VolumePlayFailed);
+        eprintln!("音量提示音播放失败：{error:#}");
+    }
     if cfg.wheel_edge.volume.effective_osd_mode() == VolumeOsdMode::Off {
         return Ok(());
     }

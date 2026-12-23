@@ -2,7 +2,7 @@
 //! 只保存路径/链接/文本引用，缩略图与系统图标在后台线程按需加载并在清空、移除或卸载时释放。
 use super::{
     EVENT, Edge, drag_source, search,
-    stage::{Filter, ItemKind, ItemList, Stage, StagedItem},
+    stage::{Filter, ItemKind, ItemList, PushReport, Stage, StagedItem},
 };
 use crate::{
     config::Config,
@@ -72,7 +72,26 @@ const APPROACH_DELTA_MIN_DP: f32 = 24.0;
 const PREVIEW_W: f32 = 300.0;
 const ANIM_SECS: f32 = 0.16;
 const POLL: Duration = Duration::from_secs(2);
+const FEEDBACK_DURATION: Duration = Duration::from_secs(2);
 const TITLE: &str = "拖拽暂存";
+
+fn drop_feedback(report: &PushReport) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if !report.added.is_empty() {
+        parts.push(format!("收{}", report.added.len()));
+    }
+    if report.duplicates > 0 {
+        parts.push(format!("重复{}", report.duplicates));
+    }
+    if report.full > 0 {
+        parts.push(format!("满额未收{}", report.full));
+    }
+    if parts.is_empty() {
+        "没有可暂存内容".into()
+    } else {
+        parts.join(" · ")
+    }
+}
 
 unsafe extern "system" fn bay_wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
@@ -569,6 +588,7 @@ pub(super) struct Bay {
     worker_tx: Option<mpsc::Sender<WorkerRequest>>,
     worker_rx: mpsc::Receiver<WorkerResult>,
     missing_pending: bool,
+    drop_feedback: Option<(String, Instant)>,
     mode: Mode,
     open: bool,
     pinned: bool,
@@ -744,6 +764,7 @@ impl Bay {
             worker_tx,
             worker_rx: result_rx,
             missing_pending: false,
+            drop_feedback: None,
             mode: Mode::Hidden,
             open: false,
             pinned: false,
@@ -1162,6 +1183,7 @@ impl Bay {
 
     fn hide(&mut self) -> Result<()> {
         self.close_search();
+        self.drop_feedback = None;
         self.list = ItemList::default();
         self.scroll = 0;
         self.mode = Mode::Hidden;
@@ -1302,7 +1324,11 @@ impl Bay {
         self.near_edge = false;
         if floating {
             let from = self.current_window.map(|rect| (rect.left, rect.top));
-            if stage.is_empty() && cfg.drag_tools.auto_hide_when_empty && !self.pinned {
+            if stage.is_empty()
+                && cfg.drag_tools.auto_hide_when_empty
+                && !self.pinned
+                && !self.has_drop_feedback()
+            {
                 return self.hide();
             }
             self.mode = Mode::Docked;
@@ -1316,6 +1342,7 @@ impl Bay {
             && cfg.drag_tools.auto_hide_when_empty
             && !self.pinned
             && self.mode == Mode::Docked
+            && !self.has_drop_feedback()
         {
             return self.hide();
         }
@@ -1350,20 +1377,18 @@ impl Bay {
         kinds: Vec<ItemKind>,
         cfg: &Config,
     ) -> Result<()> {
-        let added = stage.push_many_unchecked(kinds);
-        for id in &added {
+        let report = stage.push_many_unchecked(kinds);
+        for id in &report.added {
             self.prepare_item(stage, *id);
         }
-        if !added.is_empty() {
+        if !report.added.is_empty() {
             self.request_missing_check(stage);
             self.list.clear_selection();
             self.return_to_all(stage);
             self.scroll = self.max_scroll();
         }
+        self.set_drop_feedback(drop_feedback(&report));
         self.temporary = None;
-        if stage.is_empty() {
-            return Ok(());
-        }
         self.open = true;
         let from = self.current_window.map(|rect| (rect.left, rect.top));
         if !matches!(self.mode, Mode::Floating { .. }) {
@@ -1375,6 +1400,32 @@ impl Bay {
             }
         }
         self.render(stage, cfg, from.map(|p| (p, 1.0)))
+    }
+
+    pub fn report_drop_failure(
+        &mut self,
+        message: &str,
+        stage: &Stage,
+        cfg: &Config,
+    ) -> Result<()> {
+        let detail = message.lines().next().unwrap_or("未知错误");
+        self.set_drop_feedback(format!("投放失败 · {detail}"));
+        self.temporary = None;
+        if self.mode == Mode::Hidden {
+            self.mode = Mode::Docked;
+        }
+        self.open = true;
+        self.render(stage, cfg, None)
+    }
+
+    pub fn has_drop_feedback(&self) -> bool {
+        self.drop_feedback
+            .as_ref()
+            .is_some_and(|(_, until)| Instant::now() < *until)
+    }
+
+    fn set_drop_feedback(&mut self, message: String) {
+        self.drop_feedback = Some((message, Instant::now() + FEEDBACK_DURATION));
     }
 
     fn prepare_item(&mut self, stage: &Stage, id: u64) {
@@ -1657,7 +1708,23 @@ impl Bay {
         Ok(())
     }
 
-    pub fn tick(&mut self, stage: &Stage, now: Instant) -> Result<()> {
+    pub fn tick(&mut self, stage: &Stage, cfg: &Config, now: Instant) -> Result<()> {
+        if self
+            .drop_feedback
+            .as_ref()
+            .is_some_and(|(_, until)| now >= *until)
+        {
+            self.drop_feedback = None;
+            if stage.is_empty()
+                && cfg.drag_tools.auto_hide_when_empty
+                && !self.pinned
+                && matches!(self.mode, Mode::Docked | Mode::Floating { .. })
+            {
+                self.hide()?;
+            } else if self.is_visible() {
+                self.render(stage, cfg, None)?;
+            }
+        }
         if let Some(motion) = self.motion {
             let t = motion.start.elapsed().as_secs_f32() / ANIM_SECS;
             if t >= 1.0 {
@@ -1974,7 +2041,9 @@ impl Bay {
         };
         let menu = unsafe { CreatePopupMenu()? };
         let _menu_guard = DestroyMenuOnDrop(menu);
-        if !item.missing {
+        if item.missing {
+            append_menu(menu, 9, "重新检测")?;
+        } else {
             append_menu(menu, 1, "快速查看")?;
             match &item.kind {
                 ItemKind::File(_) => {
@@ -2020,6 +2089,10 @@ impl Bay {
             }
             7 => stage.toggle_lock(id),
             8 => drag_source::copy_items(owner, &self.targets(stage, Some(id)))?,
+            9 => {
+                self.request_missing_check(stage);
+                self.set_drop_feedback("正在重新检测".into());
+            }
             _ => {}
         }
         self.refresh(stage, cfg)
@@ -2098,7 +2171,11 @@ impl Bay {
             return Ok(pix);
         }
         let head_center = oy + (HEAD_H * unit) / 2.0;
-        let title = if !self.list.selected.is_empty() {
+        let title = if let Some((feedback, until)) = &self.drop_feedback
+            && Instant::now() < *until
+        {
+            feedback.clone()
+        } else if !self.list.selected.is_empty() {
             format!("已选 {} 项", self.list.selected.len())
         } else if self.list.filtered() {
             format!("{TITLE}  {}/{}", self.list.visible.len(), stage.len())
@@ -2843,14 +2920,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_drop_feedback_explains_accepted_and_rejected_items() {
+        let report = PushReport {
+            added: vec![1, 2],
+            duplicates: 1,
+            full: 3,
+        };
+        assert_eq!(drop_feedback(&report), "收2 · 重复1 · 满额未收3");
+    }
+
+    #[test]
     fn mixed_drags_remove_only_delivered_categories() {
         let mut stage = Stage::new();
-        let ids = stage.push_many_unchecked([
-            ItemKind::File("one.txt".into()),
-            ItemKind::File("two.txt".into()),
-            ItemKind::Text("notes".into()),
-            ItemKind::from_dropped_text("https://example.org".into(), true).unwrap(),
-        ]);
+        let ids = stage
+            .push_many_unchecked([
+                ItemKind::File("one.txt".into()),
+                ItemKind::File("two.txt".into()),
+                ItemKind::Text("notes".into()),
+                ItemKind::from_dropped_text("https://example.org".into(), true).unwrap(),
+            ])
+            .added;
         for effect in [DROPEFFECT_COPY, DROPEFFECT_MOVE] {
             let remove =
                 |mask: u8| dragged_ids_to_remove_with_mask(&stage, &ids, effect, false, true, mask);

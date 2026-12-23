@@ -17,12 +17,23 @@ impl Pack {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Common => "通用简易",
+            Self::Common => "日常操作",
             Self::Browser => "浏览器",
             Self::Explorer => "文件资源管理器",
             Self::Code => "VS Code",
             Self::Window => "窗口布局",
             Self::Media => "媒体控制",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Common => "常用网页与窗口基础操作",
+            Self::Browser => "浏览器导航、刷新与标签页",
+            Self::Explorer => "文件夹导航、刷新与新建目录",
+            Self::Code => "VS Code 编辑位置与命令面板",
+            Self::Window => "窗口分屏、居中与布局恢复",
+            Self::Media => "音量、静音与媒体播放控制",
         }
     }
 

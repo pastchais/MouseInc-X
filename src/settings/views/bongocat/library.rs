@@ -1,10 +1,11 @@
 use super::*;
 use crate::settings::views::{config_view, enhance};
-use windows::core::w;
+use windows::{Win32::UI::WindowsAndMessaging::GetForegroundWindow, core::w};
 
 const PRESET_NAME: &str = "预设名称";
 const REPLACEMENT: &str = "替换场景引用";
 
+#[derive(Clone)]
 enum ModelPicker {
     File,
     Folder,
@@ -23,30 +24,68 @@ impl Settings {
             .label(label)
             .disabled(self.busy || self.pet_ui.importing.is_some())
             .on_click(cx.listener(move |state, _, _, cx| {
-                if let Err(error) = state.import_pet(&picker, cx) {
+                if let Err(error) = state.import_pet(picker.clone(), cx) {
                     state.error = format!("{error:#}");
                 }
                 cx.notify();
             }))
     }
 
-    fn import_pet(&mut self, picker: &ModelPicker, cx: &mut Context<Self>) -> Result<()> {
-        let (picked, original) = match picker {
-            ModelPicker::File => (
-                enhance::choose_file(w!("Live2D 模型\0*.model3.json\0\0"))?,
-                None,
-            ),
-            ModelPicker::Folder => (config_view::choose_folder()?, None),
-            ModelPicker::Relocate(old) => (config_view::choose_folder()?, Some(old.clone())),
+    fn import_pet(&mut self, picker: ModelPicker, cx: &mut Context<Self>) -> Result<()> {
+        let dialog_owner = unsafe { GetForegroundWindow().0 as isize };
+        let original = match &picker {
+            ModelPicker::Relocate(old) => Some(old.clone()),
+            ModelPicker::File | ModelPicker::Folder => None,
         };
-        let Some(path) = picked else { return Ok(()) };
         self.error.clear();
+        self.pet_ui.import_generation = self.pet_ui.import_generation.wrapping_add(1);
+        let generation = self.pet_ui.import_generation;
+        self.pet_ui.import_phase = Some(ImportPhase::Choosing);
         self.pet_ui.importing = Some(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { bongocat::import_model(&path) })
+            let picked = cx
+                .background_spawn(async move {
+                    let picked = match picker {
+                        ModelPicker::File => enhance::choose_file(
+                            w!("Live2D 模型\0*.model3.json\0\0"),
+                            dialog_owner,
+                        )?,
+                        ModelPicker::Folder | ModelPicker::Relocate(_) => {
+                            config_view::choose_folder(dialog_owner)?
+                        }
+                    };
+                    let Some(path) = picked else {
+                        return Ok(None);
+                    };
+                    Ok(Some(path))
+                })
                 .await;
+            let result = match picked {
+                Ok(Some(path)) => {
+                    let active = this
+                        .update(cx, |settings, cx| {
+                            if settings.pet_ui.import_generation != generation {
+                                return false;
+                            }
+                            settings.pet_ui.import_phase = Some(ImportPhase::Validating);
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !active {
+                        return;
+                    }
+                    cx.background_spawn(async move { bongocat::import_model(&path).map(Some) })
+                        .await
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
             let _ = this.update(cx, |settings, cx| {
+                if settings.pet_ui.import_generation != generation {
+                    return;
+                }
                 settings.pet_ui.importing = None;
+                settings.pet_ui.import_phase = None;
                 if settings.busy
                     || settings.view != search::BONGOCAT
                     || !settings.draft.installed(ModuleId::BongoCat)
@@ -54,6 +93,9 @@ impl Settings {
                     return;
                 }
                 let result = result.and_then(|path| {
+                    let Some(path) = path else {
+                        return Ok(());
+                    };
                     settings.finish_slider();
                     if let Some(old) = &original {
                         let before = settings.draft.clone();
@@ -71,7 +113,9 @@ impl Settings {
                     settings.refresh_pet_controls();
                     settings.changed();
                     if added {
-                        settings.toast("已添加本地模型");
+                        settings.toast("已添加并切换模型");
+                    } else {
+                        settings.toast("已切换到本地模型");
                     }
                     Ok(())
                 });
@@ -96,12 +140,19 @@ impl Settings {
             .child(heading("模型"))
             .child(div().flex_1());
         if busy {
-            tools = tools.child(note("正在校验模型…", cx)).child(button(
+            let status = match self.pet_ui.import_phase {
+                Some(ImportPhase::Choosing) => "正在选择模型…",
+                Some(ImportPhase::Validating) => "正在校验模型…",
+                None => "正在处理模型…",
+            };
+            tools = tools.child(note(status, cx)).child(button(
                 cx,
                 "pet-import-cancel",
                 "取消",
                 |state| {
+                    state.pet_ui.import_generation = state.pet_ui.import_generation.wrapping_add(1);
                     state.pet_ui.importing = None;
+                    state.pet_ui.import_phase = None;
                     Ok(())
                 },
             ));

@@ -143,23 +143,31 @@ impl Settings {
         win: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut sources = row().flex_wrap();
+        let mut sources = col().gap_1();
         if self.draft.installed(ModuleId::MouseGesture) {
             for pack in Pack::ALL {
-                sources = sources.child(segment(
-                    cx,
-                    format!("pack-{pack:?}"),
-                    pack.label(),
-                    options.source == Source::Pack(pack),
-                    move |s| {
-                        s.scheme = Some(Options {
-                            source: Source::Pack(pack),
-                            ..Options::default()
-                        });
-                        s.clear_controls();
-                        Ok(())
-                    },
-                ));
+                let label = pack.label();
+                let description = pack.description();
+                sources = sources.child(
+                    row()
+                        .items_center()
+                        .gap_2()
+                        .child(segment(
+                            cx,
+                            format!("pack-{pack:?}"),
+                            label,
+                            options.source == Source::Pack(pack),
+                            move |s| {
+                                s.scheme = Some(Options {
+                                    source: Source::Pack(pack),
+                                    ..Options::default()
+                                });
+                                s.clear_controls();
+                                Ok(())
+                            },
+                        ))
+                        .child(note(description, cx)),
+                );
             }
         }
         let apps: Vec<_> = known_apps(&self.draft)

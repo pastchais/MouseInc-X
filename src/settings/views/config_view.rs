@@ -22,20 +22,25 @@ fn short_path(path: &std::path::Path, max_chars: usize) -> String {
     out
 }
 
-pub(super) fn choose_folder() -> Result<Option<PathBuf>> {
+pub(super) fn choose_folder(owner: isize) -> Result<Option<PathBuf>> {
+    std::thread::Builder::new()
+        .name("MouseInc-X folder picker".into())
+        .spawn(move || choose_folder_sta(owner))?
+        .join()
+        .map_err(|_| anyhow::anyhow!("文件夹选择线程异常退出"))?
+}
+
+fn choose_folder_sta(owner: isize) -> Result<Option<PathBuf>> {
     use windows::{
         Win32::{
-            Foundation::{ERROR_CANCELLED, RPC_E_CHANGED_MODE},
+            Foundation::ERROR_CANCELLED,
             System::Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
                 CoTaskMemFree, CoUninitialize,
             },
-            UI::{
-                Input::KeyboardAndMouse::GetActiveWindow,
-                Shell::{
-                    FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
-                    IFileDialog, SIGDN_FILESYSPATH,
-                },
+            UI::Shell::{
+                FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
+                IFileDialog, SIGDN_FILESYSPATH,
             },
         },
         core::HRESULT,
@@ -46,14 +51,10 @@ pub(super) fn choose_folder() -> Result<Option<PathBuf>> {
             unsafe { CoUninitialize() };
         }
     }
-    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let _guard = if hr == RPC_E_CHANGED_MODE {
-        // 调用线程已有其他 COM 公寓时复用，不释放对方的初始化计数。
-        None
-    } else {
-        hr.ok().context("初始化文件夹选择对话框失败")?;
-        Some(ComGuard)
-    };
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+        .ok()
+        .context("初始化文件夹选择对话框失败")?;
+    let _guard = ComGuard;
     unsafe {
         let dialog: IFileDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
             .context("创建文件夹选择对话框失败")?;
@@ -61,7 +62,7 @@ pub(super) fn choose_folder() -> Result<Option<PathBuf>> {
         dialog
             .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
             .context("设置文件夹选择选项失败")?;
-        if let Err(error) = dialog.Show(Some(GetActiveWindow())) {
+        if let Err(error) = dialog.Show(Some(windows::Win32::Foundation::HWND(owner as _))) {
             if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
                 return Ok(None);
             }
@@ -443,7 +444,9 @@ impl Settings {
                         return;
                     }
                     s.storage_error = None;
-                    match choose_folder() {
+                    match choose_folder(unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize
+                    }) {
                         Ok(Some(target)) => {
                             s.storage_target = Some(target);
                             s.storage_reset = false;

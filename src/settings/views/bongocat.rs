@@ -16,6 +16,12 @@ static COVERS: LazyLock<[Arc<Image>; 3]> = LazyLock::new(|| {
     })
 });
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportPhase {
+    Choosing,
+    Validating,
+}
+
 fn model_choices(selected: PetModel, cx: &Context<Settings>) -> Div {
     let mut choices = row().gap_3();
     let primary = cx.theme().primary;
@@ -81,6 +87,8 @@ pub(crate) struct PetUiState {
     loading: Option<Task<()>>,
     model: Option<(PetModel, String)>,
     importing: Option<Task<()>>,
+    import_phase: Option<ImportPhase>,
+    import_generation: u64,
     removing_model: Option<String>,
     deleting_preset: bool,
     replacement: Option<String>,
@@ -90,7 +98,9 @@ type BehaviorChoices = (Vec<String>, Vec<(String, usize)>);
 
 impl PetUiState {
     pub(crate) fn reset(&mut self) {
+        let import_generation = self.import_generation.wrapping_add(1);
         *self = Self::default();
+        self.import_generation = import_generation;
     }
 }
 

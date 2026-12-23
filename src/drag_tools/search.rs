@@ -146,6 +146,7 @@ impl Editor {
             let edit = editor.edit;
             SendMessageW(edit, WM_SETFONT, Some(WPARAM(editor.font.0 as usize)), None);
             SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(LIMIT)), None);
+            crate::radial::overlay::raise_topmost(window)?;
             let _ = ShowWindow(window, SW_SHOW);
             let _ = SetForegroundWindow(window);
             let _ = SetFocus(Some(edit));

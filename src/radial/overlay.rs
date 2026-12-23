@@ -145,6 +145,22 @@ impl OverlayBuffer {
 }
 
 pub struct Overlay(pub HWND, RefCell<OverlayBuffer>);
+
+pub(crate) fn raise_topmost(window: HWND) -> Result<()> {
+    unsafe {
+        SetWindowPos(
+            window,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )?;
+    }
+    Ok(())
+}
+
 impl Overlay {
     #[cfg(feature = "settings-ui")]
     pub(crate) fn interactive() -> Result<Self> {
@@ -224,6 +240,7 @@ impl Overlay {
                 Some(&blend),
                 ULW_ALPHA,
             )?;
+            raise_topmost(self.0)?;
             if !IsWindowVisible(self.0).as_bool() {
                 let _ = ShowWindow(self.0, SW_SHOWNOACTIVATE);
             }

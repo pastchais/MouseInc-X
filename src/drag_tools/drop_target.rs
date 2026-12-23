@@ -1,6 +1,13 @@
 use super::{EVENT, stage::ItemKind};
 use anyhow::{Context, Result, ensure};
-use std::{cell::Cell, ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
+    rc::Rc,
+};
 use windows::{
     Win32::{
         Foundation::{HGLOBAL, HWND, LPARAM, POINTL, WPARAM},
@@ -90,7 +97,7 @@ fn read(data: &IDataObject, id: u16) -> Result<Vec<ItemKind>> {
     Ok(vec![kind])
 }
 
-type Outcome = Rc<Cell<Option<Result<Vec<ItemKind>>>>>;
+type Outcome = Rc<RefCell<VecDeque<Result<Vec<ItemKind>>>>>;
 
 #[implement(IDropTarget)]
 struct Receiver {
@@ -171,7 +178,7 @@ impl IDropTarget_Impl for Receiver_Impl {
         if result.is_err() {
             negotiate(effect, false);
         }
-        self.result.set(Some(result));
+        self.result.borrow_mut().push_back(result);
         unsafe { PostMessageW(Some(self.owner), EVENT, WPARAM(0), LPARAM(0)) }
     }
 }
@@ -199,13 +206,13 @@ impl Target {
     }
 
     pub fn take(&self) -> Option<Result<Vec<ItemKind>>> {
-        self.result.take()
+        self.result.borrow_mut().pop_front()
     }
 }
 
 impl Drop for Target {
     fn drop(&mut self) {
-        self.result.set(None);
+        self.result.borrow_mut().clear();
         unsafe {
             let _ = RevokeDragDrop(self.window);
         }
@@ -225,5 +232,25 @@ mod tests {
         effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
         assert!(negotiate(&mut effect, true));
         assert_eq!(effect, DROPEFFECT_COPY);
+    }
+
+    #[test]
+    fn queued_drop_results_keep_fifo_order() {
+        let result = Outcome::default();
+        result
+            .borrow_mut()
+            .push_back(Ok(vec![ItemKind::Text("first".into())]));
+        result
+            .borrow_mut()
+            .push_back(Ok(vec![ItemKind::Text("second".into())]));
+        assert!(matches!(
+            result.borrow_mut().pop_front(),
+            Some(Ok(items)) if items == vec![ItemKind::Text("first".into())]
+        ));
+        assert!(matches!(
+            result.borrow_mut().pop_front(),
+            Some(Ok(items)) if items == vec![ItemKind::Text("second".into())]
+        ));
+        assert!(result.borrow().is_empty());
     }
 }

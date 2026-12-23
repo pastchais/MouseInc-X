@@ -433,11 +433,17 @@ pub fn drain(cfg: &Config) -> Result<Vec<(InvocationContext, Vec<Action>)>> {
         (owner, replies, events)
     });
     let mut first_err: Option<anyhow::Error> = None;
-    for (point, result) in replies {
-        match result {
+    for reply in replies {
+        match reply.result {
             Ok((title, progress)) => {
-                if let Err(err) = volume::show_percent(owner, point, &title, progress, cfg)
-                    && first_err.is_none()
+                if let Err(err) = volume::show_percent(
+                    owner,
+                    reply.point,
+                    &title,
+                    progress,
+                    reply.sound_device.as_deref(),
+                    cfg,
+                ) && first_err.is_none()
                 {
                     first_err = Some(err);
                 }

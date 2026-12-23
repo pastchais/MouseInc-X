@@ -36,7 +36,11 @@ pub(super) fn brightness(point: POINT) -> Result<Command> {
     Ok(Command::Brightness(monitor.0 as isize))
 }
 
-pub(super) type Reply = (POINT, Result<(String, Option<f32>)>);
+pub(super) struct Reply {
+    pub point: POINT,
+    pub result: Result<(String, Option<f32>)>,
+    pub sound_device: Option<String>,
+}
 type Request = (Command, POINT, i16);
 
 pub(super) struct Worker {
@@ -49,7 +53,7 @@ pub(super) struct Worker {
 
 impl Worker {
     pub fn start(owner: HWND) -> Result<Self> {
-        let (requests, inbox) = mpsc::channel();
+        let (requests, inbox) = mpsc::channel::<Request>();
         let (outbox, replies) = mpsc::channel();
         let owner = owner.0 as isize;
         let lifetime = Arc::new(());
@@ -61,24 +65,37 @@ impl Worker {
                     if active.strong_count() == 0 {
                         break;
                     }
-                    let result = match command {
+                    let (result, sound_device) = match command {
                         Command::Volume {
                             window,
                             process,
                             step,
-                        } => volume::adjust_process(process, steps, step, || {
+                        } => match volume::adjust_process(process, steps, step, || {
                             let current = unsafe { GetForegroundWindow() };
                             let mut pid = 0;
                             unsafe { GetWindowThreadProcessId(current, Some(&mut pid)) };
                             active.strong_count() > 0
                                 && current.0 as isize == window
                                 && pid == process
-                        }),
-                        Command::Brightness(monitor) => {
-                            adjust_brightness(HMONITOR(monitor as _), steps, &active)
-                        }
+                        }) {
+                            Ok((title, progress, sound_device)) => {
+                                (Ok((title, progress)), sound_device)
+                            }
+                            Err(error) => (Err(error), None),
+                        },
+                        Command::Brightness(monitor) => (
+                            adjust_brightness(HMONITOR(monitor as _), steps, &active),
+                            None,
+                        ),
                     };
-                    if outbox.send((point, result)).is_err() {
+                    if outbox
+                        .send(Reply {
+                            point,
+                            result,
+                            sound_device,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                     if unsafe {
@@ -132,7 +149,11 @@ impl Worker {
         if let Some((command, point, steps)) = self.pending.pop_front()
             && let Err(error) = self.submit(command, point, steps)
         {
-            return Some((point, Err(error)));
+            return Some(Reply {
+                point,
+                result: Err(error),
+                sound_device: None,
+            });
         }
         Some(reply)
     }
@@ -244,7 +265,11 @@ mod tests {
         assert_eq!(inbox.try_recv()?.2, 1);
         assert!(inbox.try_recv().is_err());
         outbox
-            .send((point, Ok(("亮度 5%".into(), Some(0.05)))))
+            .send(Reply {
+                point,
+                result: Ok(("亮度 5%".into(), Some(0.05))),
+                sound_device: None,
+            })
             .unwrap();
         assert!(worker.take().is_some());
         assert_eq!(inbox.try_recv()?.2, 5);

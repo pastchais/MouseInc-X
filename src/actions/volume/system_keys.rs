@@ -144,12 +144,22 @@ impl Player {
     }
 }
 
-struct FeedbackTask {
+struct VolumeTask {
     device: String,
     before: Level,
     op: VolumeOp,
     after: Option<Level>,
     options: VolumeConfig,
+}
+
+struct SoundTask {
+    device: String,
+    options: VolumeConfig,
+}
+
+enum FeedbackTask {
+    Volume(VolumeTask),
+    Sound(SoundTask),
 }
 
 #[derive(Default)]
@@ -164,6 +174,19 @@ impl Pending {
             .as_ref()
             .is_some_and(|last| Arc::ptr_eq(last, task))
     }
+
+    fn push(&mut self, mut task: FeedbackTask) {
+        if let (Some(FeedbackTask::Volume(previous)), FeedbackTask::Volume(current)) =
+            (self.latest.as_deref(), &mut task)
+            && previous.device == current.device
+            && previous.options == current.options
+            && current.op != VolumeOp::ToggleMute
+            && native_key(previous.op).0 == native_key(current.op).0
+        {
+            current.before = previous.before;
+        }
+        self.latest = Some(Arc::new(task));
+    }
 }
 
 #[derive(Default)]
@@ -173,17 +196,9 @@ struct FeedbackSlot {
 }
 
 impl FeedbackSlot {
-    fn push(&self, mut task: FeedbackTask) {
+    fn push(&self, task: FeedbackTask) {
         let mut pending = self.pending.lock().unwrap();
-        if let Some(previous) = &pending.latest
-            && previous.device == task.device
-            && previous.options == task.options
-            && task.op != VolumeOp::ToggleMute
-            && native_key(previous.op).0 == native_key(task.op).0
-        {
-            task.before = previous.before;
-        }
-        pending.latest = Some(Arc::new(task));
+        pending.push(task);
         self.wake.notify_one();
     }
 
@@ -247,32 +262,14 @@ fn current_level(expected_device: &str) -> Result<Level, Event> {
     endpoint.level().map_err(|_| Event::VolumeReadFailed)
 }
 
-fn play_task(task: &Arc<FeedbackTask>, slot: &FeedbackSlot) -> Result<(), Event> {
-    let start = Instant::now();
-    let after = match task.after {
-        Some(level) => Ok(level),
-        None => {
-            let endpoint = Endpoint::current().map_err(|_| Event::VolumeEndpointFailed)?;
-            check_device(&task.device, &endpoint.id)?;
-            verify_native(
-                task.before,
-                || endpoint.level(),
-                || start.elapsed(),
-                |wait| slot.interrupted(task, wait),
-            )
-        }
-    };
-    record(Event::VolumeReadback {
-        mode: task.options.effective_osd_mode(),
-        elapsed_ms: start.elapsed().as_millis() as u32,
-    });
-    let after = after?;
-    if !should_play(task.op, task.before, after, task.options.mute_sound) {
-        return Err(Event::VolumeUnchanged);
-    }
+fn wait_for_feedback_gap(
+    device: &str,
+    task: &Arc<FeedbackTask>,
+    slot: &FeedbackSlot,
+) -> Result<bool, Event> {
     let (cold, audible_at) = {
         let player = PLAYER.lock().unwrap();
-        (player.cold(&task.device, Instant::now()), player.audible_at)
+        (player.cold(device, Instant::now()), player.audible_at)
     };
     if !cold && let Some(audible) = audible_at {
         let now = Instant::now();
@@ -285,19 +282,80 @@ fn play_task(task: &Arc<FeedbackTask>, slot: &FeedbackSlot) -> Result<(), Event>
             return Err(Event::VolumeCancelled);
         }
     }
-    let bytes = sound_bytes(&task.options, cold).map_err(|_| Event::VolumeSoundInvalid)?;
-    let level = current_level(&task.device)?;
-    if !should_play(task.op, task.before, level, task.options.mute_sound) {
+    Ok(cold)
+}
+
+fn play_volume_task(
+    task: &Arc<FeedbackTask>,
+    volume: &VolumeTask,
+    slot: &FeedbackSlot,
+) -> Result<(), Event> {
+    let start = Instant::now();
+    let after = match volume.after {
+        Some(level) => Ok(level),
+        None => {
+            let endpoint = Endpoint::current().map_err(|_| Event::VolumeEndpointFailed)?;
+            check_device(&volume.device, &endpoint.id)?;
+            verify_native(
+                volume.before,
+                || endpoint.level(),
+                || start.elapsed(),
+                |wait| slot.interrupted(task, wait),
+            )
+        }
+    };
+    record(Event::VolumeReadback {
+        mode: volume.options.effective_osd_mode(),
+        elapsed_ms: start.elapsed().as_millis() as u32,
+    });
+    let after = after?;
+    if !should_play(volume.op, volume.before, after, volume.options.mute_sound) {
+        return Err(Event::VolumeUnchanged);
+    }
+    let cold = wait_for_feedback_gap(&volume.device, task, slot)?;
+    let bytes = sound_bytes(&volume.options, cold).map_err(|_| Event::VolumeSoundInvalid)?;
+    let level = current_level(&volume.device)?;
+    if !should_play(volume.op, volume.before, level, volume.options.mute_sound) {
         return Err(Event::VolumeUnchanged);
     }
     let mut player = PLAYER.lock().unwrap();
     if !slot.finish(task) {
         return Err(Event::VolumeCancelled);
     }
-    let lead_ms = if cold { task.options.cold_start_ms } else { 0 };
+    let lead_ms = if cold {
+        volume.options.cold_start_ms
+    } else {
+        0
+    };
     player
-        .play(&task.device, bytes, lead_ms)
+        .play(&volume.device, bytes, lead_ms)
         .map_err(|_| Event::VolumePlayFailed)
+}
+
+fn play_sound_task(
+    task: &Arc<FeedbackTask>,
+    sound: &SoundTask,
+    slot: &FeedbackSlot,
+) -> Result<(), Event> {
+    let endpoint = Endpoint::current().map_err(|_| Event::VolumeEndpointFailed)?;
+    check_device(&sound.device, &endpoint.id)?;
+    let cold = wait_for_feedback_gap(&sound.device, task, slot)?;
+    let bytes = sound_bytes(&sound.options, cold).map_err(|_| Event::VolumeSoundInvalid)?;
+    let mut player = PLAYER.lock().unwrap();
+    if !slot.finish(task) {
+        return Err(Event::VolumeCancelled);
+    }
+    let lead_ms = if cold { sound.options.cold_start_ms } else { 0 };
+    player
+        .play(&sound.device, bytes, lead_ms)
+        .map_err(|_| Event::VolumePlayFailed)
+}
+
+fn play_task(task: &Arc<FeedbackTask>, slot: &FeedbackSlot) -> Result<(), Event> {
+    match task.as_ref() {
+        FeedbackTask::Volume(volume) => play_volume_task(task, volume, slot),
+        FeedbackTask::Sound(sound) => play_sound_task(task, sound, slot),
+    }
 }
 
 static PLAYBACK: OnceLock<Result<Arc<FeedbackSlot>, String>> = OnceLock::new();
@@ -371,13 +429,24 @@ pub(super) fn queue_feedback(
         }
         return Ok(());
     }
-    playback_slot()?.push(FeedbackTask {
+    playback_slot()?.push(FeedbackTask::Volume(VolumeTask {
         device,
         before,
         op,
         after,
         options: options.clone(),
-    });
+    }));
+    Ok(())
+}
+
+pub(super) fn queue_sound_feedback(device: String, options: &VolumeConfig) -> Result<()> {
+    if !options.preview_sound {
+        return Ok(());
+    }
+    playback_slot()?.push(FeedbackTask::Sound(SoundTask {
+        device,
+        options: options.clone(),
+    }));
     Ok(())
 }
 
@@ -505,13 +574,13 @@ mod tests {
     }
 
     fn task(op: VolumeOp, percent: u8) -> FeedbackTask {
-        FeedbackTask {
+        FeedbackTask::Volume(VolumeTask {
             device: "speaker".into(),
             before: Level::new(f32::from(percent) / 100.0, false),
             op,
             after: None,
             options: VolumeConfig::default(),
-        }
+        })
     }
 
     #[test]
@@ -524,9 +593,17 @@ mod tests {
         assert!(slot.interrupted(&first, VERIFY_INTERVAL));
         assert!(!slot.finish(&first));
         let final_step = slot.wait().unwrap();
-        assert_eq!(final_step.before.percent, 94);
+        let FeedbackTask::Volume(final_volume) = final_step.as_ref() else {
+            panic!();
+        };
+        assert_eq!(final_volume.before.percent, 94);
         let full = Level::new(1.0, false);
-        assert!(should_play(final_step.op, final_step.before, full, false));
+        assert!(should_play(
+            final_volume.op,
+            final_volume.before,
+            full,
+            false
+        ));
         assert!(!expects_change(VolumeOp::Up, full));
         assert!(slot.finish(&final_step));
         assert!(!slot.finish(&final_step));
@@ -538,8 +615,11 @@ mod tests {
         slot.push(task(VolumeOp::Up, 94));
         slot.push(task(VolumeOp::Down, 96));
         let latest = slot.wait().unwrap();
-        assert_eq!(latest.op, VolumeOp::Down);
-        assert_eq!(latest.before.percent, 96);
+        let FeedbackTask::Volume(latest_volume) = latest.as_ref() else {
+            panic!();
+        };
+        assert_eq!(latest_volume.op, VolumeOp::Down);
+        assert_eq!(latest_volume.before.percent, 96);
         slot.cancel();
         slot.push(task(VolumeOp::Up, 80));
         assert!(slot.interrupted(&latest, VERIFY_INTERVAL));
@@ -547,7 +627,10 @@ mod tests {
         assert!(slot.wait().is_none());
         assert!(slot.take_stop());
         let active = slot.wait().unwrap();
-        assert_eq!(active.before.percent, 80);
+        let FeedbackTask::Volume(active_volume) = active.as_ref() else {
+            panic!();
+        };
+        assert_eq!(active_volume.before.percent, 80);
         assert!(slot.finish(&active));
     }
 

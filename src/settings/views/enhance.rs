@@ -6,15 +6,15 @@ use crate::{
 };
 use std::os::windows::ffi::OsStringExt;
 use windows::{
-    Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::GetActiveWindow},
+    Win32::UI::{Controls::Dialogs::*, WindowsAndMessaging::GetForegroundWindow},
     core::{PCWSTR, PWSTR, w},
 };
 
-pub(super) fn choose_file(filter: PCWSTR) -> Result<Option<PathBuf>> {
+pub(super) fn choose_file(filter: PCWSTR, owner: isize) -> Result<Option<PathBuf>> {
     let mut path = vec![0u16; 32_768];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: unsafe { GetActiveWindow() },
+        hwndOwner: windows::Win32::Foundation::HWND(owner as _),
         lpstrFilter: filter,
         lpstrFile: PWSTR(path.as_mut_ptr()),
         nMaxFile: path.len() as u32,
@@ -36,7 +36,10 @@ pub(super) fn choose_file(filter: PCWSTR) -> Result<Option<PathBuf>> {
 }
 
 fn choose_volume_sound() -> Result<Option<PathBuf>> {
-    let Some(path) = choose_file(w!("PCM WAV 音频\0*.wav\0\0"))? else {
+    let Some(path) = choose_file(w!("PCM WAV 音频\0*.wav\0\0"), unsafe {
+        GetForegroundWindow().0 as isize
+    })?
+    else {
         return Ok(None);
     };
     crate::actions::volume::validate_custom_sound(&path)?;

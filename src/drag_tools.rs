@@ -838,6 +838,7 @@ impl DragTools {
             .bay
             .as_ref()
             .is_some_and(|bay| bay.animating() || bay.is_dragging_out());
+        let drop_feedback = self.bay.as_ref().is_some_and(bay::Bay::has_drop_feedback);
         let bar_busy = self.bar.as_ref().is_some_and(surface::Surface::animating);
         let bar_visible = self.bar.as_ref().is_some_and(surface::Surface::visible);
         let preview_open = self.bay.as_ref().is_some_and(bay::Bay::preview_open);
@@ -850,7 +851,7 @@ impl DragTools {
             || self.selection.is_some_and(|s| s.deadline.is_some());
         let ms = if drag_tracking || bay_busy || bar_busy {
             Some(16)
-        } else if awaiting_deadline || bar_visible || preview_open {
+        } else if awaiting_deadline || bar_visible || preview_open || drop_feedback {
             Some(50)
         } else if polling {
             Some(2000)
@@ -934,18 +935,40 @@ impl DragTools {
         let source = self.drag.take().map(|d| d.origin);
         self.finish_fallback = None;
         self.close_selection();
+        let known_source = source.is_some();
         let allowed = source.is_some_and(|origin| origin.allowed_for_drag(cfg));
         let Some(bay) = &mut self.bay else {
-            return Ok(true);
+            anyhow::bail!("拖拽暂存已关闭，投放未保存");
         };
         if bay.is_dragging_out() {
             return Ok(true);
         }
-        if allowed {
-            let kinds = result?;
-            bay.add_items(&mut self.stage, kinds, cfg)?;
+        if !allowed {
+            let message = if known_source {
+                "当前应用已禁用拖拽暂存"
+            } else {
+                "无法确认来源应用"
+            };
+            let report = bay.report_drop_failure(message, &self.stage, cfg);
+            let finish = bay.end_drag(&self.stage, cfg);
+            report?;
+            finish?;
+            return Ok(true);
         }
-        bay.end_drag(&self.stage, cfg)?;
+        let kinds = match result {
+            Ok(kinds) => kinds,
+            Err(error) => {
+                let report = bay.report_drop_failure(&format!("{error:#}"), &self.stage, cfg);
+                let finish = bay.end_drag(&self.stage, cfg);
+                report?;
+                finish?;
+                return Ok(true);
+            }
+        };
+        let add = bay.add_items(&mut self.stage, kinds, cfg);
+        let finish = bay.end_drag(&self.stage, cfg);
+        add?;
+        finish?;
         Ok(true)
     }
 
@@ -1195,7 +1218,7 @@ impl DragTools {
     fn update(&mut self, cfg: &Config) -> Result<()> {
         let now = Instant::now();
         if let Some(bay) = &mut self.bay {
-            bay.tick(&self.stage, now)?;
+            bay.tick(&self.stage, cfg, now)?;
         }
         if !self.search_active() && pointer::down(VK_ESCAPE.0) {
             self.abort(cfg);

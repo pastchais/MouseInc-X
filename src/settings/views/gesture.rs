@@ -648,19 +648,27 @@ impl Settings {
     fn gesture_packs(&self, selected_scope: usize, cx: &Context<Self>) -> Div {
         let mut packs = col().gap_2();
         if selected_scope == 0 {
-            let mut pack_row = row().flex_wrap().gap_1().child(note("手势包", cx));
+            let mut pack_list = col().gap_1();
             for pack in schemes::Pack::ALL {
-                pack_row = pack_row.child(link_btn(
-                    cx,
-                    format!("global-pack-{pack:?}"),
-                    pack.label(),
-                    move |state| {
-                        state.pending_global_pack = Some(pack);
-                        Ok(())
-                    },
-                ));
+                let label = pack.label();
+                let description = pack.description();
+                pack_list = pack_list.child(
+                    row()
+                        .items_center()
+                        .gap_2()
+                        .child(link_btn(
+                            cx,
+                            format!("global-pack-{pack:?}"),
+                            label,
+                            move |state| {
+                                state.pending_global_pack = Some(pack);
+                                Ok(())
+                            },
+                        ))
+                        .child(note(description, cx)),
+                );
             }
-            packs = packs.child(pack_row);
+            packs = packs.child(heading("手势包")).child(pack_list);
             if let Some(pack) = self.pending_global_pack {
                 let mut confirmation = row().flex_wrap();
                 match self.global_pack_preview(pack) {

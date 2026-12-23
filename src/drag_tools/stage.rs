@@ -198,6 +198,13 @@ pub(super) enum PushOutcome {
 }
 
 #[derive(Default)]
+pub(super) struct PushReport {
+    pub added: Vec<u64>,
+    pub duplicates: usize,
+    pub full: usize,
+}
+
+#[derive(Default)]
 pub(super) struct Stage {
     items: Vec<StagedItem>,
     next_id: u64,
@@ -270,12 +277,16 @@ impl Stage {
     }
 
     /// 异步投放路径：不阻塞主线程调用 `Path::exists()`，由后台线程异步核对存在性。
-    pub fn push_many_unchecked(&mut self, kinds: impl IntoIterator<Item = ItemKind>) -> Vec<u64> {
-        let mut added = Vec::new();
+    pub fn push_many_unchecked(&mut self, kinds: impl IntoIterator<Item = ItemKind>) -> PushReport {
+        let mut report = PushReport::default();
         for kind in kinds {
             let key = kind.key();
-            if self.items.iter().any(|item| item.kind.key() == key) || self.items.len() >= MAX_ITEMS
-            {
+            if self.items.iter().any(|item| item.kind.key() == key) {
+                report.duplicates += 1;
+                continue;
+            }
+            if self.items.len() >= MAX_ITEMS {
+                report.full += 1;
                 continue;
             }
             let id = self.next_id;
@@ -286,9 +297,9 @@ impl Stage {
                 missing: false,
                 locked: false,
             });
-            added.push(id);
+            report.added.push(id);
         }
-        added
+        report
     }
 
     pub fn file_paths(&self) -> Vec<(u64, PathBuf)> {
@@ -406,13 +417,15 @@ mod tests {
     #[test]
     fn filters_and_selection_limit_every_transfer_in_stage_order() {
         let mut stage = Stage::new();
-        let ids = stage.push_many_unchecked([
-            file(r"C:\报告\OVERVIEW.pdf"),
-            ItemKind::Text("会议记录\nOverview".into()),
-            ItemKind::from_dropped_text("https://example.org/overview".into(), false).unwrap(),
-            file(r"D:\图\overview.JPG"),
-            file(r"C:\报告\note.txt"),
-        ]);
+        let ids = stage
+            .push_many_unchecked([
+                file(r"C:\报告\OVERVIEW.pdf"),
+                ItemKind::Text("会议记录\nOverview".into()),
+                ItemKind::from_dropped_text("https://example.org/overview".into(), false).unwrap(),
+                file(r"D:\图\overview.JPG"),
+                file(r"C:\报告\note.txt"),
+            ])
+            .added;
         let mut list = ItemList::default();
         list.refresh(&stage);
         let transfer = |list: &ItemList, row| {
@@ -459,7 +472,9 @@ mod tests {
     #[test]
     fn missing_selected_item_does_not_fall_back_to_unselected_items() {
         let mut stage = Stage::new();
-        let ids = stage.push_many_unchecked([file(r"\\offline\docs\item"), file("local")]);
+        let ids = stage
+            .push_many_unchecked([file(r"\\offline\docs\item"), file("local")])
+            .added;
         let mut list = ItemList::default();
         list.refresh(&stage);
         list.select(ids[0], true, false);
@@ -474,7 +489,9 @@ mod tests {
     #[test]
     fn lock_blocks_removal_and_allows_reuse_until_explicit_unlock() {
         let mut stage = Stage::new();
-        let ids = stage.push_many_unchecked([file("first"), file("second")]);
+        let ids = stage
+            .push_many_unchecked([file("first"), file("second")])
+            .added;
         stage.toggle_lock(ids[0]);
         assert!(stage.remove(ids[0]).is_none());
         assert!(stage.remove(ids[1]).is_some());
@@ -515,6 +532,26 @@ mod tests {
             stage.push(ItemKind::Text("overflow".into())),
             PushOutcome::Full
         );
+        assert_eq!(stage.len(), MAX_ITEMS);
+    }
+
+    #[test]
+    fn bulk_push_reports_duplicates_and_capacity_rejections() {
+        let mut stage = Stage::new();
+        for index in 0..MAX_ITEMS - 1 {
+            assert_eq!(
+                stage.push(ItemKind::Text(format!("item-{index}"))),
+                PushOutcome::Added
+            );
+        }
+        let report = stage.push_many_unchecked([
+            ItemKind::Text("item-0".into()),
+            ItemKind::Text("accepted".into()),
+            ItemKind::Text("rejected".into()),
+        ]);
+        assert_eq!(report.added.len(), 1);
+        assert_eq!(report.duplicates, 1);
+        assert_eq!(report.full, 1);
         assert_eq!(stage.len(), MAX_ITEMS);
     }
 
