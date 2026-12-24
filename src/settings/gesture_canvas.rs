@@ -184,10 +184,9 @@ pub(super) fn preview_surface(cx: &App) -> Div {
     )
 }
 
-pub(super) fn trace_preview(points: &[[f32; 2]], compact: bool, cx: &App) -> Div {
-    let surface = div().size_full();
+fn trace_geometry(points: &[[f32; 2]], compact: bool) -> Vec<[f32; 2]> {
     let Some(&first) = points.first() else {
-        return surface;
+        return Vec::new();
     };
     let (mut low, mut high) = (first, first);
     for sample in points {
@@ -198,7 +197,7 @@ pub(super) fn trace_preview(points: &[[f32; 2]], compact: bool, cx: &App) -> Div
     }
     let diameter = if compact { 22. } else { 84. };
     let scale = diameter / (high[0] - low[0]).max(high[1] - low[1]).max(1.);
-    let centered: Vec<_> = points
+    points
         .iter()
         .map(|sample| {
             [
@@ -206,7 +205,51 @@ pub(super) fn trace_preview(points: &[[f32; 2]], compact: bool, cx: &App) -> Div
                 (sample[1] - (low[1] + high[1]) / 2.) * scale,
             ]
         })
-        .collect();
+        .collect()
+}
+
+fn partial_trace(points: &[[f32; 2]], progress: f32) -> Vec<[f32; 2]> {
+    if points.len() < 2 || progress <= 0. {
+        return Vec::new();
+    }
+    if progress >= 1. {
+        return points.to_vec();
+    }
+    let length = |a: &[f32; 2], b: &[f32; 2]| (b[0] - a[0]).hypot(b[1] - a[1]);
+    let total: f32 = points
+        .windows(2)
+        .map(|pair| length(&pair[0], &pair[1]))
+        .sum();
+    if total <= f32::EPSILON {
+        return points.to_vec();
+    }
+    let mut remaining = total * progress;
+    let mut partial = vec![points[0]];
+    for pair in points.windows(2) {
+        let segment = length(&pair[0], &pair[1]);
+        if remaining >= segment {
+            partial.push(pair[1]);
+            remaining -= segment;
+        } else {
+            if segment > 0. {
+                let ratio = remaining / segment;
+                partial.push([
+                    pair[0][0] + (pair[1][0] - pair[0][0]) * ratio,
+                    pair[0][1] + (pair[1][1] - pair[0][1]) * ratio,
+                ]);
+            }
+            break;
+        }
+    }
+    partial
+}
+
+pub(super) fn trace_preview(points: &[[f32; 2]], compact: bool, cx: &App) -> Div {
+    let surface = div().size_full();
+    let centered = trace_geometry(points, compact);
+    if centered.len() < 2 {
+        return surface;
+    }
     let color = cx.theme().primary;
     surface.child(
         canvas(
@@ -216,6 +259,54 @@ pub(super) fn trace_preview(points: &[[f32; 2]], compact: bool, cx: &App) -> Div
             },
         )
         .size_full(),
+    )
+}
+
+/// 纯矢量渐进轨迹：循环描出归一化路径，不生成多帧位图或显存纹理，任意 DPI 清晰。
+pub(super) fn trace_preview_animated(points: &[[f32; 2]], compact: bool, cx: &App) -> Div {
+    if cx.reduce_motion() || !crate::theme::system_animations_enabled() {
+        return trace_preview(points, compact, cx);
+    }
+    let centered = trace_geometry(points, compact);
+    if centered.len() < 2 {
+        return trace_preview(points, compact, cx);
+    }
+    let color = cx.theme().primary;
+    let progress = Rc::new(Cell::new(0.0f32));
+    let update = progress.clone();
+    let path = Rc::new(centered);
+    let id = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        compact.hash(&mut hasher);
+        for sample in path.iter() {
+            sample[0].to_bits().hash(&mut hasher);
+            sample[1].to_bits().hash(&mut hasher);
+        }
+        ("gesture-trace", hasher.finish())
+    };
+    div().size_full().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let partial = partial_trace(&path, progress.get());
+                if partial.len() >= 2 {
+                    paint_stroke(window, bounds.center(), &partial, compact, color);
+                }
+            },
+        )
+        .size_full()
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(1100))
+                .repeat()
+                .with_max_fps(60.)
+                .with_easing(|t| 1. - (1. - t).powi(2)),
+            move |el, value| {
+                update.set(value);
+                el
+            },
+        ),
     )
 }
 
@@ -817,6 +908,7 @@ impl Settings {
             }
             let local =
                 edit::binding_index(edit::rules(&self.draft.gesture, selected_scope), &sign);
+            let delete_label = format!("删除手势模板 {sign}");
             let mut actions = row();
             if let Some(i) = local {
                 actions = actions.child(self.gesture_switch(selected_scope, i, cx));
@@ -834,16 +926,14 @@ impl Settings {
                         move |s| s.bind_gesture(selected_scope, Some(&sign)),
                     ))
                     .child(div().flex_1())
-                    .child(danger_btn(
-                        cx,
-                        "delete-gesture-template",
-                        "删除模板",
-                        move |s| {
+                    .child(
+                        danger_btn(cx, "delete-gesture-template", "删除模板", move |s| {
                             edit::delete_template(&mut s.draft.gesture, index)?;
                             s.choose_template(None);
                             Ok(())
-                        },
-                    )),
+                        })
+                        .aria_label(delete_label),
+                    ),
             );
         }
         panel
@@ -852,7 +942,10 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{GestureConfig, Trial, accepts_sample, add_trial_stroke, edit, validate_trial_hit};
+    use super::{
+        GestureConfig, Trial, accepts_sample, add_trial_stroke, edit, partial_trace,
+        trace_geometry, validate_trial_hit,
+    };
 
     #[test]
     fn trial_prefers_the_best_bound_template_and_resets_between_apps() {
@@ -1015,5 +1108,25 @@ mod tests {
         assert_eq!(trial.candidates[0].sign, "UP");
         assert!(!trial.too_short);
         assert!(trial.matched().is_none());
+    }
+
+    #[test]
+    fn vector_trace_reveals_geometry_progressively() {
+        let raw = [[0., 0.], [20., 0.], [20., 20.]];
+        let centered = trace_geometry(&raw, false);
+        assert_eq!(centered.len(), 3);
+        let max_extent = centered
+            .iter()
+            .map(|p| p[0].abs().max(p[1].abs()))
+            .fold(0.0f32, f32::max);
+        assert!((max_extent - 42.0).abs() < 0.01, "归一化放大到 84dp 直径");
+        assert!(partial_trace(&centered, 0.0).is_empty());
+        assert_eq!(partial_trace(&centered, 1.0), centered);
+        let half = partial_trace(&centered, 0.5);
+        assert_eq!(half.last().unwrap(), &centered[1]);
+        let three_quarters = partial_trace(&centered, 0.75);
+        let tip = *three_quarters.last().unwrap();
+        assert!((tip[0] - 42.0).abs() < 0.01 && tip[1].abs() < 0.01);
+        assert!(trace_geometry(&[], false).is_empty());
     }
 }

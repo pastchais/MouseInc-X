@@ -4,6 +4,7 @@ use crate::update;
 use component::select::SelectState;
 use ipc::client::Client;
 use semver::Version;
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -22,59 +23,176 @@ const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
 const FAST_TICK: Duration = Duration::from_millis(70);
 const DOWNLOAD_TICK: Duration = Duration::from_millis(100);
 const IDLE_TICK: Duration = Duration::from_millis(1500);
+// 空闲轮询步进：首次 1.5s，随后 4s、8s；窗口最小化或失焦进一步放宽到 15s。
+const IDLE_BACKOFF: [Duration; 3] = [
+    Duration::from_millis(1500),
+    Duration::from_millis(4000),
+    Duration::from_millis(8000),
+];
+const IDLE_BACKGROUND_TICK: Duration = Duration::from_millis(15_000);
 const TOAST_FADE_AT: Duration = Duration::from_millis(2550);
 const TOAST_LIFETIME: Duration = Duration::from_secs(3);
 
-// 会话级撤销栈：只保留内存中的前后配置快照，不写入磁盘，关闭设置窗口即清空。
+// 会话级撤销栈：锚定一份基准快照，每条记录只存相对锚点的最小递归 JSON 补丁，
+// 内存占用与单次修改量相关，不再为每一步保留完整 Config 深拷贝。仍不写入磁盘。
+#[derive(Clone, Debug, PartialEq)]
+enum Patch {
+    Unchanged,
+    Replace(Value),
+    Remove,
+    Object(BTreeMap<String, Patch>),
+}
+
+fn snapshot_config(cfg: &Config) -> Result<Value> {
+    let mut value = serde_json::to_value(cfg)?;
+    // 与 config::merge 保持同一规范化布局，避免缺省省略字段导致补丁与合并语义分叉。
+    value["pet"] = serde_json::to_value(&cfg.pet)?;
+    value["pet_library"] = serde_json::to_value(&cfg.pet_library)?;
+    value["scenarios"] = serde_json::to_value(&cfg.scenarios)?;
+    value["displays"] = serde_json::to_value(&cfg.displays)?;
+    value["panel_hotkey"] = Value::String(cfg.panel_hotkey.clone());
+    Ok(value)
+}
+
+fn diff_value(base: &Value, next: &Value) -> Patch {
+    if base == next {
+        return Patch::Unchanged;
+    }
+    let (Value::Object(base_map), Value::Object(next_map)) = (base, next) else {
+        return Patch::Replace(next.clone());
+    };
+    let mut changes = BTreeMap::new();
+    for (key, old) in base_map {
+        match next_map.get(key) {
+            Some(new) => {
+                let patch = diff_value(old, new);
+                if patch != Patch::Unchanged {
+                    changes.insert(key.clone(), patch);
+                }
+            }
+            None => {
+                changes.insert(key.clone(), Patch::Remove);
+            }
+        }
+    }
+    for (key, new) in next_map {
+        if !base_map.contains_key(key) {
+            changes.insert(key.clone(), Patch::Replace(new.clone()));
+        }
+    }
+    if changes.is_empty() {
+        Patch::Unchanged
+    } else {
+        Patch::Object(changes)
+    }
+}
+
+fn apply_value(base: &Value, patch: &Patch) -> Value {
+    match patch {
+        Patch::Unchanged => base.clone(),
+        Patch::Replace(value) => value.clone(),
+        Patch::Remove => Value::Null,
+        Patch::Object(changes) => {
+            let mut result = base.as_object().cloned().unwrap_or_default();
+            for (key, change) in changes {
+                match change {
+                    Patch::Remove => {
+                        result.remove(key);
+                    }
+                    Patch::Unchanged => {}
+                    Patch::Replace(value) => {
+                        result.insert(key.clone(), value.clone());
+                    }
+                    Patch::Object(_) => {
+                        let child = result
+                            .get(key)
+                            .cloned()
+                            .unwrap_or_else(|| Value::Object(Default::default()));
+                        result.insert(key.clone(), apply_value(&child, change));
+                    }
+                }
+            }
+            Value::Object(result)
+        }
+    }
+}
+
 #[derive(Clone)]
 struct UndoEntry {
-    before: Config,
-    after: Config,
+    before: Patch,
+    after: Patch,
     label: String,
     at: Option<Instant>,
 }
 
 #[derive(Default)]
 pub struct History {
+    anchor: Option<Value>,
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
 }
 
 impl History {
-    fn push(&mut self, before: Config, after: Config, label: String, at: Option<Instant>) {
+    fn push(
+        &mut self,
+        before: &Config,
+        after: &Config,
+        label: String,
+        at: Option<Instant>,
+    ) -> Result<()> {
         if before == after {
-            return;
+            return Ok(());
         }
+        let base = match &self.anchor {
+            Some(anchor) => anchor.clone(),
+            None => snapshot_config(before)?,
+        };
+        let before_value = snapshot_config(before)?;
+        let after_value = snapshot_config(after)?;
+        let before_patch = diff_value(&base, &before_value);
+        let after_patch = diff_value(&base, &after_value);
+        self.anchor = Some(base);
         self.redo.clear();
         if let Some(last) = self.undo.last_mut()
             && let (Some(now), Some(previous)) = (at, last.at)
-            && last.after == before
+            && last.after == before_patch
             && last.label == label
             && now.saturating_duration_since(previous) <= AUTO_SAVE_DELAY
         {
-            last.after = after;
+            last.after = after_patch;
             last.at = at;
             if last.before == last.after {
                 self.undo.pop();
             }
-            return;
+            return Ok(());
         }
         if self.undo.len() >= HISTORY_LIMIT {
             self.undo.remove(0);
         }
         self.undo.push(UndoEntry {
-            before,
-            after,
+            before: before_patch,
+            after: after_patch,
             label,
             at,
         });
+        Ok(())
+    }
+
+    fn materialize(&self, patch: &Patch) -> Result<Config> {
+        let anchor = self
+            .anchor
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("撤销栈缺少基准快照"))?;
+        Ok(serde_json::from_value(apply_value(anchor, patch))?)
     }
 
     fn undo(&mut self, current: &Config) -> Result<Option<(Config, String)>> {
         let Some(entry) = self.undo.last() else {
             return Ok(None);
         };
-        let next = config::merge_changes(&entry.after, &entry.before, current)?;
+        let before = self.materialize(&entry.before)?;
+        let after = self.materialize(&entry.after)?;
+        let next = config::merge_changes(&after, &before, current)?;
         let label = entry.label.clone();
         self.redo.push(self.undo.pop().unwrap());
         Ok(Some((next, label)))
@@ -84,7 +202,9 @@ impl History {
         let Some(entry) = self.redo.last() else {
             return Ok(None);
         };
-        let next = config::merge_changes(&entry.before, &entry.after, current)?;
+        let before = self.materialize(&entry.before)?;
+        let after = self.materialize(&entry.after)?;
+        let next = config::merge_changes(&before, &after, current)?;
         let label = entry.label.clone();
         self.undo.push(self.redo.pop().unwrap());
         Ok(Some((next, label)))
@@ -101,8 +221,48 @@ impl History {
     }
 
     fn clear(&mut self) {
+        self.anchor = None;
         self.undo.clear();
         self.redo.clear();
+    }
+
+    #[cfg(test)]
+    fn entry_configs(&self, index: usize) -> Result<(Config, Config)> {
+        let entry = self
+            .undo
+            .get(index)
+            .ok_or_else(|| anyhow::anyhow!("撤销记录不存在"))?;
+        Ok((
+            self.materialize(&entry.before)?,
+            self.materialize(&entry.after)?,
+        ))
+    }
+
+    #[cfg(test)]
+    fn estimated_bytes(&self) -> usize {
+        let value_bytes = |value: &Value| serde_json::to_vec(value).map_or(0, |bytes| bytes.len());
+        fn patch_bytes(patch: &Patch) -> usize {
+            match patch {
+                Patch::Unchanged => 0,
+                Patch::Remove => 8,
+                Patch::Replace(value) => serde_json::to_vec(value).map_or(0, |bytes| bytes.len()),
+                Patch::Object(changes) => changes
+                    .iter()
+                    .map(|(key, patch)| key.len() + patch_bytes(patch) + 24)
+                    .sum(),
+            }
+        }
+        let entries = |rows: &[UndoEntry]| {
+            rows.iter()
+                .map(|entry| {
+                    size_of::<UndoEntry>()
+                        + entry.label.len()
+                        + patch_bytes(&entry.before)
+                        + patch_bytes(&entry.after)
+                })
+                .sum::<usize>()
+        };
+        self.anchor.as_ref().map_or(0, value_bytes) + entries(&self.undo) + entries(&self.redo)
     }
 }
 
@@ -154,6 +314,20 @@ fn describe_change(before: &Config, after: &Config) -> String {
     if before.theme.appearance != after.theme.appearance {
         return format!("已切换为 {}", after.theme.appearance.label());
     }
+    let scenarios: Vec<_> = after
+        .app_profiles
+        .iter()
+        .filter_map(|(app, rule)| {
+            let previous = before.app_profiles.get(app)?;
+            (previous.scenario != rule.scenario).then(|| match &rule.scenario {
+                Some(name) => format!("已切换到 {name}场景"),
+                None => "已切换为手动场景".into(),
+            })
+        })
+        .collect();
+    if let [label] = scenarios.as_slice() {
+        return label.clone();
+    }
     let diff = config::diff::compute_diff(before, after);
     let Some(first) = diff.first() else {
         return "已更新设置".into();
@@ -170,6 +344,19 @@ fn describe_change(before: &Config, after: &Config) -> String {
         "已添加" => format!("已添加 {leaf}"),
         "已移除" => format!("已移除 {leaf}"),
         _ => format!("已更新 {leaf}"),
+    }
+}
+
+fn window_backgrounded() -> bool {
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow, IsIconic},
+        core::HSTRING,
+    };
+    unsafe {
+        let Ok(hwnd) = FindWindowW(None, &HSTRING::from(super::TITLE)) else {
+            return false;
+        };
+        IsIconic(hwnd).as_bool() || GetForegroundWindow() != hwnd
     }
 }
 
@@ -962,6 +1149,8 @@ pub struct Settings {
     pub toast: Option<Toast>,
     pub echo_advanced: bool,
     pub title_dark: Option<(bool, crate::config::ThemePreset)>,
+    pub(super) mica: bool,
+    pub(super) appearance: Option<WindowBackgroundAppearance>,
     pub recording_hotkey: Option<HotkeyTarget>,
     pub action_advanced: bool,
     pub controls: Controls,
@@ -1001,6 +1190,9 @@ pub struct Settings {
     preview_pending: usize,
     due: Option<Instant>,
     poll: Instant,
+    idle_step: u8,
+    was_backgrounded: bool,
+    pending_drop_images: bool,
     pub(super) undo_baseline: Config,
     history: History,
     last_change_at: Option<Instant>,
@@ -1126,6 +1318,8 @@ impl Settings {
             toast: None,
             echo_advanced: false,
             title_dark: None,
+            mica: false,
+            appearance: None,
             recording_hotkey: None,
             action_advanced: false,
             controls: Controls::default(),
@@ -1165,6 +1359,9 @@ impl Settings {
             preview_pending: 0,
             due: None,
             poll: Instant::now(),
+            idle_step: 0,
+            was_backgrounded: false,
+            pending_drop_images: false,
             undo_baseline,
             history: History::default(),
             last_change_at: None,
@@ -1264,6 +1461,8 @@ impl Settings {
         self.hover = None;
         self.recording_hotkey = None;
         self.action_advanced = false;
+        self.reset_idle();
+        self.wake.notify();
     }
     pub fn cancel_picker(&mut self) {
         if !self.picker_active && self.picker_overlay.is_none() {
@@ -1335,6 +1534,20 @@ impl Settings {
         if self.view == search::BONGOCAT {
             self.pet_ui.reset();
         }
+        if self.view == 3 && view != 3 {
+            self.pending_drop_images = true;
+        }
+        if view != 5 {
+            self.displays = None;
+            self.enhance_display.clear();
+        }
+        if view != 6 {
+            self.backups.clear();
+            self.backup_error = None;
+        }
+        if view != 5 || self.enhance_tab != Some(4) {
+            self.clipboard_items.clear();
+        }
         self.finish_slider();
         self.scheme = None;
         self.pending_global_pack = None;
@@ -1345,6 +1558,9 @@ impl Settings {
         self.page_scroll.set_offset(Point::default());
         if view == 5 {
             self.enhance_tab = None;
+        }
+        if view == 5 && self.enhance_tab != Some(4) {
+            self.clipboard_items.clear();
         }
         if view == 9 {
             self.extension_tab = 0;
@@ -1379,6 +1595,17 @@ impl Settings {
         self.storage_target = None;
         self.storage_reset = false;
     }
+
+    pub(super) fn release_transient_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.pending_drop_images) {
+            return;
+        }
+        for (_, image) in self.app_icons.drain() {
+            if let Some(image) = image {
+                cx.drop_image(image, Some(window));
+            }
+        }
+    }
     pub fn refresh_backups(&mut self) {
         match config::backup::list(&self.path) {
             Ok(entries) => {
@@ -1401,6 +1628,9 @@ impl Settings {
     pub fn select_enhancement(&mut self, tab: usize) {
         self.enhance_display.clear();
         self.displays = None;
+        if tab != 4 {
+            self.clipboard_items.clear();
+        }
         self.enhance_tab = Some(tab);
         self.page_scroll.set_offset(Point::default());
         if search::enhancement_module(tab) == Some(ModuleId::ClipboardTools) {
@@ -1503,8 +1733,12 @@ impl Settings {
         let before = std::mem::replace(&mut self.undo_baseline, self.draft.clone());
         let label = describe_change(&before, &self.draft);
         let now = Instant::now();
-        self.history
-            .push(before, self.draft.clone(), label.clone(), Some(now));
+        if let Err(error) = self
+            .history
+            .push(&before, &self.draft, label.clone(), Some(now))
+        {
+            self.error = format!("记录撤销失败 · {error:#}");
+        }
         self.after_change(Some(label), now);
     }
     pub(super) fn adjust_slider(
@@ -1551,11 +1785,13 @@ impl Settings {
         }
         let before = std::mem::replace(&mut self.undo_baseline, self.draft.clone());
         let label = format!("已更新 {key}");
-        self.history
-            .push(before, self.draft.clone(), label.clone(), None);
+        if let Err(error) = self.history.push(&before, &self.draft, label.clone(), None) {
+            self.error = format!("记录撤销失败 · {error:#}");
+        }
         self.after_change(Some(label), Instant::now());
     }
     fn after_change(&mut self, label: Option<String>, now: Instant) {
+        self.reset_idle();
         self.changes.take();
         self.error.clear();
         self.close_blocked = false;
@@ -1599,8 +1835,9 @@ impl Settings {
         }
         let label = label.into();
         let now = Instant::now();
-        self.history
-            .push(before, self.draft.clone(), label.clone(), None);
+        if let Err(error) = self.history.push(&before, &self.draft, label.clone(), None) {
+            self.error = format!("记录撤销失败 · {error:#}");
+        }
         self.undo_baseline = self.draft.clone();
         self.after_change(Some(label), now);
     }
@@ -1898,8 +2135,25 @@ impl Settings {
         }
     }
 
-    // 空闲时只做低频心跳；仅在防抖保存、Toast 淡出、下载进度或等待 Worker 响应时收紧到 70ms。
-    // Worker 每次回传事件都会通过 WakeSignal 立即唤醒主线程，无需固定轮询。
+    fn reset_idle(&mut self) {
+        self.idle_step = 0;
+        let next = Instant::now() + IDLE_BACKOFF[0];
+        if self.poll > next {
+            self.poll = next;
+        }
+    }
+
+    fn poll_interval(step: u8, backgrounded: bool) -> Duration {
+        if backgrounded {
+            IDLE_BACKGROUND_TICK
+        } else {
+            IDLE_BACKOFF[usize::from(step).min(IDLE_BACKOFF.len() - 1)]
+        }
+    }
+
+    // 空闲时按 1.5s→4s→8s 退避，窗口最小化或失焦进一步放宽到 15s；
+    // 仅在防抖保存、Toast 淡出、下载进度或等待 Worker 响应时收紧到 70ms。
+    // 交互与 Worker 回包都通过 WakeSignal 立即唤醒主线程，无需固定节拍轮询。
     fn wake_delay(&self) -> Duration {
         let now = Instant::now();
         let until_poll = self
@@ -1909,8 +2163,9 @@ impl Settings {
         let mut delay = if self.busy || self.saving.is_some() {
             IDLE_TICK
         } else {
-            IDLE_TICK.min(until_poll)
-        };
+            Self::poll_interval(self.idle_step, window_backgrounded())
+        }
+        .min(until_poll);
         let deadline = if self.active_slider.is_some() {
             self.preview_due.filter(|_| self.preview_pending == 0)
         } else {
@@ -2076,13 +2331,15 @@ impl Settings {
                     if pending.setup || pending.review {
                         self.busy = false;
                         self.reviewing = false;
-                        if let Some(origin) = self.review_origin.take() {
-                            self.history.push(
-                                *origin,
-                                *pending.submitted.clone(),
+                        if let Some(origin) = self.review_origin.take()
+                            && let Err(error) = self.history.push(
+                                &origin,
+                                &pending.submitted,
                                 "批量更改".into(),
                                 None,
-                            );
+                            )
+                        {
+                            self.error = format!("记录撤销失败 · {error:#}");
                         }
                     }
                     self.changes.take();
@@ -2201,13 +2458,22 @@ impl Settings {
             cx.notify();
         }
         if !self.busy && self.saving.is_none() && Instant::now() >= self.poll {
+            let backgrounded = window_backgrounded();
+            if self.was_backgrounded && !backgrounded {
+                self.idle_step = 0;
+            }
+            self.was_backgrounded = backgrounded;
             if self.draft.theme.appearance == config::ThemeAppearance::System
                 && crate::theme::system_is_dark() != cx.theme().is_dark()
             {
                 apply_theme(&self.draft.theme, cx);
                 cx.notify();
             }
-            self.poll = Instant::now() + Duration::from_secs(2);
+            let now = Instant::now();
+            self.poll = now + Self::poll_interval(self.idle_step, backgrounded);
+            if !backgrounded {
+                self.idle_step = self.idle_step.saturating_add(1).min(2);
+            }
             if self.view == search::ABOUT {
                 let refreshed = self.maintenance.refresh();
                 let available = update_release_available(&self.maintenance);
@@ -2232,9 +2498,9 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{
-        CloseIntent, Config, Event, History, Job, ModuleId, Status, StorageSwitchMode, check_core,
-        compatibility_error, describe_change, merge_draft, merge_switches, pending_write,
-        save_changes,
+        CloseIntent, Config, Event, History, Job, ModuleId, Settings, Status, StorageSwitchMode,
+        check_core, compatibility_error, describe_change, merge_draft, merge_switches,
+        pending_write, save_changes,
     };
     use std::time::{Duration, Instant};
 
@@ -2337,8 +2603,8 @@ mod tests {
         let mut third = second.clone();
         third.pointer.max_scale = 4.;
         let mut history = History::default();
-        history.push(first.clone(), second.clone(), "最大倍率".into(), None);
-        history.push(second.clone(), third.clone(), "最大倍率".into(), None);
+        history.push(&first, &second, "最大倍率".into(), None)?;
+        history.push(&second, &third, "最大倍率".into(), None)?;
         assert!(history.undo(&third)?.unwrap().0 == second);
         assert!(history.undo(&second)?.unwrap().0 == first);
         Ok(())
@@ -2352,8 +2618,8 @@ mod tests {
         let mut third = second.clone();
         third.pointer.max_scale = 4.;
         let mut history = History::default();
-        history.push(first, second.clone(), "最大倍率".into(), None);
-        history.push(second.clone(), third.clone(), "最大倍率".into(), None);
+        history.push(&first, &second, "最大倍率".into(), None)?;
+        history.push(&second, &third, "最大倍率".into(), None)?;
         assert!(history.undo(&third)?.unwrap().0 == second);
         history.switch_storage(StorageSwitchMode::MigrateExisting);
         assert!(history.can_undo());
@@ -2432,7 +2698,7 @@ mod tests {
         let mut after = before.clone();
         after.pet.scale_percent = 145;
         let mut history = History::default();
-        history.push(before.clone(), after.clone(), "桌宠大小".into(), None);
+        history.push(&before, &after, "桌宠大小".into(), None)?;
         let mut current = after;
         current.set_enabled(ModuleId::MouseGesture, true)?;
         let (undone, _) = history.undo(&current)?.unwrap();
@@ -2477,6 +2743,19 @@ mod tests {
         let mut appearance = themed.clone();
         appearance.theme.appearance = crate::config::ThemeAppearance::Dark;
         assert_eq!(describe_change(&themed, &appearance), "已切换为 深色");
+        let mut scenarised = appearance.clone();
+        if let Some(rule) = scenarised.app_profiles.values_mut().next() {
+            rule.scenario = Some("工作".into());
+        }
+        assert_eq!(
+            describe_change(&appearance, &scenarised),
+            "已切换到 工作场景"
+        );
+        let mut manual = scenarised.clone();
+        if let Some(rule) = manual.app_profiles.values_mut().next() {
+            rule.scenario = None;
+        }
+        assert_eq!(describe_change(&scenarised, &manual), "已切换为手动场景");
         let mut scaled = appearance.clone();
         scaled.pointer.max_scale = 3.0;
         assert_eq!(describe_change(&appearance, &scaled), "已更新 最大倍率");
@@ -2494,28 +2773,30 @@ mod tests {
         second.pointer.max_scale = 3.0;
         let mut third = second.clone();
         third.pointer.max_scale = 3.5;
-        history.push(
-            first.clone(),
-            second.clone(),
-            "已更新 最大倍率".into(),
-            Some(t0),
-        );
-        history.push(
-            second.clone(),
-            third.clone(),
-            "已更新 最大倍率".into(),
-            Some(t0 + Duration::from_millis(120)),
-        );
+        history
+            .push(&first, &second, "已更新 最大倍率".into(), Some(t0))
+            .unwrap();
+        history
+            .push(
+                &second,
+                &third,
+                "已更新 最大倍率".into(),
+                Some(t0 + Duration::from_millis(120)),
+            )
+            .unwrap();
         assert_eq!(history.undo.len(), 1);
-        assert!(history.undo[0].before == first);
-        assert!(history.undo[0].after == third);
+        let (entry_before, entry_after) = history.entry_configs(0).unwrap();
+        assert!(entry_before == first);
+        assert!(entry_after == third);
 
-        history.push(
-            third.clone(),
-            toggled.clone(),
-            "已开启 鼠标手势".into(),
-            Some(t0 + Duration::from_secs(1)),
-        );
+        history
+            .push(
+                &third,
+                &toggled,
+                "已开启 鼠标手势".into(),
+                Some(t0 + Duration::from_secs(1)),
+            )
+            .unwrap();
         assert_eq!(history.undo.len(), 2);
         let (undone, _) = history.undo(&toggled).unwrap().unwrap();
         assert!(undone == third);
@@ -2529,12 +2810,14 @@ mod tests {
         assert_eq!(history.redo.len(), 1);
 
         // 新改动会清空重做分支。
-        history.push(
-            first.clone(),
-            added.clone(),
-            "已移除 剪贴板历史".into(),
-            Some(t0 + Duration::from_secs(2)),
-        );
+        history
+            .push(
+                &first,
+                &added,
+                "已移除 剪贴板历史".into(),
+                Some(t0 + Duration::from_secs(2)),
+            )
+            .unwrap();
         assert!(history.redo.is_empty());
     }
 
@@ -2547,12 +2830,14 @@ mod tests {
         for i in 0..40 {
             let mut next = current.clone();
             next.pointer.max_scale = i as f32 + 1.0;
-            history.push(
-                current.clone(),
-                next.clone(),
-                format!("step {i}"),
-                Some(t0 + Duration::from_secs(i + 1)),
-            );
+            history
+                .push(
+                    &current,
+                    &next,
+                    format!("step {i}"),
+                    Some(t0 + Duration::from_secs(i + 1)),
+                )
+                .unwrap();
             current = next;
         }
         assert_eq!(history.undo.len(), 30);
@@ -2563,5 +2848,123 @@ mod tests {
         }
         assert!(history.undo(&current).unwrap().is_none());
         assert_eq!(history.redo.len(), 30);
+    }
+
+    #[test]
+    fn history_patches_stay_compact_and_round_trip_every_step() -> anyhow::Result<()> {
+        let base = Config::default();
+        let mut history = History::default();
+        let mut states = vec![base.clone()];
+        let mut current = base.clone();
+        for i in 0..30 {
+            let mut next = current.clone();
+            next.pointer.max_scale = 1.5 + i as f32 * 0.1;
+            if i % 7 == 0 {
+                next.theme.preset = if i % 14 == 0 {
+                    crate::config::ThemePreset::Tactile
+                } else {
+                    crate::config::ThemePreset::Fluent
+                };
+            }
+            history.push(
+                &current,
+                &next,
+                format!("step {i}"),
+                Some(Instant::now() + Duration::from_secs(i + 1)),
+            )?;
+            states.push(next.clone());
+            current = next;
+        }
+        assert_eq!(history.undo.len(), 30);
+        let check = |actual: &Config, expected: &Config, at: &str| {
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "{at}"
+            );
+        };
+        for (offset, (previous, state)) in states[..30].iter().zip(&states[1..=30]).enumerate() {
+            let i = offset + 1;
+            let (before, after) = history.entry_configs(i - 1)?;
+            check(&before, previous, "before");
+            check(&after, state, "after");
+        }
+        let mut restored = states[30].clone();
+        for i in (0..30).rev() {
+            let (next, _) = history.undo(&restored)?.unwrap();
+            check(&next, &states[i], "undo");
+            restored = next;
+        }
+        assert!(history.undo(&restored)?.is_none());
+        for state in &states[1..=30] {
+            let (next, _) = history.redo(&restored)?.unwrap();
+            check(&next, state, "redo");
+            restored = next;
+        }
+        let full_snapshot_bytes = serde_json::to_vec(&base)?.len() * 2 * 30;
+        let patch_bytes = history.estimated_bytes();
+        assert!(
+            patch_bytes * 10 < full_snapshot_bytes,
+            "补丁撤销栈 {patch_bytes} 字节，应远小于 60 份完整快照 {full_snapshot_bytes} 字节"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn history_patch_round_trips_added_and_removed_fields() -> anyhow::Result<()> {
+        let base = Config::default();
+        let mut mid = base.clone();
+        mid.theme.accent_color = Some(crate::config::AccentColor::Blue);
+        mid.pointer.excluded_apps.push("game.exe".into());
+        mid.set_enabled(ModuleId::LiveEcho, true)?;
+        let mut next = mid.clone();
+        next.theme.accent_color = None;
+        next.pointer.excluded_apps.clear();
+        next.set_installed(ModuleId::ClipboardTools, false)?;
+        let mut history = History::default();
+        history.push(&base, &mid, "一步".into(), None)?;
+        history.push(&mid, &next, "二步".into(), None)?;
+        let check = |actual: &Config, expected: &Config, at: &str| {
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "{at}"
+            );
+        };
+        let (before, after) = history.entry_configs(0)?;
+        check(&before, &base, "before 0");
+        check(&after, &mid, "after 0");
+        let (before, after) = history.entry_configs(1)?;
+        check(&before, &mid, "before 1");
+        check(&after, &next, "after 1");
+        let (first, _) = history.undo(&next)?.unwrap();
+        check(&first, &mid, "undo 1");
+        let (second, _) = history.undo(&first)?.unwrap();
+        check(&second, &base, "undo 2");
+        let (redone, _) = history.redo(&second)?.unwrap();
+        check(&redone, &mid, "redo");
+        Ok(())
+    }
+
+    #[test]
+    fn idle_backoff_grows_and_relaxes_in_background() {
+        assert_eq!(
+            Settings::poll_interval(0, false),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            Settings::poll_interval(1, false),
+            Duration::from_millis(4000)
+        );
+        assert_eq!(
+            Settings::poll_interval(2, false),
+            Duration::from_millis(8000)
+        );
+        assert_eq!(
+            Settings::poll_interval(9, false),
+            Duration::from_millis(8000)
+        );
+        assert!(Settings::poll_interval(0, true) >= Duration::from_secs(15));
+        assert!(Settings::poll_interval(2, true) > Settings::poll_interval(2, false));
     }
 }

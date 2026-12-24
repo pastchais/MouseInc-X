@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, Page, RadialItem, ThemePreset},
+    config::{Config, Page, RadialItem, ThemeAppearance, ThemePreset},
     modules::ModuleId,
 };
 pub const PAGES: [&str; 15] = [
@@ -213,9 +213,21 @@ pub enum Setting {
     PetBehaviors,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    ToggleModule(ModuleId),
+    CoreStart,
+    CorePause,
+    CoreResume,
+    Appearance(ThemeAppearance),
+    ThemePreset(ThemePreset),
+    Scenario(String),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     Setting(Setting),
+    Command(Command),
     Page(usize),
     Manage,
     Radial(Position),
@@ -241,6 +253,10 @@ impl Target {
             Self::Setting(Setting::Volume) => 5,
             Self::Setting(Setting::PetInstall) => 9,
             Self::Setting(_) => BONGOCAT,
+            Self::Command(Command::ToggleModule(id)) => module_target(*id).view(),
+            Self::Command(Command::CoreStart | Command::CorePause | Command::CoreResume) => 0,
+            Self::Command(Command::Appearance(_) | Command::ThemePreset(_)) => 6,
+            Self::Command(Command::Scenario(_)) => 3,
             Self::Manage => 0,
             Self::Radial(_) | Self::RadialOptions | Self::NewProfile => 1,
             Self::PointerAdvanced => 2,
@@ -270,8 +286,35 @@ impl Hit {
         match &self.target {
             Target::Page(view) => module_on_page(*view),
             Target::Enhancement { tab, .. } => enhancement_module(*tab),
+            Target::Command(Command::ToggleModule(id)) => Some(*id),
             _ => None,
         }
+    }
+}
+
+fn item_pinyin(label: &str) -> &'static str {
+    match label {
+        "系统截图" | "截图" => "xitong jietu jietu jt 截图",
+        "窗口置顶" | "置顶" => "chuangkou zhiding zhiding zt zd 置顶",
+        "录屏" | "屏幕录制" => "luping lp 录制",
+        _ => "",
+    }
+}
+
+fn module_pinyin(id: ModuleId) -> &'static str {
+    match id {
+        ModuleId::PointerLocator => "zhizhen dingwei zzdw zhizhen zz",
+        ModuleId::RadialMenu => "yuanpan caidan ypcd yuanpan yp",
+        ModuleId::MouseGesture => "shubiao shoushi sbss shoushi ss",
+        ModuleId::Hotkeys => "rejian kuaijiejian rj kjj",
+        ModuleId::WheelEdge => "bianyuan gunlun bygl lun gd gundong",
+        ModuleId::HotCorner => "chufajiao cfj jiao",
+        ModuleId::WindowEnhance => "chuangkou zengqiang ckzq chuangkou",
+        ModuleId::ClipboardTools => "jiantieban gongju jtb gj",
+        ModuleId::LiveEcho => "jianshu huixian jshx huixian",
+        ModuleId::BongoCat => "zhuochong zc zhuo chong",
+        ModuleId::SuperDrag => "tuozhuai tuozai zhancun tzzc",
+        ModuleId::SelectionBar => "huaci gongjulan hcgjl xuanzhong",
     }
 }
 
@@ -316,13 +359,18 @@ impl Index {
                         &format!("{trail} › {} › {}", p.name, item.label()),
                     );
                 }
-                self.add(title, Target::Radial(pos), "扇区");
+                self.add(
+                    title,
+                    Target::Radial(pos),
+                    &format!("扇区 {}", item_pinyin(item.label())),
+                );
             }
         }
     }
 
     pub fn new(cfg: &Config) -> Self {
         use self::Setting as Field;
+        use crate::search::Command as SearchCommand;
         use Target::*;
         let mut index = Self::default();
         let grouped = NAV_GROUPS
@@ -331,26 +379,36 @@ impl Index {
         for view in [0, 8, ABOUT].into_iter().chain(grouped) {
             if page_available(cfg, view, None) {
                 let aliases = match view {
-                    0 => "功能模块",
-                    1 => "RadialMenu",
+                    0 => "功能模块 mokuai zonglan mkzl zonglan",
+                    1 => "RadialMenu yuanpan caidan yp ypcd yuanpan cd 圆盘菜单",
                     ABOUT => {
-                        "关于 更新 软件更新 版本 优化线路 代理 回滚 回退 日志 诊断 诊断包 GitHub 发布记录"
+                        "关于 更新 软件更新 版本 优化线路 代理 回滚 回退 日志 诊断 诊断包 GitHub 发布记录 guanyu gy guan yu gengxin gx"
                     }
-                    2 => "PointerLocator 鼠标放大",
-                    4 => "MouseGesture 手势包 预设 相似轨迹 重复绑定 手势冲突",
-                    3 => "应用方案 复制 共享 自动场景 应用规则诊断 生效来源",
-                    6 => "外观与配置 保存前检查 冲突 场景 工作 游戏 录屏 模块导入导出 分享 强调色",
+                    2 => "PointerLocator 鼠标放大 zhizhen dingwei zzdw zhizhen zz 指针定位",
+                    4 => {
+                        "MouseGesture 手势包 预设 相似轨迹 重复绑定 手势冲突 shubiao shoushi sbss shoushi ss shoushi"
+                    }
+                    3 => {
+                        "应用方案 复制 共享 自动场景 应用规则诊断 生效来源 yingyong guize yy gz yingyong"
+                    }
+                    6 => {
+                        "外观与配置 保存前检查 冲突 场景 工作 游戏 录屏 模块导入导出 分享 强调色 waiguan peizhi wgpz waiguan zhuti wgzt zhuti luping lp"
+                    }
                     BONGOCAT => {
-                        "桌宠 Live2D 模型 键鼠 键盘 手柄 大小 位置 不透明度 帧率 置顶 鼠标穿透 跟随指针 镜像 空闲隐藏 全屏时隐藏桌宠"
+                        "桌宠 Live2D 模型 键鼠 键盘 手柄 大小 位置 不透明度 帧率 置顶 窗口置顶 鼠标穿透 跟随指针 镜像 空闲隐藏 全屏时隐藏桌宠 zhuochong zc zhuo chong zhiding zd"
                     }
-                    9 => "已安装",
-                    SUPER_DRAG => "拖拽暂存 超级拖拽 拖动 文字 链接 文件 搜索 多选 锁定",
-                    SELECTION_BAR => "选中 复制 搜索",
+                    9 => "已安装 kuozhan jicheng kzjc kuozhan 扩展",
+                    SUPER_DRAG => {
+                        "拖拽暂存 超级拖拽 拖动 文字 链接 文件 搜索 多选 锁定 tuozhuai tuozai zhancun tzzc tz"
+                    }
+                    SELECTION_BAR => "选中 复制 搜索 huaci gongjulan hcgjl hc 划词",
                     PRESENTATION => {
-                        "LiveEcho 演示快捷键 组合键 手势 鼠标 屏幕显示 键帽 试按 字体 颜色 停留时间"
+                        "LiveEcho 演示快捷键 组合键 手势 鼠标 屏幕显示 键帽 试按 字体 颜色 停留时间 jianshu huixian jshx huixian 回显"
                     }
-                    7 => "MCP 服务器 Skill 后台无打扰 后台窗口控制 复制 MCP JSON",
-                    8 => "试用 体验",
+                    7 => {
+                        "MCP 服务器 Skill 后台无打扰 后台窗口控制 复制 MCP JSON agent jieru jr 接入"
+                    }
+                    8 => "试用 体验 zhuomian lianxi zmlx 练习",
                     _ => "",
                 };
                 index.add(PAGES[view], Page(view), aliases);
@@ -359,44 +417,44 @@ impl Index {
         index.shortcuts = index.entries.len();
         if cfg.installed(ModuleId::WheelEdge) {
             index.add("音量反馈", Setting(Field::Volume),
-                "试听 音量调节提示音 音量提示音 音效 每格音量 步长 显示方式 系统原生 紧凑浮层 变化提示音 泡泡 清脆 系统默认 自定义提示音 WAV 静音时播放提示音 解除静音时提示 冷启动前导 声音 首声");
+                "试听 音量调节提示音 音量提示音 音效 每格音量 步长 显示方式 系统原生 紧凑浮层 变化提示音 泡泡 清脆 系统默认 自定义提示音 WAV 静音时播放提示音 解除静音时提示 冷启动前导 声音 首声 yinliang fankui yl ylfk");
         }
         if cfg.installed(ModuleId::BongoCat) {
             for (field, title, keywords) in [
                 (
                     Field::PetModels,
                     "桌宠模型",
-                    "添加模型 导入本地模型 重新定位 模型目录 Live2D model3 键鼠 键盘 手柄",
+                    "添加模型 导入本地模型 重新定位 模型目录 Live2D model3 键鼠 键盘 手柄 zhuochong moxing zcmx",
                 ),
                 (
                     Field::PetPresets,
                     "桌宠预设",
-                    "保存预设 切换预设 复制预设 重命名 场景",
+                    "保存预设 切换预设 复制预设 重命名 场景 zhuochong yushe zcys",
                 ),
                 (
                     Field::PetPlacement,
                     "桌宠位置",
-                    "显示器 自由位置 记住拖动位置 回到屏内 水平位置 垂直位置",
+                    "显示器 自由位置 记住拖动位置 回到屏内 水平位置 垂直位置 zhuochong weizhi zcwz",
                 ),
                 (
                     Field::PetDisplay,
                     "桌宠显示",
-                    "大小 缩放 不透明度 帧率上限 水平镜像",
+                    "大小 缩放 不透明度 帧率上限 水平镜像 zhuochong xianshi zcxs",
                 ),
                 (
                     Field::PetInput,
                     "桌宠互动",
-                    "跟随指针 反转水平跟随 反转垂直跟随 键盘响应 手柄响应 显示所有按键",
+                    "跟随指针 反转水平跟随 反转垂直跟随 键盘响应 手柄响应 显示所有按键 zhuochong hudong zchd",
                 ),
                 (
                     Field::PetWindow,
                     "桌宠窗口",
-                    "窗口置顶 鼠标穿透 临时交互键 悬停时隐藏 悬停延迟 空闲时隐藏 空闲时间 全屏时隐藏桌宠",
+                    "窗口置顶 鼠标穿透 临时交互键 悬停时隐藏 悬停延迟 空闲时隐藏 空闲时间 全屏时隐藏桌宠 zhuochong chuangkou zcck zhiding zd",
                 ),
                 (
                     Field::PetBehaviors,
                     "表情与动作",
-                    "随机表现 随机间隔 试播 表情 动作音效",
+                    "随机表现 随机间隔 试播 表情 动作音效 biaoqing dongzuo bqdz",
                 ),
             ] {
                 index.add(title, Setting(field), keywords);
@@ -405,40 +463,61 @@ impl Index {
             index.add(
                 "添加桌宠",
                 Setting(Field::PetInstall),
-                "BongoCat Live2D 桌宠",
+                "BongoCat Live2D 桌宠 zhuochong zc",
             );
         }
-        index.add("管理模块", Manage, "添加 移除 启用 停用");
+        index.add(
+            "管理模块",
+            Manage,
+            "添加 移除 启用 停用 托盘置顶 zhiding zd guanli mokuai glmk",
+        );
         index.add(
             "按应用设置开关",
             Page(3),
-            "分模块策略 强制开启 强制关闭 运行中选择",
+            "分模块策略 强制开启 强制关闭 运行中选择 anyingyong yingyong guize aykg",
         );
-        index.add("主题与外观", Page(6), "跟随系统 深色 浅色");
+        index.add("主题与外观", Page(6), "主题外观 waiguan zhuti ztwg zhuti");
         index.add(
             "备份与恢复",
             Page(6),
-            "自动备份与恢复 恢复默认 配置差异 导入 MouseInc 配置",
+            "自动备份与恢复 恢复默认 配置差异 导入 MouseInc 配置 beifen huifu bf",
         );
         index.add(
             "全屏自动暂停",
             Page(6),
-            "运行行为 全屏例外 全屏例外应用 退出全屏后自动恢复 全屏时隐藏桌宠",
+            "运行行为 全屏例外 全屏例外应用 退出全屏后自动恢复 全屏时隐藏桌宠 quanping zidong zanting qpzdzt luping lp",
         );
         index.add(
             "数据与存储",
             Page(6),
-            "更改位置 自定义目录 便携目录 默认目录 清理缓存 恢复默认位置 打开目录",
+            "更改位置 自定义目录 便携目录 默认目录 清理缓存 恢复默认位置 打开目录 shuju cunchu sjcc",
         );
-        index.add("JSON 预览", Json, "预览 JSON");
-        index.add("可用扩展", AvailableExtensions, "安装扩展");
-        index.add("自定义扩展", CustomExtensions, "动作扩展 添加扩展 删除扩展");
+        index.add("JSON 预览", Json, "预览 JSON json yulan");
+        index.add("可用扩展", AvailableExtensions, "安装扩展 kuozhan kz");
+        index.add(
+            "自定义扩展",
+            CustomExtensions,
+            "动作扩展 添加扩展 删除扩展 zidingyi kuozhan zdykz",
+        );
         for (preset, alias) in [
-            (ThemePreset::Graphite, "曜石青 石墨精密 graphite"),
-            (ThemePreset::Tactile, "素陶暖 工业机械 tactile"),
-            (ThemePreset::Fluent, "霜雾银 win11 清透 fluent"),
+            (
+                ThemePreset::Graphite,
+                "曜石青 石墨精密 graphite zhuti yushe ztys",
+            ),
+            (
+                ThemePreset::Tactile,
+                "素陶暖 工业机械 tactile zhuti yushe ztys",
+            ),
+            (
+                ThemePreset::Fluent,
+                "霜雾银 win11 清透 fluent zhuti yushe ztys",
+            ),
         ] {
-            index.add(format!("主题预设 › {}", preset.label()), Page(6), alias);
+            index.add(
+                format!("主题预设 › {}", preset.label()),
+                Target::Command(SearchCommand::ThemePreset(preset)),
+                alias,
+            );
         }
         for name in cfg.app_profiles.keys() {
             index.add(name.clone(), App(name.clone()), "应用进程");
@@ -447,41 +526,53 @@ impl Index {
             index.add(ext.name.clone(), Extension(i), "托盘");
         }
         if cfg.installed(ModuleId::PointerLocator) {
-            index.add("自动校准快甩", Page(2), "快速移动放大 波形 防误触");
-            index.add("灵敏度预设", Page(2), "沉稳防误触 均衡 高灵敏");
-            index.add("摇动定位与全屏暂停", Page(2), "来回摇动定位 全屏自动暂停");
+            index.add(
+                "自动校准快甩",
+                Page(2),
+                "快速移动放大 波形 防误触 zhizhen zzdw 指针",
+            );
+            index.add(
+                "灵敏度预设",
+                Page(2),
+                "沉稳防误触 均衡 高灵敏 lingmindu lmdys",
+            );
+            index.add(
+                "摇动定位与全屏暂停",
+                Page(2),
+                "来回摇动定位 全屏自动暂停 yaodong dingwei yd",
+            );
             index.add(
                 "定位效果与放大倍率",
                 Page(2),
-                "最大放大倍率 max_scale 视觉样式 光环",
+                "最大放大倍率 max_scale 视觉样式 光环 dingwei xiaoguo dwxg fangda",
             );
             index.add(
                 "快甩阈值与摇动幅度",
                 PointerAdvanced,
-                "快甩灵敏度 fast_move_ratio 折返",
+                "快甩灵敏度 fast_move_ratio 折返 kuaisi yuzhi ksyz",
             );
             index.add(
                 "高级时间参数",
                 PointerAdvanced,
-                "window_ms shake_window_ms grow_ms hold_ms shrink_ms 快甩判定窗口",
+                "window_ms shake_window_ms grow_ms hold_ms shrink_ms 快甩判定窗口 gaoji shijian gjks",
             );
-            index.add("排除应用", PointerAdvanced, "白名单");
+            index.add("排除应用", PointerAdvanced, "白名单 paichu yingyong pcyy");
         }
         if cfg.installed(ModuleId::MouseGesture) {
             index.add(
                 "手势试画与模板",
                 Template(None),
-                "手势模板 手绘试画 导出 GIF 动图 继承全局 覆写 冲突 Sign",
+                "手势模板 手绘试画 导出 GIF 动图 继承全局 覆写 冲突 Sign shoushi muban ss mb 试画",
             );
             index.add(
                 "手势触发键",
                 GestureTriggers,
-                "侧键 中键 修饰键 触发键与设置",
+                "侧键 中键 修饰键 触发键与设置 chufajian cfj",
             );
             index.add(
                 "识别与轨迹设置",
                 GestureAdvanced,
-                "识别与外观 高级 手势灵敏度 轨迹 排除应用",
+                "识别与外观 高级 手势灵敏度 轨迹 排除应用 shibie guiji sbgj",
             );
             for (i, template) in cfg.gesture.templates.iter().enumerate() {
                 index.add(
@@ -543,7 +634,7 @@ impl Index {
             index.add(
                 id.label(),
                 Enhancement { tab, item: 0 },
-                &format!("{id:?} {keywords}"),
+                &format!("{id:?} {keywords} {pinyin}", pinyin = module_pinyin(id)),
             );
         }
         if cfg.installed(ModuleId::Hotkeys) {
@@ -553,7 +644,7 @@ impl Index {
                 index.add(
                     format!("{} · {trigger}", rule.name),
                     Enhancement { tab: 0, item },
-                    "全局热键 快捷键",
+                    "全局热键 快捷键 rejian rj",
                 );
             }
         }
@@ -571,7 +662,7 @@ impl Index {
                 index.add(
                     format!("{} · {side}", binding.name),
                     Enhancement { tab: 1, item },
-                    "边缘滚轮",
+                    "边缘滚轮 bianyuan gunlun bygl",
                 );
             }
         }
@@ -589,7 +680,7 @@ impl Index {
                 index.add(
                     format!("{} · {side}", binding.name),
                     Enhancement { tab: 2, item },
-                    "触发角",
+                    "触发角 chufajiao cfj",
                 );
             }
         }
@@ -597,12 +688,12 @@ impl Index {
             index.add(
                 format!("呼出快捷键 · {}", cfg.radial.hotkey),
                 Page(1),
-                "呼出热键 hotkey",
+                "呼出热键 hotkey yuanpan yp",
             );
             index.add(
                 "圆盘与页面设置",
                 RadialOptions,
-                "选择方式与圆盘主题 智能选择 按住划选 点击选择 Auto Hold Tap",
+                "选择方式与圆盘主题 智能选择 按住划选 点击选择 Auto Hold Tap yuanpan zhuti ypzt",
             );
             index.add("新建应用盘", NewProfile, "Profile");
             index.sectors(&cfg.radial.pages, &Position::default(), "全局默认");
@@ -616,6 +707,77 @@ impl Index {
                     name,
                 );
             }
+        }
+        index.add(
+            "启动常驻核心",
+            Target::Command(SearchCommand::CoreStart),
+            "核心 常驻 启动 运行 启动核心 开启核心 qidong hexin qd",
+        );
+        index.add(
+            "暂停常驻核心",
+            Target::Command(SearchCommand::CorePause),
+            "核心 常驻 暂停 暂停核心 停止核心 zanting hexin zt",
+        );
+        index.add(
+            "恢复常驻核心",
+            Target::Command(SearchCommand::CoreResume),
+            "核心 常驻 恢复 恢复核心 继续核心 huifu hexin hf",
+        );
+        for (appearance, label, alias) in [
+            (
+                ThemeAppearance::Light,
+                "浅色",
+                "浅色 亮色 明亮 主题模式 颜色模式 qianse ls wg",
+            ),
+            (
+                ThemeAppearance::Dark,
+                "深色",
+                "深色 暗色 暗黑 主题模式 颜色模式 shense ss wg",
+            ),
+            (
+                ThemeAppearance::System,
+                "跟随系统",
+                "跟随系统 系统主题 自动 主题模式 颜色模式 gensui xitong gsxt wg",
+            ),
+        ] {
+            index.add(
+                format!("外观 › {label}"),
+                Target::Command(SearchCommand::Appearance(appearance)),
+                alias,
+            );
+        }
+        let scenarios = ["工作", "游戏", "录屏"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(cfg.scenarios.keys().cloned());
+        for name in scenarios {
+            let pinyin = match name.as_str() {
+                "工作" => "gongzuo gz",
+                "游戏" => "youxi yx",
+                "录屏" => "luping lp",
+                _ => "",
+            };
+            index.add(
+                format!("场景 › {name}"),
+                Target::Command(SearchCommand::Scenario(name.clone())),
+                &format!("切换场景 应用场景 场景模式 {name}场景 scenario changjing {pinyin}"),
+            );
+        }
+        for id in ModuleId::AVAILABLE {
+            if !cfg.installed(id) {
+                continue;
+            }
+            let enabled = cfg.modules.get(&id).copied().unwrap_or(false);
+            let title = format!("{} {}", if enabled { "关闭" } else { "开启" }, id.label());
+            index.add(
+                title,
+                Target::Command(SearchCommand::ToggleModule(id)),
+                &format!(
+                    "开关 切换 开启 关闭 启用 停用 模块 {label} {pinyin} {id:?}",
+                    label = id.label(),
+                    pinyin = module_pinyin(id),
+                ),
+            );
         }
         index
     }
@@ -724,6 +886,117 @@ fn uninstalled_features_leave_no_search_targets() {
     );
     cfg.set_installed(ModuleId::BongoCat, true).unwrap();
     assert_eq!(search(&cfg, "BongoCat")[0].target, Target::Page(BONGOCAT));
+}
+
+#[test]
+fn pinyin_aliases_and_action_commands_are_searchable() {
+    let mut cfg = Config::default();
+    cfg.set_installed(ModuleId::PointerLocator, true).unwrap();
+    cfg.set_installed(ModuleId::MouseGesture, true).unwrap();
+    cfg.set_installed(ModuleId::HotCorner, false).unwrap();
+    for (query, expected) in [
+        ("zhizhen", Target::Page(2)),
+        ("shubiao", Target::Page(4)),
+        ("yuanpan", Target::Page(1)),
+        ("quanping", Target::Page(6)),
+        ("waiguan", Target::Page(6)),
+        ("zhuochong", Target::Setting(Setting::PetInstall)),
+    ] {
+        assert_eq!(search(&cfg, query)[0].target, expected, "{query}");
+    }
+    for id in [
+        ModuleId::WheelEdge,
+        ModuleId::RadialMenu,
+        ModuleId::SuperDrag,
+        ModuleId::SelectionBar,
+    ] {
+        cfg.set_installed(id, true).unwrap();
+    }
+    for (query, expected) in [
+        ("yl", Target::Setting(Setting::Volume)),
+        ("yinliang", Target::Setting(Setting::Volume)),
+        ("ss", Target::Page(4)),
+        ("shoushi", Target::Page(4)),
+        ("yp", Target::Page(1)),
+        ("zc", Target::Setting(Setting::PetInstall)),
+        ("tz", Target::Page(SUPER_DRAG)),
+        ("tuozhuai", Target::Page(SUPER_DRAG)),
+        ("hc", Target::Page(SELECTION_BAR)),
+        ("huaci", Target::Page(SELECTION_BAR)),
+        ("gd", Target::Enhancement { tab: 1, item: 0 }),
+        ("gundong", Target::Enhancement { tab: 1, item: 0 }),
+        ("lp", Target::Command(Command::Scenario("录屏".into()))),
+        ("gx", Target::Page(ABOUT)),
+        ("gengxin", Target::Page(ABOUT)),
+    ] {
+        assert!(
+            search(&cfg, query).iter().any(|hit| hit.target == expected),
+            "{query}"
+        );
+    }
+    for query in ["jt", "jietu", "zt", "zhiding"] {
+        assert!(
+            search(&cfg, query)
+                .iter()
+                .any(|hit| matches!(hit.target, Target::Radial(_))),
+            "{query}"
+        );
+    }
+    for (query, expected) in [
+        (
+            "深色",
+            Target::Command(Command::Appearance(ThemeAppearance::Dark)),
+        ),
+        (
+            "浅色",
+            Target::Command(Command::Appearance(ThemeAppearance::Light)),
+        ),
+        (
+            "跟随系统",
+            Target::Command(Command::Appearance(ThemeAppearance::System)),
+        ),
+        (
+            "工作场景",
+            Target::Command(Command::Scenario("工作".into())),
+        ),
+        ("gongzuo", Target::Command(Command::Scenario("工作".into()))),
+        ("luping", Target::Command(Command::Scenario("录屏".into()))),
+        ("启动常驻核心", Target::Command(Command::CoreStart)),
+        ("暂停常驻核心", Target::Command(Command::CorePause)),
+        ("恢复常驻核心", Target::Command(Command::CoreResume)),
+        ("启动核心", Target::Command(Command::CoreStart)),
+        (
+            "开启 指针定位",
+            Target::Command(Command::ToggleModule(ModuleId::PointerLocator)),
+        ),
+        (
+            "关闭 指针定位",
+            Target::Command(Command::ToggleModule(ModuleId::PointerLocator)),
+        ),
+        (
+            "zzdw",
+            Target::Command(Command::ToggleModule(ModuleId::PointerLocator)),
+        ),
+        (
+            "石墨",
+            Target::Command(Command::ThemePreset(ThemePreset::Graphite)),
+        ),
+    ] {
+        assert!(
+            search(&cfg, query).iter().any(|hit| hit.target == expected),
+            "{query}"
+        );
+    }
+    assert!(!Index::new(&cfg).entries.iter().any(|hit| matches!(
+        hit.target,
+        Target::Command(Command::ToggleModule(id)) if id == ModuleId::HotCorner
+    )));
+    assert!(search(&cfg, "触发角").is_empty());
+    let hit = search(&cfg, "启用 鼠标手势").remove(0);
+    assert_eq!(
+        hit.target,
+        Target::Command(Command::ToggleModule(ModuleId::MouseGesture))
+    );
 }
 
 #[test]

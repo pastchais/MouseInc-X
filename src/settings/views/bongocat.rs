@@ -72,12 +72,15 @@ fn setting_switch(
     checked: bool,
     edit: fn(&mut config::PetConfig, bool),
 ) -> Div {
-    settings_row(cx).border_t_1().child(label).child(
-        toggle(cx, label, checked, move |settings, enabled| {
+    settings_row(cx).border_t_1().child(label).child(toggle(
+        cx,
+        label,
+        label,
+        checked,
+        move |settings, enabled| {
             edit(&mut settings.draft.pet, enabled);
-        })
-        .accessibility_label(label),
-    )
+        },
+    ))
 }
 
 #[derive(Default)]
@@ -445,6 +448,7 @@ impl Settings {
                     toggle(
                         cx,
                         "pet-fullscreen",
+                        "全屏时隐藏桌宠",
                         fullscreen.hide_bongocat,
                         |settings, on| settings.draft.fullscreen_pause.hide_bongocat = on,
                     )

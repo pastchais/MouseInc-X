@@ -6,24 +6,24 @@ fn detail(cfg: &Config, id: ModuleId) -> String {
         ModuleId::PointerLocator => {
             let pointer = &cfg.pointer;
             match (pointer.fast_move_enabled, pointer.shake_enabled) {
-                (true, true) => "快甩或摇动".into(),
-                (true, false) => format!("快甩 {:.0}% 屏宽", pointer.fast_move_ratio * 100.),
-                (false, true) => "来回摇动".into(),
-                _ => "未配置触发方式".into(),
+                (true, true) => "快甩+摇动".into(),
+                (true, false) => format!("快甩 {:.0}%", pointer.fast_move_ratio * 100.),
+                (false, true) => "摇动".into(),
+                _ => "未启用".into(),
             }
         }
         ModuleId::RadialMenu => cfg.radial.hotkey.clone(),
         ModuleId::MouseGesture => gesture::trigger_label(&cfg.gesture),
-        ModuleId::Hotkeys => format!("{} 条快捷键", cfg.hotkeys.rules.len()),
+        ModuleId::Hotkeys => format!("{} 条", cfg.hotkeys.rules.len()),
         ModuleId::WheelEdge => {
             let edges = &cfg.wheel_edge;
             let count = [&edges.left, &edges.right, &edges.top, &edges.bottom]
                 .into_iter()
                 .filter(|edge| edge.valid)
                 .count();
-            format!("{count} 个边缘")
+            format!("{count} 边缘")
         }
-        ModuleId::HotCorner => format!("停留 {} 毫秒", cfg.hot_corner.dwell_ms),
+        ModuleId::HotCorner => format!("{} ms", cfg.hot_corner.dwell_ms),
         ModuleId::WindowEnhance => {
             let options = &cfg.window_enhance;
             let count = [
@@ -36,18 +36,25 @@ fn detail(cfg: &Config, id: ModuleId) -> String {
             .into_iter()
             .filter(|enabled| *enabled)
             .count();
-            format!("{count} 项已启用")
+            format!("{count} 项")
         }
-        ModuleId::ClipboardTools => format!("最近 {} 条", cfg.clipboard.max_items),
+        ModuleId::ClipboardTools => format!("{} 条", cfg.clipboard.max_items),
         ModuleId::BongoCat => cfg.pet.model.label().into(),
-        ModuleId::LiveEcho => format!("停留 {} 毫秒", cfg.live_echo.hold_ms),
+        ModuleId::LiveEcho => format!("{} ms", cfg.live_echo.hold_ms),
         ModuleId::SuperDrag => match cfg.drag_tools.edge {
-            crate::drag_tools::Edge::Left => "左侧停靠".into(),
-            crate::drag_tools::Edge::Right => "右侧停靠".into(),
+            crate::drag_tools::Edge::Left => "左侧".into(),
+            crate::drag_tools::Edge::Right => "右侧".into(),
         },
         ModuleId::SelectionBar if cfg.drag_tools.local_only => "仅复制".into(),
-        ModuleId::SelectionBar => "复制与搜索".into(),
+        ModuleId::SelectionBar => "复制+搜索".into(),
     }
+}
+
+fn app_module_profile(cfg: &Config, id: ModuleId) -> Option<String> {
+    cfg.app_profiles
+        .iter()
+        .find(|(_, policy)| policy.modules.get(&id) == Some(&true))
+        .map(|(name, _)| name.clone())
 }
 
 fn module_enabled(cfg: &Config, id: ModuleId) -> bool {
@@ -143,6 +150,46 @@ impl Settings {
         module_exception(&self.draft, &self.status, self.busy, id)
     }
 
+    fn fix_exception(
+        &mut self,
+        id: ModuleId,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match label {
+            "仅按应用" => {
+                if let Some(name) = app_module_profile(&self.draft, id) {
+                    self.app = name;
+                }
+                self.jump(search::Target::Page(3), window, cx);
+            }
+            "核心不匹配" | "核心需更新" => {
+                self.jump(search::Target::Page(search::ABOUT), window, cx);
+            }
+            _ => self.jump(search::module_target(id), window, cx),
+        }
+    }
+
+    fn exception_badge(
+        &self,
+        id: ModuleId,
+        label: &'static str,
+        issue: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let badge = status_badge(label, issue, cx).id(SharedString::from(format!("badge-{id:?}")));
+        if !issue && label != "仅按应用" {
+            return badge;
+        }
+        badge
+            .cursor_pointer()
+            .aria_label(format!("{label} {}", id.label()))
+            .on_click(cx.listener(move |settings, _, window, cx| {
+                settings.fix_exception(id, label, window, cx)
+            }))
+    }
+
     pub fn overview_count(&self) -> String {
         let installed = ModuleId::AVAILABLE
             .into_iter()
@@ -177,7 +224,23 @@ impl Settings {
             },
         );
         if !self.status.online && self.status.compatibility_error.is_none() {
-            body = body.child(note("常驻核心未启动，设置仅保存在本机", cx));
+            body = body.child(
+                card(cx).child(
+                    row()
+                        .justify_between()
+                        .child(status_badge("常驻核心未启动", false, cx))
+                        .child(button(
+                            cx,
+                            "overview-start-core",
+                            "启动核心",
+                            |settings| {
+                                settings.start_core()?;
+                                settings.toast("正在启动常驻核心");
+                                Ok(())
+                            },
+                        )),
+                ),
+            );
         }
         if self.show_setup_completion && !self.managing {
             let mut completion = card(cx).child(heading("起始配置已保存"));
@@ -308,8 +371,11 @@ impl Settings {
             .count();
         let problem = modules
             .iter()
-            .filter_map(|&id| self.module_exception(id))
-            .find(|(_, issue)| *issue);
+            .filter_map(|&id| {
+                self.module_exception(id)
+                    .map(|(label, issue)| (id, label, issue))
+            })
+            .find(|(_, _, issue)| *issue);
         let hover = cx.theme().primary;
         settings_row(cx)
             .when(divider, |line| line.border_t_1())
@@ -331,8 +397,8 @@ impl Settings {
                     .child(PAGES[5])
                     .child(div().flex_1())
                     .child(note(format!("{enabled} 项已启用"), cx))
-                    .when_some(problem, |line, (label, issue)| {
-                        line.child(status_badge(label, issue, cx))
+                    .when_some(problem, |line, (id, label, issue)| {
+                        line.child(self.exception_badge(id, label, issue, cx))
                     })
                     .on_click(cx.listener(|settings, _, window, cx| {
                         settings.jump(search::Target::Page(5), window, cx)
@@ -369,7 +435,7 @@ impl Settings {
                 .child(div().flex_shrink_0().child(id.label()))
                 .child(div().flex_1())
                 .when(!removing && present, |name| {
-                    name.child(note(detail(&self.draft, id), cx).min_w_0().truncate())
+                    name.child(kbd(detail(&self.draft, id), cx).flex_shrink_0())
                 });
             let mut line = settings_row(cx)
                 .gap_4()
@@ -380,6 +446,7 @@ impl Settings {
                 let hover = cx.theme().primary;
                 line = line.child(
                     name.id(SharedString::from(format!("open-{id:?}")))
+                        .aria_label(format!("打开 {} 设置", id.label()))
                         .h(px(36.))
                         .cursor_pointer()
                         .hover(move |style| style.text_color(hover))
@@ -390,17 +457,22 @@ impl Settings {
             }
             if removing {
                 line = line
-                    .child(note("确认移除？参数会保留", cx))
-                    .child(button(cx, "cancel-remove", "取消", |settings| {
-                        settings.removing = None;
-                        Ok(())
-                    }))
-                    .child(danger_btn(
-                        cx,
-                        "remove-confirm",
-                        "确认移除",
-                        move |settings| settings.set_module_installed(id, false),
-                    ));
+                    .child(
+                        button(cx, format!("cancel-remove-{id:?}"), "取消", |settings| {
+                            settings.removing = None;
+                            Ok(())
+                        })
+                        .accessibility_label(format!("取消移除 {}", id.label())),
+                    )
+                    .child(
+                        danger_btn(
+                            cx,
+                            format!("remove-confirm-{id:?}"),
+                            "确认移除",
+                            move |settings| settings.set_module_installed(id, false),
+                        )
+                        .aria_label(format!("确认移除 {}", id.label())),
+                    );
             } else if !present {
                 line = line.child(
                     button(cx, format!("install-{id:?}"), "添加", move |settings| {
@@ -414,7 +486,7 @@ impl Settings {
                         && self.status.pause_label() != Some(label)
                         && self.status.compatibility_error.is_none()
                     {
-                        line = line.child(status_badge(label, issue, cx));
+                        line = line.child(self.exception_badge(id, label, issue, cx));
                     }
                     let mut open = Button::new(SharedString::from(format!("edit-{id:?}")))
                         .compact()
@@ -676,6 +748,21 @@ mod tests {
             module_exception(&cfg, &runtime, false, ModuleId::Hotkeys),
             Some(("热键冲突", true))
         );
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn app_only_badge_resolves_the_profile_that_enables_the_module() -> anyhow::Result<()> {
+        let mut cfg = Config::default();
+        let id = ModuleId::ClipboardTools;
+        cfg.set_enabled(id, false)?;
+        assert_eq!(app_module_profile(&cfg, id), None);
+        cfg.app_profiles
+            .entry("editor.exe".into())
+            .or_default()
+            .modules
+            .insert(id, true);
+        assert_eq!(app_module_profile(&cfg, id).as_deref(), Some("editor.exe"));
         Ok(())
     }
 

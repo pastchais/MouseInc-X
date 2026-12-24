@@ -259,6 +259,7 @@ impl Settings {
                     .child(row().justify_between().child("已开切窗").child(toggle(
                         cx,
                         "已开切窗",
+                        "已开切窗",
                         switch_if_running,
                         |s, on| {
                             if let Action::LaunchOrSwitch {
@@ -309,6 +310,7 @@ impl Settings {
                         .child(row().justify_between().child("再按最小化").child(toggle(
                             cx,
                             "再按最小化",
+                            "再按最小化",
                             toggle_minimize,
                             |s, on| {
                                 if let Action::LaunchOrSwitch {
@@ -321,6 +323,7 @@ impl Settings {
                         )))
                         .child(row().justify_between().child("管理员运行").child(toggle(
                             cx,
+                            "管理员运行",
                             "管理员运行",
                             admin,
                             |s, on| {
@@ -449,6 +452,7 @@ impl Settings {
                     .child(row().justify_between().child("静默运行").child(toggle(
                         cx,
                         "hidden",
+                        "静默运行",
                         hidden,
                         |s, v| {
                             if let Action::RunCommand { hidden, .. } = s.action_mut() {
@@ -584,13 +588,15 @@ impl Settings {
                         },
                     ));
                     if steps.len() > 1 {
-                        line =
-                            line.child(danger_btn(cx, format!("remove-{i}"), "删除", move |s| {
+                        line = line.child(
+                            danger_btn(cx, format!("remove-{i}"), "删除", move |s| {
                                 if let Action::Sequence { steps } = s.action_mut() {
                                     steps.remove(i);
                                 }
                                 Ok(())
-                            }))
+                            })
+                            .aria_label(format!("删除步骤 {}", i + 1)),
+                        )
                     }
                     body = body.child(line);
                 }

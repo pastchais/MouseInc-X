@@ -146,12 +146,12 @@ impl Settings {
                     if on { "停用整包" } else { "启用整包" },
                     move |s| s.manage_pack(pack, Some(!on)),
                 ))
-                .child(danger_btn(
-                    cx,
-                    format!("pack-remove-{i}"),
-                    "移除",
-                    move |s| s.manage_pack(pack, None),
-                ));
+                .child(
+                    danger_btn(cx, format!("pack-remove-{i}"), "移除", move |s| {
+                        s.manage_pack(pack, None)
+                    })
+                    .aria_label(format!("移除方案 {}", pack.label())),
+                );
             let mut details = col().gap_1();
             for entry in rules {
                 details = details.child(

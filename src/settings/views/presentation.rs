@@ -704,11 +704,9 @@ impl Settings {
         on: bool,
         edit: impl Fn(&mut Self, bool) + 'static,
     ) -> Div {
-        settings_row(cx).child(label).child(
-            toggle(cx, id, on, edit)
-                .accessibility_label(label)
-                .disabled(self.busy),
-        )
+        settings_row(cx)
+            .child(label)
+            .child(toggle(cx, id, label, on, edit).disabled(self.busy))
     }
 }
 

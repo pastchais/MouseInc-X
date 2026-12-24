@@ -11,6 +11,7 @@ impl Settings {
             .child(settings_row(cx).child("MCP 服务器").child(toggle(
                 cx,
                 "agent-mcp",
+                "MCP 服务器",
                 ag.mcp_enabled,
                 |s, on| {
                     s.draft.agent.mcp_enabled = on;
@@ -20,17 +21,27 @@ impl Settings {
                 settings_row(cx)
                     .border_t_1()
                     .child("后台调整窗口位置、大小、置顶与透明度")
-                    .child(toggle(cx, "agent-win", ag.allow_window_control, |s, on| {
-                        s.draft.agent.allow_window_control = on
-                    })),
+                    .child(toggle(
+                        cx,
+                        "agent-win",
+                        "允许窗口控制",
+                        ag.allow_window_control,
+                        |s, on| s.draft.agent.allow_window_control = on,
+                    )),
             )
             .child(
                 settings_row(cx)
                     .border_t_1()
                     .child("后台静默启动程序与命令")
-                    .child(toggle(cx, "agent-launch", ag.allow_app_launch, |s, on| {
-                        s.draft.agent.allow_app_launch = on;
-                    })),
+                    .child(toggle(
+                        cx,
+                        "agent-launch",
+                        "允许启动应用",
+                        ag.allow_app_launch,
+                        |s, on| {
+                            s.draft.agent.allow_app_launch = on;
+                        },
+                    )),
             );
 
         let setup_card = col()

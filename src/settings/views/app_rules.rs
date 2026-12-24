@@ -713,18 +713,21 @@ impl Settings {
                     }))
                 },
             )
-            .child(danger_btn(cx, "delete-rule", "删除规则", |settings| {
-                settings.draft.app_profiles.remove(&settings.app);
-                settings.app = settings
-                    .draft
-                    .app_profiles
-                    .keys()
-                    .next()
-                    .cloned()
-                    .unwrap_or_default();
-                settings.clear_controls();
-                Ok(())
-            }));
+            .child(
+                danger_btn(cx, "delete-rule", "删除规则", |settings| {
+                    settings.draft.app_profiles.remove(&settings.app);
+                    settings.app = settings
+                        .draft
+                        .app_profiles
+                        .keys()
+                        .next()
+                        .cloned()
+                        .unwrap_or_default();
+                    settings.clear_controls();
+                    Ok(())
+                })
+                .aria_label(format!("删除应用规则 {}", self.app)),
+            );
         let scenarios = self.draft.scenario_names();
         let selected = scenarios
             .iter()

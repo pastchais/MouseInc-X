@@ -50,17 +50,6 @@ impl Frames {
     }
 }
 impl Clip {
-    fn live(source: &Source) -> Result<Self> {
-        let mut frames = Frames::default();
-        gif_export::render_frames(
-            &source.points,
-            &source.sign,
-            Some(&source.label),
-            &BrandPalette::resolve(&source.theme),
-            |pix, delay| frames.push(pix.take(), delay),
-        )?;
-        frames.finish(None)
-    }
     fn read(path: &FilePath) -> Result<Self> {
         let data = std::fs::read(path).with_context(|| format!("读取 {}", path.display()))?;
         let mut options = gif::DecodeOptions::new();
@@ -96,7 +85,6 @@ pub struct Player {
     source: Option<Source>,
     clip: Option<Clip>,
     error: Option<String>,
-    loading: Option<Task<()>>,
     ticker: Option<Task<()>>,
     speed: f64,
     elapsed_ms: f64,
@@ -110,7 +98,6 @@ impl Player {
             source: None,
             clip: None,
             error: None,
-            loading: None,
             ticker: None,
             speed: 1.,
             elapsed_ms: 0.,
@@ -120,7 +107,6 @@ impl Player {
     }
     fn reset(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         self.ticker = None;
-        self.loading = None;
         self.error = None;
         if let Some(old) = self.clip.take() {
             cx.drop_image(old.image, Some(win));
@@ -128,37 +114,19 @@ impl Player {
         self.index = 0;
         self.elapsed_ms = 0.;
     }
+    // 预览阶段只记录来源并交给纯矢量动画绘制；GIF 位图仅用于播放导出的文件。
     pub fn select(&mut self, source: Option<Source>, win: &mut Window, cx: &mut Context<Self>) {
         if self.source == source {
             return;
         }
         self.reset(win, cx);
-        self.source = source.clone();
-        cx.notify();
-        let Some(source) = source else { return };
-        if source.points.len() < 2 {
+        if let Some(source) = &source
+            && source.points.len() < 2
+        {
             self.error = Some(format!("{} 没有可播放的轨迹", source.sign));
-            return;
         }
-        self.loading = Some(cx.spawn(async move |this, cx| {
-            // Coalesce rapid pointer crossings before rasterizing a complete clip.
-            cx.background_executor()
-                .timer(Duration::from_millis(32))
-                .await;
-            let result = cx
-                .background_spawn(async move { Clip::live(&source) })
-                .await;
-            let _ = this.update(cx, |player, cx| {
-                match result {
-                    Ok(clip) => {
-                        player.clip = Some(clip);
-                        player.play(cx);
-                    }
-                    Err(e) => player.error = Some(format!("预览失败 · {e:#}")),
-                }
-                cx.notify();
-            });
-        }));
+        self.source = source;
+        cx.notify();
     }
     fn advance(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
         let clip = self.clip.as_ref()?;
@@ -193,20 +161,32 @@ impl Render for Player {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = col().gap_2();
         let Some(clip) = &self.clip else {
-            return panel
-                .h(px(218.))
-                .items_center()
-                .justify_center()
-                .child(note(
-                    self.error.clone().unwrap_or_else(|| {
-                        if self.source.is_some() {
-                            "正在绘制…".into()
-                        } else {
-                            "未选择手势".into()
-                        }
-                    }),
+            let Some(source) = self
+                .source
+                .as_ref()
+                .filter(|source| source.points.len() >= 2 && self.error.is_none())
+            else {
+                return panel
+                    .h(px(218.))
+                    .items_center()
+                    .justify_center()
+                    .child(note(
+                        self.error.clone().unwrap_or_else(|| "未选择手势".into()),
+                        cx,
+                    ));
+            };
+            let stage = gesture_canvas::preview_surface(cx)
+                .size(px(208.))
+                .rounded_md()
+                .overflow_hidden()
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(gesture_canvas::trace_preview_animated(
+                    &source.points,
+                    false,
                     cx,
                 ));
+            return panel.child(div().flex().justify_center().child(stage));
         };
         let index = self.index;
         let image = clip.image.clone();
