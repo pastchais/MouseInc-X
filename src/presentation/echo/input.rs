@@ -116,6 +116,13 @@ thread_local! {
 }
 
 impl State {
+    fn sync_mouse_hook(&self) {
+        crate::mouse_hook::set_active(
+            crate::mouse_hook::ECHO_MOUSE,
+            self.mouse_enabled && self.mouse.is_some_and(|mouse| mouse.released.is_none()),
+        );
+    }
+
     fn wake(&mut self) {
         if !self.pending && !self.owner.is_invalid() {
             self.pending =
@@ -131,6 +138,7 @@ impl State {
     fn dismiss(&mut self) {
         self.keys.current = None;
         self.mouse = None;
+        self.sync_mouse_hook();
     }
 
     fn invalidate(&mut self) {
@@ -319,6 +327,7 @@ pub(super) fn observe_mouse(msg: u32, info: &MSLLHOOKSTRUCT) {
         if changed {
             state.wake();
         }
+        state.sync_mouse_hook();
     });
 }
 
@@ -330,6 +339,7 @@ pub(super) fn dismiss_mouse() {
         if state.mouse.take().is_some() {
             state.wake();
         }
+        state.sync_mouse_hook();
     });
 }
 
@@ -360,6 +370,7 @@ pub(super) fn right_click(point: POINT, time: u32) {
             state.button(1, true, point, time, now);
             state.button(1, false, point, time, now);
             state.wake();
+            state.sync_mouse_hook();
         }
     });
 }
@@ -462,6 +473,10 @@ impl Input {
             state.allowed = allowed;
             state.filter = filter;
             state.mouse_enabled = mouse;
+            if !mouse {
+                state.mouse = None;
+            }
+            state.sync_mouse_hook();
         });
         match (needs_keyboard, self.keyboard) {
             (true, None) => {
@@ -508,6 +523,7 @@ impl Input {
 
     pub fn stop(&mut self) -> Result<()> {
         STATE.with(|state| *state.borrow_mut() = State::default());
+        crate::mouse_hook::set_active(crate::mouse_hook::ECHO_MOUSE, false);
         self.visibility = None;
         if let Some(hook) = self.keyboard {
             unsafe { UnhookWindowsHookEx(hook) }.context("释放键鼠回显的键盘监听失败")?;

@@ -330,7 +330,7 @@ pub fn run() -> Result<()> {
         bottom: 2160,
     };
     let mut spotlight = None;
-    let spotlight_start = std::time::Instant::now();
+    let spotlight_first_start = std::time::Instant::now();
     crate::pointer::overlay::draw_buffered(
         &spotlight_window,
         &image,
@@ -347,7 +347,45 @@ pub fn run() -> Result<()> {
         monitor_4k,
         &mut spotlight,
     )?;
-    let spotlight_ms = spotlight_start.elapsed().as_secs_f64() * 1000.0;
+    let spotlight_first_ms = spotlight_first_start.elapsed().as_secs_f64() * 1000.0;
+    let first_buffer = spotlight.as_ref().context("聚光灯首帧缓冲为空")?;
+    let spotlight_inner = crate::pointer::overlay::spotlight_radius(1.0) * 2.0;
+    ensure!(
+        first_buffer.alpha_at(1920 + (spotlight_inner * 0.75) as u32, 1080) == Some(0),
+        "聚光灯首帧中心透明区出现暗环"
+    );
+    let spotlight_hot_start = std::time::Instant::now();
+    crate::pointer::overlay::draw_buffered(
+        &spotlight_window,
+        &image,
+        windows::Win32::Foundation::POINT { x: 2520, y: 1080 },
+        1.0,
+        192,
+        crate::config::Style::Spotlight,
+        [24, 184, 155, 255],
+        crate::pointer::detector::PointerEffect {
+            scale: 1.0,
+            fade: 1.0,
+            ripple: 0.0,
+        },
+        monitor_4k,
+        &mut spotlight,
+    )?;
+    let spotlight_hot_ms = spotlight_hot_start.elapsed().as_secs_f64() * 1000.0;
+    let hot_buffer = spotlight.as_ref().context("聚光灯热帧缓冲为空")?;
+    ensure!(
+        hot_buffer.alpha_at(1920 + 200, 1080) == Some(208),
+        "聚光灯热帧未恢复上一帧脏矩形"
+    );
+    let mut previous_alpha = 0;
+    for offset in (spotlight_inner as u32 + 8..=(spotlight_inner * 1.9) as u32).step_by(8) {
+        let alpha = hot_buffer
+            .alpha_at(2520 + offset, 1080)
+            .context("聚光灯过渡环像素越界")?;
+        ensure!(alpha >= previous_alpha, "聚光灯过渡环出现二次叠暗");
+        ensure!(alpha <= 208, "聚光灯像素 Alpha 超过 dim(208)");
+        previous_alpha = alpha;
+    }
     spotlight_window.hide();
     ensure!(
         spotlight_window.allocated_bytes() == 0,
@@ -355,8 +393,8 @@ pub fn run() -> Result<()> {
     );
     drop(spotlight);
     println!(
-        "[OK] 4K spotlight frame {:.3} ms, DIB released",
-        spotlight_ms
+        "[OK] 4K spotlight first {:.3} ms, hot {:.3} ms, no dark ring, DIB released",
+        spotlight_first_ms, spotlight_hot_ms
     );
 
     // 手势轨迹 + HUD 120 帧真实分层窗口渲染耗时与 GDI 零泄漏校验

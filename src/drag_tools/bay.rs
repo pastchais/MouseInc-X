@@ -1867,9 +1867,8 @@ impl Bay {
         let full_h = (content_h + 2.0 * margin).round().max(1.0) as u32;
         let mut pix = Pixmap::new(full_w, full_h).context("预览窗口尺寸无效")?;
         let palette_paint = |color: u32| ink(color);
-        if let Some(shadow) =
-            rounded_rect(margin, margin + 3.0 * unit, card_w, content_h, 12.0 * unit)
-        {
+        let radius = palette.overlay_radius * unit;
+        if let Some(shadow) = rounded_rect(margin, margin + 3.0 * unit, card_w, content_h, radius) {
             let mut paint = Paint {
                 anti_alias: true,
                 ..Default::default()
@@ -1883,14 +1882,14 @@ impl Bay {
                 None,
             );
         }
-        let Some(body) = rounded_rect(margin, margin, card_w, content_h, 12.0 * unit) else {
+        let Some(body) = rounded_rect(margin, margin, card_w, content_h, radius) else {
             return Ok(());
         };
         let mut paint = Paint {
             anti_alias: true,
             ..Default::default()
         };
-        paint.set_color(ink(palette.popover));
+        paint.set_color(ink(palette.surface_2));
         pix.fill_path(
             &body,
             &paint,
@@ -1909,6 +1908,20 @@ impl Bay {
             Transform::identity(),
             None,
         );
+        let [r, g, b, a] = palette.card_highlight;
+        if a > 0 {
+            paint.set_color_rgba8(r, g, b, a);
+            pix.stroke_path(
+                &body,
+                &paint,
+                &Stroke {
+                    width: 0.8 * unit,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
         let mut y = margin + pad;
         let left = margin + pad;
         let line_h = |px: f32| px * 1.5;
@@ -2123,7 +2136,11 @@ impl Bay {
         let pw = (layout.panel.right - layout.panel.left) as f32;
         let ph = (layout.panel.bottom - layout.panel.top) as f32;
         let collapsed = layout.mode == Mode::Collapsed;
-        let radius = if collapsed { pw / 2.0 } else { 12.0 * unit };
+        let radius = if collapsed {
+            pw / 2.0
+        } else {
+            (palette.overlay_radius * unit).min(pw / 2.0).min(ph / 2.0)
+        };
         let mut paint = Paint {
             anti_alias: true,
             ..Default::default()
@@ -2145,7 +2162,7 @@ impl Bay {
         let Some(body) = rounded_rect(ox, oy, pw, ph, radius) else {
             return Ok(pix);
         };
-        paint.set_color(ink(palette.popover));
+        paint.set_color(ink(palette.surface_2));
         pix.fill_path(
             &body,
             &paint,
@@ -2164,6 +2181,20 @@ impl Bay {
             Transform::identity(),
             None,
         );
+        let [r, g, b, a] = palette.card_highlight;
+        if a > 0 {
+            paint.set_color_rgba8(r, g, b, a);
+            pix.stroke_path(
+                &body,
+                &paint,
+                &Stroke {
+                    width: 0.8 * unit,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
         let face = self.font.face()?;
         if collapsed {
             let count = stage.len().clamp(1, 5);
@@ -2216,7 +2247,7 @@ impl Bay {
                     hy + 1.0 * unit,
                     hw - 2.0 * unit,
                     hw - 2.0 * unit,
-                    7.0 * unit,
+                    palette.overlay_radius * 0.65 * unit,
                 )
             {
                 paint.set_color(ink(palette.hover));
@@ -2250,12 +2281,18 @@ impl Bay {
         for rect in [field, filter] {
             let left = (rect.left - layout.window.left) as f32;
             let width = (rect.right - rect.left) as f32;
-            if let Some(path) = rounded_rect(left, search_y, width, search_h, 7.0 * unit) {
+            if let Some(path) = rounded_rect(
+                left,
+                search_y,
+                width,
+                search_h,
+                palette.overlay_radius * 0.6 * unit,
+            ) {
                 let highlighted = rect == filter && self.hover == Some(BayHit::Filter);
                 paint.set_color(ink(if highlighted {
                     palette.hover
                 } else {
-                    palette.input
+                    palette.surface_3
                 }));
                 pix.fill_path(
                     &path,
@@ -2363,7 +2400,7 @@ impl Bay {
                         ry + 2.0 * unit,
                         rw - 4.0 * unit,
                         row_h - 4.0 * unit,
-                        8.0 * unit,
+                        palette.overlay_radius * 0.65 * unit,
                     )
                 {
                     paint.set_color(ink(if selected {
@@ -2440,7 +2477,7 @@ impl Bay {
                     fy + 2.0 * unit,
                     fw - 4.0 * unit,
                     fh - 4.0 * unit,
-                    8.0 * unit,
+                    palette.overlay_radius * 0.65 * unit,
                 )
             {
                 paint.set_color(ink(palette.hover));

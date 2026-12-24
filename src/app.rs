@@ -709,6 +709,8 @@ impl App {
     }
 
     fn sync_with_previous(&mut self, previous: Option<(&Config, PauseState)>) -> Result<()> {
+        #[cfg(feature = "settings-ui")]
+        crate::theme::set_active_palette(crate::theme::BrandPalette::radial(&self.cfg));
         let full = previous.is_none();
         let previous_config = previous.map(|(config, _)| config);
         let pause_changed = previous.is_none_or(|(_, pause)| pause != self.pause);
@@ -977,12 +979,6 @@ impl App {
             !interactive_paused
                 && (self.modules[&ModuleId::WheelEdge].running
                     || self.modules[&ModuleId::WindowEnhance].running),
-        );
-        mouse_hook::set_active(
-            mouse_hook::ECHO_MOUSE,
-            !interactive_paused
-                && self.modules[&ModuleId::LiveEcho].running
-                && self.cfg.live_echo.mouse,
         );
         mouse_hook::set_active(
             mouse_hook::HOT_CORNER_ACTIVE,

@@ -8,7 +8,6 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use detector::{Detector, MotionSample};
-use tiny_skia::Pixmap;
 use windows::Win32::{
     Foundation::*,
     UI::{
@@ -75,7 +74,7 @@ pub struct Pointer {
     window: Option<Overlay>,
     detector: Detector,
     cache: cursor_capture::Cache,
-    spotlight_buf: Option<Pixmap>,
+    spotlight_buf: Option<overlay::SpotlightBuffer>,
     timer: bool,
     previewing: bool,
     last_sample: Option<u64>,
