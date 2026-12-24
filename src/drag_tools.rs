@@ -756,6 +756,10 @@ impl DragTools {
                     }
                     Err(error) => {
                         drop(bay);
+                        crate::mouse_hook::set_active(
+                            crate::mouse_hook::DRAG_ACTIVE,
+                            mouse_move_needed(),
+                        );
                         return Err(error);
                     }
                 }
@@ -787,7 +791,9 @@ impl DragTools {
         if let Some(bay) = &mut self.bay {
             bay.refresh(&self.stage, cfg)?;
         }
-        self.schedule(cfg)
+        let result = self.schedule(cfg);
+        crate::mouse_hook::set_active(crate::mouse_hook::DRAG_ACTIVE, mouse_move_needed());
+        result
     }
 
     fn close_selection(&mut self) {
@@ -914,6 +920,7 @@ impl DragTools {
 
     pub fn dispatch(&mut self, cfg: &Config) -> Result<()> {
         if menu_open() {
+            crate::mouse_hook::set_active(crate::mouse_hook::DRAG_ACTIVE, mouse_move_needed());
             return Ok(());
         }
         let result = self.process(cfg);
@@ -921,6 +928,7 @@ impl DragTools {
             self.abort(cfg);
         }
         let scheduled = self.schedule(cfg);
+        crate::mouse_hook::set_active(crate::mouse_hook::DRAG_ACTIVE, mouse_move_needed());
         result.and(scheduled)
     }
 
@@ -1224,6 +1232,7 @@ impl DragTools {
 
     pub fn tick(&mut self, cfg: &Config) -> Result<()> {
         if menu_open() {
+            crate::mouse_hook::set_active(crate::mouse_hook::DRAG_ACTIVE, mouse_move_needed());
             return Ok(());
         }
         let result = self.update(cfg);
@@ -1231,6 +1240,7 @@ impl DragTools {
             self.abort(cfg);
         }
         let scheduled = self.schedule(cfg);
+        crate::mouse_hook::set_active(crate::mouse_hook::DRAG_ACTIVE, mouse_move_needed());
         result.and(scheduled)
     }
 

@@ -297,13 +297,13 @@ impl Canvas {
     ) {
         let [x, rest_y, w, h] = bounds;
         let y = rest_y + sink;
-        let radius = 8.0;
+        let radius = self.palette.overlay_radius;
         let transform = Transform::from_scale(unit, unit);
         let (background, text_color) = match (self.style, accent) {
             (EchoStyle::Contrast, Some(accent)) => (accent, contrasting_ink(accent)),
             (EchoStyle::Contrast, None) => (0x101010, 0xffffff),
-            (_, Some(_)) => (self.palette.nav_active_bg, self.palette.fg),
-            (_, None) => (self.palette.popover, self.palette.fg),
+            (_, Some(_)) => (self.palette.surface_3, self.palette.fg),
+            (_, None) => (self.palette.surface_2, self.palette.fg),
         };
         // 裙边固定在静止位置，按下时键帽面向下陷入，露出的侧壁变薄。
         if skirt > 0.0
@@ -359,6 +359,8 @@ impl Canvas {
         if let Some(highlight) = rounded_rect(x + 7.0, y + 1.0, w - 14.0, 1.0, 0.5) {
             let alpha = if self.style == EchoStyle::Contrast {
                 96
+            } else if self.palette.card_highlight[3] > 0 {
+                self.palette.card_highlight[3]
             } else if self.palette.dark {
                 64
             } else {
@@ -377,7 +379,12 @@ impl Canvas {
             anti_alias: true,
             ..Default::default()
         };
-        stroke.set_color_rgba8(br, bg, bb, 255);
+        let stroke_alpha = if self.palette.dark && accent.is_none() {
+            210
+        } else {
+            255
+        };
+        stroke.set_color_rgba8(br, bg, bb, stroke_alpha);
         pix.stroke_path(
             &top,
             &stroke,

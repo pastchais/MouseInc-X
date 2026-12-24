@@ -289,7 +289,8 @@ impl Surface {
             anti_alias: true,
             ..Default::default()
         };
-        if let Some(shadow) = rounded_rect(margin, margin + 2.4 * unit, cw, ch, ch / 2.0) {
+        let radius = (palette.overlay_radius * unit).min(ch / 2.0);
+        if let Some(shadow) = rounded_rect(margin, margin + 2.4 * unit, cw, ch, radius) {
             paint.set_color_rgba8(0, 0, 0, 72);
             pix.fill_path(
                 &shadow,
@@ -299,7 +300,7 @@ impl Surface {
                 None,
             );
         }
-        if let Some(shadow) = rounded_rect(margin, margin + 4.2 * unit, cw, ch, ch / 2.0) {
+        if let Some(shadow) = rounded_rect(margin, margin + 4.2 * unit, cw, ch, radius) {
             paint.set_color_rgba8(0, 0, 0, 34);
             pix.fill_path(
                 &shadow,
@@ -309,10 +310,10 @@ impl Surface {
                 None,
             );
         }
-        let Some(body) = rounded_rect(margin, margin, cw, ch, ch / 2.0) else {
+        let Some(body) = rounded_rect(margin, margin, cw, ch, radius) else {
             return Ok(());
         };
-        paint.set_color(ink(palette.popover));
+        paint.set_color(ink(palette.surface_2));
         pix.fill_path(
             &body,
             &paint,
@@ -331,6 +332,20 @@ impl Surface {
             Transform::identity(),
             None,
         );
+        let [r, g, b, a] = palette.card_highlight;
+        if a > 0 {
+            paint.set_color_rgba8(r, g, b, a);
+            pix.stroke_path(
+                &body,
+                &paint,
+                &Stroke {
+                    width: 0.8 * unit,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
         let font = self.font.face()?;
         let item_w = (72.0 * unit).round();
         let pad_x = (5.0 * unit).round();
@@ -345,7 +360,7 @@ impl Surface {
                     margin + inset,
                     item_w - inset * 2.0,
                     ch - inset * 2.0,
-                    (ch - inset * 2.0) / 2.0,
+                    (palette.overlay_radius * unit).min((ch - inset * 2.0) / 2.0),
                 ) {
                     paint.set_color(ink(palette.hover));
                     pix.fill_path(&hl, &paint, FillRule::Winding, Transform::identity(), None);

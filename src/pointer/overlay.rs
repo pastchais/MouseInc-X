@@ -4,6 +4,29 @@ use anyhow::{Context, Result};
 use tiny_skia::*;
 use windows::Win32::Foundation::{POINT, RECT};
 
+pub(crate) struct SpotlightBuffer {
+    pixmap: Pixmap,
+    fade_bits: u32,
+    soft_edge: Option<Rect>,
+}
+
+impl SpotlightBuffer {
+    fn new(width: u32, height: u32, fade: f32) -> Result<Self> {
+        Ok(Self {
+            pixmap: Pixmap::new(width, height).context("聚光灯画布")?,
+            fade_bits: fade.to_bits(),
+            soft_edge: None,
+        })
+    }
+
+    pub(crate) fn alpha_at(&self, x: u32, y: u32) -> Option<u8> {
+        if x >= self.pixmap.width() || y >= self.pixmap.height() {
+            return None;
+        }
+        Some(self.pixmap.data()[(y * self.pixmap.width() + x) as usize * 4 + 3])
+    }
+}
+
 pub(crate) fn halo_radius(scale: f32) -> f32 {
     18. + 6. * scale
 }
@@ -55,7 +78,7 @@ pub(crate) fn draw_buffered(
     halo_accent: [u8; 4],
     effect: PointerEffect,
     monitor: RECT,
-    spotlight_buf: &mut Option<Pixmap>,
+    spotlight_buf: &mut Option<SpotlightBuffer>,
 ) -> Result<()> {
     let unit = (dpi as f32 / 96.).max(1.);
     if style == Style::Spotlight {
@@ -180,7 +203,7 @@ fn draw_spotlight(
     halo_accent: [u8; 4],
     effect: PointerEffect,
     monitor: RECT,
-    buf: &mut Option<Pixmap>,
+    buf: &mut Option<SpotlightBuffer>,
 ) -> Result<()> {
     let w = monitor.right.saturating_sub(monitor.left);
     let h = monitor.bottom.saturating_sub(monitor.top);
@@ -188,38 +211,48 @@ fn draw_spotlight(
         return Ok(());
     }
     let (uw, uh) = (w as u32, h as u32);
-    if buf
-        .as_ref()
-        .is_none_or(|p| p.width() != uw || p.height() != uh)
-    {
-        *buf = Some(Pixmap::new(uw, uh).context("聚光灯画布")?);
-    }
-    let pix = buf.as_mut().unwrap();
     let fade = effect.fade.clamp(0.0, 1.0);
+    let reset = buf.as_ref().is_none_or(|buffer| {
+        buffer.pixmap.width() != uw
+            || buffer.pixmap.height() != uh
+            || buffer.fade_bits != fade.to_bits()
+    });
+    if reset {
+        *buf = Some(SpotlightBuffer::new(uw, uh, fade)?);
+    }
+    let buffer = buf.as_mut().unwrap();
     let cx = (pos.x - monitor.left) as f32;
     let cy = (pos.y - monitor.top) as f32;
     let inner = spotlight_radius(scale) * unit;
     let dim = |a: f32| Color::from_rgba8(4, 7, 14, (a * fade).round().clamp(0.0, 255.0) as u8);
-    pix.fill(dim(208.0));
-    if let Some(hole) = PathBuilder::from_circle(cx, cy, inner) {
-        let clear = Paint {
-            anti_alias: true,
-            blend_mode: BlendMode::Clear,
+    if reset {
+        buffer.pixmap.fill(dim(208.0));
+    } else if let Some(previous) = buffer.soft_edge.take() {
+        let mut paint = Paint {
+            anti_alias: false,
+            blend_mode: BlendMode::Source,
             ..Default::default()
         };
-        pix.fill_path(
-            &hole,
-            &clear,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
+        paint.set_color(dim(208.0));
+        buffer
+            .pixmap
+            .fill_rect(previous, &paint, Transform::identity(), None);
     }
     let outer = inner * 1.9;
+    let left = (cx - outer).floor().clamp(0.0, uw as f32);
+    let top = (cy - outer).floor().clamp(0.0, uh as f32);
+    let right = (cx + outer).ceil().clamp(0.0, uw as f32);
+    let bottom = (cy + outer).ceil().clamp(0.0, uh as f32);
+    let Some(soft_edge_rect) = Rect::from_xywh(left, top, right - left, bottom - top) else {
+        return Ok(());
+    };
     let stops = vec![
         GradientStop::new(0.0, Color::TRANSPARENT),
         GradientStop::new((inner / outer).clamp(0.02, 0.85), Color::TRANSPARENT),
-        GradientStop::new(((inner * 1.35) / outer).clamp(0.1, 0.95), dim(150.0)),
+        GradientStop::new(
+            ((inner * 1.35) / outer).clamp(0.1, 0.95),
+            Color::from_rgba8(4, 7, 14, spotlight_alpha(inner * 1.35, inner, outer, fade)),
+        ),
         GradientStop::new(1.0, dim(208.0)),
     ];
     if let Some(shader) = RadialGradient::new(
@@ -234,9 +267,10 @@ fn draw_spotlight(
         let mut paint = Paint {
             anti_alias: false,
             shader,
+            blend_mode: BlendMode::Source,
             ..Default::default()
         };
-        pix.fill_path(
+        buffer.pixmap.fill_path(
             &soft_edge,
             &paint,
             FillRule::Winding,
@@ -248,6 +282,7 @@ fn draw_spotlight(
         if let Some(ring) = PathBuilder::from_circle(cx, cy, ring_r) {
             paint = Paint {
                 anti_alias: true,
+                blend_mode: BlendMode::Source,
                 ..Default::default()
             };
             paint.set_color_rgba8(
@@ -256,7 +291,7 @@ fn draw_spotlight(
                 halo_accent[2],
                 alpha(150, fade),
             );
-            pix.stroke_path(
+            buffer.pixmap.stroke_path(
                 &ring,
                 &paint,
                 &Stroke {
@@ -267,12 +302,13 @@ fn draw_spotlight(
                 None,
             );
         }
+        buffer.soft_edge = Some(soft_edge_rect);
     } else {
-        pix.data_mut().fill(0);
+        buffer.pixmap.data_mut().fill(0);
     }
     let ix = cx - image.x * scale;
     let iy = cy - image.y * scale;
-    pix.draw_pixmap(
+    buffer.pixmap.draw_pixmap(
         0,
         0,
         image.pix.as_ref(),
@@ -283,5 +319,47 @@ fn draw_spotlight(
         Transform::from_scale(scale, scale).post_translate(ix, iy),
         None,
     );
-    window.show(pix, monitor.left, monitor.top, 255)
+    window.show(&buffer.pixmap, monitor.left, monitor.top, 255)
+}
+
+fn spotlight_alpha(distance: f32, inner: f32, outer: f32, fade: f32) -> u8 {
+    let fade = fade.clamp(0.0, 1.0);
+    let dim = (208.0 * fade).round() as u8;
+    let midpoint_alpha = (150.0 * fade).round() as u8;
+    let midpoint = (inner * 1.35).min(outer);
+    if distance <= inner {
+        return 0;
+    }
+    if distance <= midpoint {
+        let t = ((distance - inner) / (midpoint - inner).max(f32::EPSILON)).clamp(0.0, 1.0);
+        return (f32::from(midpoint_alpha) * t).round() as u8;
+    }
+    let t = ((distance - midpoint) / (outer - midpoint).max(f32::EPSILON)).clamp(0.0, 1.0);
+    (f32::from(midpoint_alpha) + f32::from(dim.saturating_sub(midpoint_alpha)) * t)
+        .round()
+        .min(f32::from(dim)) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spotlight_alpha;
+
+    #[test]
+    fn spotlight_gradient_is_clear_inside_and_bounded_outside() {
+        let inner = 144.0;
+        let outer = inner * 1.9;
+        assert_eq!(spotlight_alpha(0.0, inner, outer, 1.0), 0);
+        assert_eq!(spotlight_alpha(inner, inner, outer, 1.0), 0);
+        for fade in [0.25_f32, 0.5, 0.75, 1.0] {
+            let mut previous = 0;
+            let dim = (208.0 * fade).round() as u8;
+            for step in 0..=64 {
+                let distance = outer * step as f32 / 64.0;
+                let alpha = spotlight_alpha(distance, inner, outer, fade);
+                assert!(alpha >= previous, "alpha fell at radius {distance}");
+                assert!(alpha <= dim, "alpha exceeded dim at radius {distance}");
+                previous = alpha;
+            }
+        }
+    }
 }

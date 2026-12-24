@@ -140,6 +140,22 @@ struct GlyphCache {
     bytes: usize,
 }
 
+fn blend_source_over(dst: &mut [u8; 4], rgb: [u8; 4], cov: u8) {
+    let sa = (f32::from(cov) / 255.0) * (f32::from(rgb[3]) / 255.0);
+    if sa == 0.0 {
+        return;
+    }
+    let inverse_sa = 1.0 - sa;
+    let da = f32::from(dst[3]) / 255.0;
+    let out_alpha = sa + da * inverse_sa;
+    for channel in 0..3 {
+        let source = f32::from(rgb[channel]) / 255.0 * sa;
+        let destination = f32::from(dst[channel]) / 255.0 * inverse_sa;
+        dst[channel] = ((source + destination) * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    dst[3] = (out_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
 impl GlyphCache {
     fn get_or_insert(
         &mut self,
@@ -206,18 +222,18 @@ pub(crate) fn draw_glyph(
             if x < 0 || x >= stride as i32 {
                 continue;
             }
-            let coverage = f32::from(bitmap.coverage[glyph_y * bitmap.width + glyph_x]) / 255.0;
-            if coverage == 0.0 {
+            let cov = bitmap.coverage[glyph_y * bitmap.width + glyph_x];
+            if cov == 0 {
                 continue;
             }
             let index = (y as usize * stride + x as usize) * 4;
-            for (out, source) in
-                pixels[index..index + 4]
-                    .iter_mut()
-                    .zip([rgb.red(), rgb.green(), rgb.blue(), 255])
-            {
-                *out = (*out as f32 * (1.0 - coverage) + source as f32 * coverage).round() as u8;
-            }
+            let mut dst = pixels[index..index + 4].try_into().unwrap();
+            blend_source_over(
+                &mut dst,
+                [rgb.red(), rgb.green(), rgb.blue(), rgb.alpha()],
+                cov,
+            );
+            pixels[index..index + 4].copy_from_slice(&dst);
         }
     }
 }
@@ -274,4 +290,20 @@ pub(crate) fn live_mapping_count() -> usize {
             .filter(|mapped| mapped.strong_count() != 0)
             .count()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::blend_source_over;
+
+    #[test]
+    fn blends_half_alpha_glyph_color_with_premultiplied_source_over() {
+        let mut pixel = [20, 40, 60, 255];
+        blend_source_over(&mut pixel, [200, 100, 50, 128], 255);
+        assert_eq!(pixel, [110, 70, 55, 255]);
+
+        let mut translucent_pixel = [10, 20, 30, 128];
+        blend_source_over(&mut translucent_pixel, [200, 100, 50, 128], 128);
+        assert_eq!(translucent_pixel, [58, 40, 35, 160]);
+    }
 }

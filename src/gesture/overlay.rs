@@ -1,10 +1,30 @@
 pub(crate) use crate::font_cache::FontFile;
-use crate::{font_cache, radial::overlay::Overlay};
+use crate::{
+    font_cache,
+    radial::overlay::Overlay,
+    theme::{BrandPalette, hex_rgb},
+};
 use ab_glyph::{Font, FontRef, ScaleFont, point};
 use anyhow::{Context, Result, ensure};
 use std::cell::RefCell;
 use tiny_skia::*;
 use windows::Win32::Foundation::{POINT, RECT};
+
+fn overlay_palette() -> BrandPalette {
+    #[cfg(feature = "settings-ui")]
+    if let Some(palette) = crate::theme::active_palette() {
+        return palette;
+    }
+    BrandPalette::for_preset(
+        crate::config::ThemePreset::Graphite,
+        crate::theme::system_is_dark(),
+    )
+}
+
+fn palette_color(color: u32, alpha: u8) -> Color {
+    let [r, g, b] = hex_rgb(color);
+    Color::from_rgba8(r, g, b, alpha)
+}
 
 pub fn parse_hex_color(hex: &str, fallback: Color) -> Color {
     let s = hex.trim().trim_start_matches('#');
@@ -535,7 +555,6 @@ struct HudLayoutMetrics {
     pad: f32,
     pill_w: f32,
     pill_h: f32,
-    has_progress: bool,
     title_max_w: f32,
     sub_max_w: f32,
 }
@@ -589,7 +608,6 @@ fn hud_layout_metrics(
         pad,
         pill_w,
         pill_h,
-        has_progress,
         title_max_w,
         sub_max_w,
     }
@@ -647,11 +665,8 @@ fn render_hud_with_face(
     let pad = metrics.pad;
     let pill_w = metrics.pill_w;
     let pill_h = metrics.pill_h;
-    let radius = if metrics.has_progress {
-        (14.0 * unit).min(pill_h / 2.0)
-    } else {
-        pill_h / 2.0
-    };
+    let palette = overlay_palette();
+    let radius = (palette.overlay_radius * unit).min(pill_h / 2.0);
     let w = (pill_w + pad * 2.0).ceil() as u32;
     let h = (pill_h + pad * 2.0).ceil() as u32;
     let mut pix = Pixmap::new(w, h).context("手势提示画布")?;
@@ -670,13 +685,17 @@ fn render_hud_with_face(
         );
     }
     if let Some(bg) = rounded_rect(pad, pad, pill_w, pill_h, radius) {
-        if spec.cancelled {
-            paint.set_color_rgba8(52, 57, 68, 228);
+        let background = if spec.cancelled {
+            palette.surface_3
         } else if spec.matched {
-            paint.set_color_rgba8(20, 24, 34, 236);
+            palette.surface_2
         } else {
-            paint.set_color_rgba8(26, 31, 42, 220);
-        }
+            palette.surface_1
+        };
+        paint.set_color(palette_color(
+            background,
+            if spec.matched { 236 } else { 228 },
+        ));
         pix.fill_path(&bg, &paint, FillRule::Winding, Transform::identity(), None);
         if spec.cancelled {
             paint.set_color_rgba8(148, 163, 184, 170);
@@ -716,7 +735,7 @@ fn render_hud_with_face(
                 None,
             );
         } else {
-            paint.set_color_rgba8(148, 163, 184, 130);
+            paint.set_color(palette_color(palette.border, 210));
             pix.stroke_path(
                 &bg,
                 &paint,
@@ -728,15 +747,30 @@ fn render_hud_with_face(
                 None,
             );
         }
+        let [r, g, b, a] = palette.card_highlight;
+        if a > 0 {
+            paint.set_color_rgba8(r, g, b, a);
+            pix.stroke_path(
+                &bg,
+                &paint,
+                &Stroke {
+                    width: 0.8 * unit,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
     }
     let cx = w as f32 / 2.0;
-    let text_color = if spec.cancelled {
-        Color::from_rgba8(203, 213, 225, 255)
-    } else if spec.matched {
-        Color::from_rgba8(248, 250, 252, 255)
-    } else {
-        Color::from_rgba8(186, 198, 218, 255)
-    };
+    let text_color = palette_color(
+        if spec.cancelled || spec.matched {
+            palette.fg
+        } else {
+            palette.muted
+        },
+        255,
+    );
     if let Some(sub) = spec.subtitle {
         draw_centered_text_cached(
             font_id,
@@ -748,11 +782,11 @@ fn render_hud_with_face(
             text_color,
         );
         let sub_color = if spec.cancelled {
-            Color::from_rgba8(148, 163, 184, 255)
+            palette_color(palette.muted, 255)
         } else if spec.matched {
             spec.accent
         } else {
-            Color::from_rgba8(148, 163, 184, 255)
+            palette_color(palette.muted, 255)
         };
         draw_centered_text_cached(
             font_id,
@@ -780,7 +814,8 @@ fn render_hud_with_face(
         let bar_x = pad + bar_pad_x;
         let bar_y = pad + pill_h - 11.0 * unit - bar_h;
         if let Some(track) = rounded_rect(bar_x, bar_y, bar_w, bar_h, bar_h / 2.0) {
-            paint.set_color_rgba8(255, 255, 255, 42);
+            let [r, g, b, a] = palette.card_highlight;
+            paint.set_color_rgba8(r, g, b, if a == 0 { 42 } else { a });
             pix.fill_path(
                 &track,
                 &paint,
