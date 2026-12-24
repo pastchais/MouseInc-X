@@ -256,7 +256,7 @@ impl Target {
             Self::Command(Command::ToggleModule(id)) => module_target(*id).view(),
             Self::Command(Command::CoreStart | Command::CorePause | Command::CoreResume) => 0,
             Self::Command(Command::Appearance(_) | Command::ThemePreset(_)) => 6,
-            Self::Command(Command::Scenario(_)) => 3,
+            Self::Command(Command::Scenario(_)) => 6,
             Self::Manage => 0,
             Self::Radial(_) | Self::RadialOptions | Self::NewProfile => 1,
             Self::PointerAdvanced => 2,
@@ -746,12 +746,12 @@ impl Index {
                 alias,
             );
         }
-        let scenarios = ["工作", "游戏", "录屏"]
-            .into_iter()
-            .map(str::to_owned)
-            .chain(cfg.scenarios.keys().cloned());
+        let scenarios = crate::config::SCENARIO_PRESETS
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(cfg.scenarios.keys().map(String::as_str));
         for name in scenarios {
-            let pinyin = match name.as_str() {
+            let pinyin = match name {
                 "工作" => "gongzuo gz",
                 "游戏" => "youxi yx",
                 "录屏" => "luping lp",
@@ -759,7 +759,7 @@ impl Index {
             };
             index.add(
                 format!("场景 › {name}"),
-                Target::Command(SearchCommand::Scenario(name.clone())),
+                Target::Command(SearchCommand::Scenario(name.to_owned())),
                 &format!("切换场景 应用场景 场景模式 {name}场景 scenario changjing {pinyin}"),
             );
         }
@@ -997,6 +997,26 @@ fn pinyin_aliases_and_action_commands_are_searchable() {
         hit.target,
         Target::Command(Command::ToggleModule(ModuleId::MouseGesture))
     );
+}
+
+#[test]
+fn scenario_commands_index_builtin_and_custom_scenarios_on_the_appearance_page() {
+    let mut cfg = Config::default();
+    cfg.scenarios.insert(
+        "会议".into(),
+        [(ModuleId::MouseGesture, true)].into_iter().collect(),
+    );
+    for name in ["工作", "游戏", "录屏", "会议"] {
+        let target = Target::Command(Command::Scenario(name.into()));
+        assert_eq!(target.view(), 6);
+        assert_eq!(PAGES[target.view()], "外观与主题");
+        assert!(
+            search(&cfg, &format!("场景 {name}"))
+                .iter()
+                .any(|hit| hit.target == target),
+            "{name} 场景未进入命令面板"
+        );
+    }
 }
 
 #[test]

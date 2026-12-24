@@ -52,9 +52,17 @@ fn detail(cfg: &Config, id: ModuleId) -> String {
 
 fn app_module_profile(cfg: &Config, id: ModuleId) -> Option<String> {
     cfg.app_profiles
-        .iter()
-        .find(|(_, policy)| policy.modules.get(&id) == Some(&true))
-        .map(|(name, _)| name.clone())
+        .keys()
+        .find(|name| cfg.module_policy(id, name).effective)
+        .cloned()
+}
+
+fn exception_target(id: ModuleId, label: &str) -> search::Target {
+    match label {
+        "仅按应用" => search::Target::Page(3),
+        "核心不匹配" | "核心需更新" => search::Target::Page(search::ABOUT),
+        _ => search::module_target(id),
+    }
 }
 
 fn module_enabled(cfg: &Config, id: ModuleId) -> bool {
@@ -150,6 +158,18 @@ impl Settings {
         module_exception(&self.draft, &self.status, self.busy, id)
     }
 
+    pub(crate) fn open_app_only_rule(
+        &mut self,
+        id: ModuleId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(name) = app_module_profile(&self.draft, id) {
+            self.app = name;
+        }
+        self.jump(exception_target(id, "仅按应用"), window, cx);
+    }
+
     fn fix_exception(
         &mut self,
         id: ModuleId,
@@ -157,18 +177,11 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match label {
-            "仅按应用" => {
-                if let Some(name) = app_module_profile(&self.draft, id) {
-                    self.app = name;
-                }
-                self.jump(search::Target::Page(3), window, cx);
-            }
-            "核心不匹配" | "核心需更新" => {
-                self.jump(search::Target::Page(search::ABOUT), window, cx);
-            }
-            _ => self.jump(search::module_target(id), window, cx),
+        if label == "仅按应用" {
+            self.open_app_only_rule(id, window, cx);
+            return;
         }
+        self.jump(exception_target(id, label), window, cx);
     }
 
     fn exception_badge(
@@ -446,7 +459,6 @@ impl Settings {
                 let hover = cx.theme().primary;
                 line = line.child(
                     name.id(SharedString::from(format!("open-{id:?}")))
-                        .aria_label(format!("打开 {} 设置", id.label()))
                         .h(px(36.))
                         .cursor_pointer()
                         .hover(move |style| style.text_color(hover))
@@ -763,7 +775,51 @@ mod tests {
             .modules
             .insert(id, true);
         assert_eq!(app_module_profile(&cfg, id).as_deref(), Some("editor.exe"));
+
+        cfg.app_profiles.clear();
+        cfg.scenarios
+            .insert("专注".into(), [(id, true)].into_iter().collect());
+        cfg.app_profiles
+            .entry("player.exe".into())
+            .or_default()
+            .scenario = Some("专注".into());
+        assert_eq!(app_module_profile(&cfg, id).as_deref(), Some("player.exe"));
+
+        cfg.app_profiles.clear();
+        cfg.scenarios
+            .insert("休息".into(), [(id, false)].into_iter().collect());
+        cfg.app_profiles
+            .entry("quiet.exe".into())
+            .or_default()
+            .scenario = Some("休息".into());
+        assert_eq!(app_module_profile(&cfg, id), None);
         Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn exception_badges_target_the_module_that_can_fix_them() {
+        assert_eq!(
+            exception_target(ModuleId::Hotkeys, "热键冲突"),
+            search::Target::Enhancement { tab: 0, item: 0 }
+        );
+        assert_eq!(
+            exception_target(ModuleId::RadialMenu, "热键冲突"),
+            search::Target::Page(1)
+        );
+        for label in ["桌宠异常", "桌宠未启动"] {
+            assert_eq!(
+                exception_target(ModuleId::BongoCat, label),
+                search::Target::Page(search::BONGOCAT)
+            );
+        }
+        assert_eq!(
+            exception_target(ModuleId::ClipboardTools, "仅按应用"),
+            search::Target::Page(3)
+        );
+        assert_eq!(
+            exception_target(ModuleId::Hotkeys, "核心不匹配"),
+            search::Target::Page(search::ABOUT)
+        );
     }
 
     #[::core::prelude::v1::test]

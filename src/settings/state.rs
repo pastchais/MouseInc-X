@@ -2947,6 +2947,76 @@ mod tests {
     }
 
     #[test]
+    fn scenario_commands_switch_global_modules_and_round_trip_history() -> anyhow::Result<()> {
+        let mut cfg = Config::default();
+        cfg.set_enabled(ModuleId::PointerLocator, false)?;
+        cfg.set_enabled(ModuleId::RadialMenu, true)?;
+        cfg.set_enabled(ModuleId::MouseGesture, false)?;
+        cfg.set_enabled(ModuleId::Hotkeys, false)?;
+        let initial = cfg.clone();
+        cfg.scenarios.insert(
+            "会议".into(),
+            [
+                (ModuleId::PointerLocator, false),
+                (ModuleId::RadialMenu, true),
+                (ModuleId::MouseGesture, true),
+            ]
+            .into_iter()
+            .collect(),
+        );
+
+        let crate::search::Command::Scenario(recording) =
+            crate::search::Command::Scenario("录屏".into())
+        else {
+            unreachable!("场景命令构造失败");
+        };
+        Settings::apply_named_scenario(&mut cfg, &recording)?;
+        assert!(cfg.modules[&ModuleId::PointerLocator]);
+        assert!(!cfg.modules[&ModuleId::RadialMenu]);
+        assert!(!cfg.modules[&ModuleId::Hotkeys]);
+        let recording_state = cfg.clone();
+
+        let crate::search::Command::Scenario(meeting) =
+            crate::search::Command::Scenario("会议".into())
+        else {
+            unreachable!("场景命令构造失败");
+        };
+        Settings::apply_named_scenario(&mut cfg, &meeting)?;
+        assert!(!cfg.modules[&ModuleId::PointerLocator]);
+        assert!(cfg.modules[&ModuleId::RadialMenu]);
+        assert!(cfg.modules[&ModuleId::MouseGesture]);
+        let meeting_state = cfg.clone();
+
+        assert!(Settings::apply_named_scenario(&mut cfg, "不存在").is_err());
+        assert!(cfg == meeting_state);
+
+        let mut history = History::default();
+        history.push(
+            &initial,
+            &recording_state,
+            format!("已应用「{recording}」场景"),
+            None,
+        )?;
+        history.push(
+            &recording_state,
+            &meeting_state,
+            format!("已应用「{meeting}」场景"),
+            None,
+        )?;
+
+        let (undone, _) = history.undo(&meeting_state)?.unwrap();
+        assert!(undone == recording_state);
+        let (restored, _) = history.undo(&undone)?.unwrap();
+        assert!(restored == initial);
+        let (redone, _) = history.redo(&restored)?.unwrap();
+        assert!(redone == recording_state);
+        let (redone, _) = history.redo(&redone)?.unwrap();
+        assert!(redone == meeting_state);
+        assert!(history.redo(&redone)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn idle_backoff_grows_and_relaxes_in_background() {
         assert_eq!(
             Settings::poll_interval(0, false),

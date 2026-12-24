@@ -1158,8 +1158,8 @@ impl Settings {
                             .cursor_pointer()
                             .hover(move |style| style.bg(hover_bg))
                             .child(note("仅按应用", cx))
-                            .on_click(cx.listener(|settings, _, window, cx| {
-                                settings.jump(search::Target::Page(3), window, cx);
+                            .on_click(cx.listener(move |settings, _, window, cx| {
+                                settings.open_app_only_rule(id, window, cx);
                             })),
                     )
                 })
