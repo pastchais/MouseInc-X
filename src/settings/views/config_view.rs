@@ -444,16 +444,28 @@ impl Settings {
                         return;
                     }
                     s.storage_error = None;
-                    match choose_folder(unsafe {
+                    s.storage_busy = true;
+                    let owner = unsafe {
                         windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize
-                    }) {
-                        Ok(Some(target)) => {
-                            s.storage_target = Some(target);
-                            s.storage_reset = false;
-                        }
-                        Ok(None) => {}
-                        Err(error) => s.storage_error = Some(format!("{error:#}")),
-                    }
+                    };
+                    cx.spawn(async move |this, cx| {
+                        let result = cx
+                            .background_spawn(async move { choose_folder(owner) })
+                            .await;
+                        let _ = this.update(cx, |s, cx| {
+                            s.storage_busy = false;
+                            match result {
+                                Ok(Some(target)) => {
+                                    s.storage_target = Some(target);
+                                    s.storage_reset = false;
+                                }
+                                Ok(None) => {}
+                                Err(error) => s.storage_error = Some(format!("{error:#}")),
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                     cx.notify();
                 })),
         );

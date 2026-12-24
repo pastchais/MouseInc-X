@@ -1215,6 +1215,18 @@ impl DragTools {
         result.and(scheduled)
     }
 
+    pub fn raise_topmost(&self) -> Result<()> {
+        if let Some(bay) = &self.bay {
+            bay.raise_topmost()?;
+        }
+        if let Some(bar) = &self.bar
+            && bar.visible()
+        {
+            bar.window.raise_topmost()?;
+        }
+        Ok(())
+    }
+
     fn update(&mut self, cfg: &Config) -> Result<()> {
         let now = Instant::now();
         if let Some(bay) = &mut self.bay {

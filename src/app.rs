@@ -19,21 +19,29 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
+    process::Child,
+    sync::OnceLock,
     time::Instant,
 };
 use windows::{
     Win32::{
         Foundation::*,
-        System::LibraryLoader::GetModuleHandleW,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{
+                GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, WaitForSingleObject,
+            },
+        },
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             WindowsAndMessaging::*,
         },
     },
-    core::w,
+    core::{HSTRING, w},
 };
 
 const CLASS: windows::core::PCWSTR = w!("MouseIncX.MVP");
@@ -45,11 +53,107 @@ const SHUTDOWN: u32 = WM_APP + 15;
 const NOTIFY: u32 = WM_APP + 16;
 const FULLSCREEN_CHECK: u32 = WM_APP + 26;
 const DISPLAY_CHANGED: u32 = WM_APP + 44;
+const SETTINGS_SHUTDOWN_TIMER: usize = 28;
+#[cfg(test)]
+const SETTINGS_TITLE: windows::core::PCWSTR = w!("MouseInc-X 设置中心");
+const SETTINGS_IDENTITY_PREFIX: &str = "MouseIncX.Settings.v1.";
+
+fn settings_identity(path: &std::path::Path) -> Result<HSTRING> {
+    Ok(HSTRING::from(format!(
+        "{SETTINGS_IDENTITY_PREFIX}{}.{}",
+        env!("CARGO_PKG_VERSION"),
+        crate::ipc::pipe_name(path)?
+    )))
+}
+
+fn core_identity(path: &std::path::Path) -> Result<HSTRING> {
+    Ok(HSTRING::from(format!(
+        "MouseIncX.Core.v1.{}.{}",
+        env!("CARGO_PKG_VERSION"),
+        crate::ipc::pipe_name(path)?
+    )))
+}
+
+fn find_settings_window(path: &std::path::Path) -> Result<Option<HWND>> {
+    struct Search {
+        key: HSTRING,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn find_identity(hwnd: HWND, data: LPARAM) -> windows::core::BOOL {
+        let search = unsafe { &mut *(data.0 as *mut Search) };
+        if !unsafe { GetPropW(hwnd, &search.key) }.is_invalid() {
+            search.found = Some(hwnd);
+        }
+        windows::core::BOOL(1)
+    }
+    let mut search = Search {
+        key: settings_identity(path)?,
+        found: None,
+    };
+    unsafe { EnumWindows(Some(find_identity), LPARAM((&raw mut search) as isize))? };
+    Ok(search.found)
+}
 thread_local! {
     static RESTART: u32 = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     static FULLSCREEN_OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static FULLSCREEN_QUEUED: Cell<bool> = const { Cell::new(false) };
+    static IPC_PENDING: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static PENDING_MESSAGES: RefCell<VecDeque<MSG>> = const { RefCell::new(VecDeque::new()) };
 }
+
+fn deferred_event_message(hwnd: HWND, message: u32, word: WPARAM, long: LPARAM) -> Option<MSG> {
+    let event = match message {
+        WM_CLOSE | WM_ENDSESSION => SHUTDOWN,
+        WM_DISPLAYCHANGE => DISPLAY_CHANGED,
+        tray::CALLBACK => NOTIFY,
+        value if is_deferred_event(value) => value,
+        value if value >= 0xc000 && RESTART.with(|restart| value == *restart) => TASKBAR,
+        _ => return None,
+    };
+    Some(MSG {
+        hwnd,
+        message: event,
+        wParam: word,
+        lParam: long,
+        ..Default::default()
+    })
+}
+
+fn take_deferred_event() -> Option<MSG> {
+    PENDING_MESSAGES.with(|messages| messages.borrow_mut().pop_front())
+}
+
+fn queue_deferred_event(hwnd: HWND, message: u32, word: WPARAM, long: LPARAM) -> bool {
+    let Some(event) = deferred_event_message(hwnd, message, word, long) else {
+        return false;
+    };
+    PENDING_MESSAGES.with(|pending| pending.borrow_mut().push_back(event));
+    true
+}
+
+fn is_deferred_event(message: u32) -> bool {
+    matches!(
+        message,
+        SHUTDOWN
+            | TASKBAR
+            | NOTIFY
+            | FULLSCREEN_CHECK
+            | DISPLAY_CHANGED
+            | gesture::EVENT
+            | enhance::WHEEL_EDGE_EVENT
+            | enhance::WINDOW_ENHANCE_EVENT
+            | crate::drag_tools::EVENT
+            | hotkeys::side::EVENT
+            | presentation::UPDATE
+            | radial::KEY
+    )
+}
+#[cfg(test)]
+static SETTINGS_EXIT_REQUESTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static CORE_WINDOWS: std::sync::Mutex<Vec<(isize, u32, String)>> =
+    std::sync::Mutex::new(Vec::new());
 
 unsafe extern "system" fn fullscreen_event_proc(
     _hook: HWINEVENTHOOK,
@@ -139,32 +243,54 @@ impl Drop for FullscreenMonitor {
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
-        let event = match msg {
+        match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_SETTINGCHANGE => {
                 crate::theme::invalidate_system_cache();
                 return DefWindowProcW(hwnd, msg, w, l);
             }
-            WM_CLOSE | WM_ENDSESSION => SHUTDOWN,
-            WM_DISPLAYCHANGE => DISPLAY_CHANGED,
-            tray::CALLBACK => NOTIFY,
-            id if id >= 0xc000 && RESTART.with(|&restart| id == restart) => TASKBAR,
-            _ => return DefWindowProcW(hwnd, msg, w, l),
-        };
-        let _ = PostMessageW(Some(hwnd), event, w, l);
+            server::WAKE => {
+                IPC_PENDING.set(hwnd);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        if !queue_deferred_event(hwnd, msg, w, l) {
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         LRESULT(0)
     }
 }
 pub fn register_class() -> Result<()> {
-    unsafe {
+    static CLASS_INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    let result = CLASS_INIT.get_or_init(|| unsafe {
+        let hinstance = match GetModuleHandleW(None) {
+            Ok(hinstance) => hinstance,
+            Err(error) => return Err(format!("获取窗口模块句柄失败：{error}")),
+        };
+        let cursor = match LoadCursorW(None, IDC_ARROW) {
+            Ok(cursor) => cursor,
+            Err(error) => return Err(format!("加载窗口光标失败：{error}")),
+        };
         let class = WNDCLASSW {
             lpfnWndProc: Some(proc),
             lpszClassName: CLASS,
-            hInstance: GetModuleHandleW(None)?.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hInstance: hinstance.into(),
+            hCursor: cursor,
             ..Default::default()
         };
-        ensure!(RegisterClassW(&class) != 0, "窗口类注册失败");
+        if RegisterClassW(&class) == 0 {
+            Err(format!(
+                "窗口类注册失败：{}",
+                windows::core::Error::from_thread()
+            ))
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(error) = result {
+        anyhow::bail!("{error}");
     }
     Ok(())
 }
@@ -232,6 +358,105 @@ struct App {
     tray: Tray,
     picker: Option<(tray::ExtensionPicker, InvocationContext, u32, Source)>,
     pending: Option<(InvocationContext, VecDeque<Action>, Source)>,
+    settings_child: Option<Child>,
+    settings_window: Option<HWND>,
+    settings_process: Option<HANDLE>,
+    settings_pid: Option<u32>,
+    settings_launch: SettingsLaunchState,
+    settings_shutdown: bool,
+    settings_close_posted: bool,
+    settings_shutdown_reported: bool,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(handle) = self.settings_process.take() {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsExitAction {
+    Wait,
+    QuitCore,
+    KeepCoreRunning,
+}
+
+fn settings_exit_action(
+    shutdown_requested: bool,
+    child_running: bool,
+    child_succeeded: Option<bool>,
+    window_closed: bool,
+) -> SettingsExitAction {
+    if child_running || !window_closed {
+        return SettingsExitAction::Wait;
+    }
+    match child_succeeded {
+        Some(false) => SettingsExitAction::KeepCoreRunning,
+        Some(true) if shutdown_requested => SettingsExitAction::QuitCore,
+        Some(true) => SettingsExitAction::Wait,
+        None => SettingsExitAction::Wait,
+    }
+}
+
+fn settings_poll_or_wait(
+    result: Result<SettingsExitAction>,
+    issue_reported: &mut bool,
+) -> (SettingsExitAction, Option<String>) {
+    match result {
+        Ok(action) => (action, None),
+        Err(error) => {
+            let message = if std::mem::replace(issue_reported, true) {
+                None
+            } else {
+                Some(format!("无法查询设置中心退出状态，核心保持运行：{error:#}"))
+            };
+            (SettingsExitAction::Wait, message)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsLaunchAction {
+    Spawn(Option<ModuleId>),
+    Wait,
+    Focus,
+    Forward(ModuleId),
+}
+
+#[derive(Default)]
+struct SettingsLaunchState {
+    pending_module: Option<ModuleId>,
+}
+
+impl SettingsLaunchState {
+    fn request(
+        &mut self,
+        launcher_running: bool,
+        window_ready: bool,
+        module: Option<ModuleId>,
+    ) -> SettingsLaunchAction {
+        if window_ready {
+            if let Some(module) = module {
+                self.pending_module = None;
+                return SettingsLaunchAction::Forward(module);
+            }
+            return self
+                .pending_module
+                .take()
+                .map_or(SettingsLaunchAction::Focus, SettingsLaunchAction::Forward);
+        }
+        if launcher_running {
+            if module.is_some() {
+                self.pending_module = module;
+            }
+            return SettingsLaunchAction::Wait;
+        }
+        SettingsLaunchAction::Spawn(module.or_else(|| self.pending_module.take()))
+    }
 }
 
 fn module_listener_changed(previous: Option<&Config>, current: &Config, id: ModuleId) -> bool {
@@ -240,6 +465,55 @@ fn module_listener_changed(previous: Option<&Config>, current: &Config, id: Modu
             || previous.installed(id) != current.installed(id)
             || previous.needs_listener(id) != current.needs_listener(id)
     })
+}
+
+const FOREGROUND_MONITOR_MODULES: [ModuleId; 4] = [
+    ModuleId::RadialMenu,
+    ModuleId::SuperDrag,
+    ModuleId::SelectionBar,
+    ModuleId::PointerLocator,
+];
+
+fn foreground_monitor_needed(config: &Config) -> bool {
+    config.has_scoped_shortcuts()
+        || FOREGROUND_MONITOR_MODULES
+            .into_iter()
+            .any(|id| config.needs_listener(id))
+}
+
+fn foreground_monitor_changed(previous: Option<&Config>, current: &Config) -> bool {
+    previous.is_none_or(|previous| {
+        foreground_monitor_needed(previous) != foreground_monitor_needed(current)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn foreground_monitor_tracks_overlay_module_listener_changes() {
+    let mut disabled = Config::default();
+    for module_id in FOREGROUND_MONITOR_MODULES {
+        disabled.modules.insert(module_id, false);
+    }
+    assert!(!foreground_monitor_needed(&disabled));
+    assert!(!foreground_monitor_changed(Some(&disabled), &disabled));
+
+    for module_id in FOREGROUND_MONITOR_MODULES {
+        let mut enabled = disabled.clone();
+        enabled.modules.insert(module_id, true);
+        assert!(foreground_monitor_needed(&enabled), "{module_id:?}");
+        assert!(
+            foreground_monitor_changed(Some(&disabled), &enabled),
+            "{module_id:?}"
+        );
+        assert!(
+            !foreground_monitor_changed(Some(&enabled), &enabled),
+            "{module_id:?}"
+        );
+        assert!(
+            foreground_monitor_changed(Some(&enabled), &disabled),
+            "{module_id:?}"
+        );
+    }
 }
 
 impl App {
@@ -479,8 +753,6 @@ impl App {
         });
         let fullscreen_config_changed = previous_config
             .is_none_or(|config| config.fullscreen_pause != self.cfg.fullscreen_pause);
-        let scoped_shortcuts_changed = previous_config
-            .is_none_or(|config| config.has_scoped_shortcuts() != self.cfg.has_scoped_shortcuts());
         let module_sync_changed = full
             || module_policy_changed
             || app_policy_changed
@@ -546,8 +818,9 @@ impl App {
             || theme_changed
             || module_listener_changed(previous_config, &self.cfg, ModuleId::WheelEdge)
             || interactive_pause_changed;
-        let fullscreen_monitor_changed =
-            full || fullscreen_config_changed || scoped_shortcuts_changed;
+        let fullscreen_monitor_changed = full
+            || fullscreen_config_changed
+            || foreground_monitor_changed(previous_config, &self.cfg);
 
         if full || pause_changed || fullscreen_config_changed {
             self.pause.sync_input_rule(&self.cfg.fullscreen_pause);
@@ -592,7 +865,7 @@ impl App {
             self.fullscreen_monitor.sync(
                 self.hwnd,
                 self.cfg.fullscreen_pause.enabled,
-                self.cfg.has_scoped_shortcuts(),
+                foreground_monitor_needed(&self.cfg),
             )?;
         }
         if shortcuts_changed {
@@ -881,10 +1154,7 @@ impl App {
                 let (window, fullscreen) = self.current_fullscreen_window();
                 self.toggle_pause(fullscreen.then_some(window))
             }
-            Internal::Exit => {
-                unsafe { PostQuitMessage(0) };
-                Ok(())
-            }
+            Internal::Exit => self.request_exit(),
         }
     }
     fn execute(
@@ -1117,11 +1387,19 @@ impl App {
                 FULLSCREEN_CHECK => {
                     FULLSCREEN_QUEUED.set(false);
                     self.refresh_fullscreen()?;
+                    self.radial.raise_topmost()?;
+                    self.drag_tools.raise_topmost()?;
                 }
                 WM_TIMER if w == FULLSCREEN_TIMER => {
                     self.refresh_fullscreen()?;
                 }
                 WM_TIMER if w == PET_TIMER => self.collect_placement()?,
+                WM_TIMER if w == SETTINGS_SHUTDOWN_TIMER => {
+                    self.poll_settings_child_or_wait();
+                    if self.settings_shutdown {
+                        self.request_settings_close()?;
+                    }
+                }
                 hotkeys::side::EVENT | WM_TIMER
                     if msg.message == hotkeys::side::EVENT || w == hotkeys::side::TIMER =>
                 {
@@ -1213,17 +1491,248 @@ impl App {
         mouse_hook::set_radial_visible(self.radial.visible());
         Ok(())
     }
-    fn settings(&self) -> Result<()> {
+    fn settings(&mut self) -> Result<()> {
         self.open_settings(None)
     }
-    fn open_settings(&self, module: Option<ModuleId>) -> Result<()> {
+
+    fn report_settings_issue(&mut self, message: String) {
+        if !self.settings_shutdown_reported {
+            self.report(&message);
+            self.settings_shutdown_reported = true;
+        }
+    }
+
+    fn poll_settings_child_or_wait(&mut self) -> SettingsExitAction {
+        let (action, issue) = settings_poll_or_wait(
+            self.poll_settings_child(),
+            &mut self.settings_shutdown_reported,
+        );
+        if let Some(message) = issue {
+            self.report(&message);
+        }
+        action
+    }
+
+    fn discover_settings_window(&mut self) -> Result<bool> {
+        let hwnd = find_settings_window(&self.path)?;
+        let Some(hwnd) = hwnd else {
+            return Ok(false);
+        };
+        let identity = settings_identity(&self.path)?;
+        let marker = unsafe { GetPropW(hwnd, &identity) };
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        ensure!(pid != 0, "无法获取设置中心进程");
+        ensure!(marker.0 as usize == pid as usize, "设置中心身份校验失败");
+        let owner = context::process_path(hwnd)?;
+        ensure!(
+            config::storage::paths_equal(std::path::Path::new(&owner), &std::env::current_exe()?),
+            "设置中心程序路径与常驻核心不一致"
+        );
+        if self.settings_pid != Some(pid) {
+            let handle = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    false,
+                    pid,
+                )?
+            };
+            if let Some(previous) = self.settings_process.replace(handle) {
+                unsafe {
+                    let _ = CloseHandle(previous);
+                }
+            }
+        }
+        self.settings_window = Some(hwnd);
+        self.settings_pid = Some(pid);
+        if let Some(id) = self.settings_launch.pending_module.take() {
+            #[cfg(feature = "settings-ui")]
+            crate::settings::request_module(hwnd, id)?;
+            #[cfg(not(feature = "settings-ui"))]
+            let _ = id;
+        }
+        Ok(true)
+    }
+
+    fn deliver_pending_settings_module(&mut self) -> Result<()> {
+        if !self.discover_settings_window()? {
+            return Ok(());
+        }
+        let SettingsLaunchAction::Forward(id) = self.settings_launch.request(false, true, None)
+        else {
+            return Ok(());
+        };
+        #[cfg(feature = "settings-ui")]
+        {
+            let hwnd = self.settings_window.expect("discovered settings HWND");
+            crate::settings::request_module(hwnd, id)?;
+        }
+        #[cfg(not(feature = "settings-ui"))]
+        let _ = id;
+        Ok(())
+    }
+
+    fn open_settings(&mut self, module: Option<ModuleId>) -> Result<()> {
+        if let Err(error) = self.poll_settings_child() {
+            self.report_settings_issue(format!("无法查询设置中心状态，核心保持运行：{error:#}"));
+            return Ok(());
+        }
+        if self.discover_settings_window()? {
+            let action = self.settings_launch.request(false, true, module);
+            if let SettingsLaunchAction::Forward(id) = action {
+                #[cfg(feature = "settings-ui")]
+                {
+                    let hwnd = self.settings_window.expect("discovered settings HWND");
+                    crate::settings::request_module(hwnd, id)?;
+                }
+                #[cfg(not(feature = "settings-ui"))]
+                let _ = id;
+            }
+            let hwnd = self.settings_window.expect("discovered settings HWND");
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+            return Ok(());
+        }
+        if self.settings_child.is_some() {
+            let _ = self.settings_launch.request(true, false, module);
+            return Ok(());
+        }
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command.arg("--settings").arg("--config").arg(&self.path);
         if let Some(id) = module {
             command.arg("--settings-module").arg(format!("{id:?}"));
         }
-        command.spawn()?;
+        let child = command.spawn()?;
+        self.settings_child = Some(child);
+        self.settings_shutdown = false;
+        self.settings_close_posted = false;
+        self.settings_shutdown_reported = false;
+        if module.is_some() {
+            self.settings_launch.pending_module = module;
+        }
         Ok(())
+    }
+    fn poll_settings_child(&mut self) -> Result<SettingsExitAction> {
+        let status = if let Some(child) = self.settings_child.as_mut() {
+            child.try_wait()?.map(|status| Some(status.success()))
+        } else if let Some(handle) = self.settings_process {
+            match unsafe { WaitForSingleObject(handle, 0) } {
+                WAIT_TIMEOUT => Some(None),
+                WAIT_OBJECT_0 => {
+                    let mut code = 0;
+                    unsafe {
+                        GetExitCodeProcess(handle, &mut code)?;
+                    }
+                    Some(Some(code == 0))
+                }
+                _ => return Err(anyhow::anyhow!("查询设置中心进程状态失败")),
+            }
+        } else {
+            return Ok(SettingsExitAction::Wait);
+        };
+        let Some(status) = status else {
+            return Ok(SettingsExitAction::Wait);
+        };
+        if status.is_none() {
+            return Ok(SettingsExitAction::Wait);
+        }
+        let window_closed = self
+            .settings_window
+            .is_none_or(|hwnd| !unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        if self.settings_child.is_none()
+            && window_closed
+            && let Some(handle) = self.settings_process.take()
+        {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+        self.settings_child = None;
+        if window_closed {
+            self.settings_window = None;
+            self.settings_close_posted = false;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), SETTINGS_SHUTDOWN_TIMER);
+        }
+        let action = settings_exit_action(self.settings_shutdown, false, status, window_closed);
+        match action {
+            SettingsExitAction::QuitCore => {
+                self.settings_shutdown = false;
+                unsafe {
+                    PostQuitMessage(0);
+                }
+            }
+            SettingsExitAction::KeepCoreRunning => {
+                self.settings_shutdown = false;
+                let code = if status == Some(false) {
+                    "非零或未知".to_owned()
+                } else {
+                    "未知".to_owned()
+                };
+                self.report(&format!("设置中心异常退出（退出码 {code}），核心保持运行"));
+            }
+            SettingsExitAction::Wait => {}
+        }
+        Ok(action)
+    }
+    fn request_settings_close(&mut self) -> Result<()> {
+        #[cfg(test)]
+        SETTINGS_EXIT_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.settings_close_posted {
+            return Ok(());
+        }
+        if self.settings_window.is_none() {
+            let _ = self.discover_settings_window()?;
+        }
+        let hwnd = self.settings_window;
+        let Some(hwnd) = hwnd else {
+            self.report_settings_issue("设置中心窗口尚未就绪，核心保持运行并等待关闭".into());
+            return Ok(());
+        };
+        if let Err(error) = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+            self.report_settings_issue(format!("无法请求设置中心关闭，核心保持运行：{error}"));
+            return Ok(());
+        }
+        self.settings_close_posted = true;
+        Ok(())
+    }
+    fn request_exit(&mut self) -> Result<()> {
+        #[cfg(test)]
+        SETTINGS_EXIT_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let found_settings = self.discover_settings_window()?;
+        match self.poll_settings_child_or_wait() {
+            SettingsExitAction::KeepCoreRunning | SettingsExitAction::QuitCore => return Ok(()),
+            SettingsExitAction::Wait => {}
+        }
+        if !found_settings && self.settings_child.is_none() && self.settings_process.is_none() {
+            unsafe { PostQuitMessage(0) };
+            return Ok(());
+        }
+        if !self.settings_shutdown {
+            self.settings_shutdown = true;
+            self.settings_close_posted = false;
+            self.settings_shutdown_reported = false;
+        }
+        self.request_settings_close()?;
+        ensure!(
+            unsafe { SetTimer(Some(self.hwnd), SETTINGS_SHUTDOWN_TIMER, 100, None) } != 0,
+            "设置中心关闭轮询定时器启动失败"
+        );
+        Ok(())
+    }
+    fn drain_ipc(&mut self, calls: &std::sync::mpsc::Receiver<server::Call>) {
+        while let Ok(call) = calls.try_recv() {
+            let reply = self
+                .request(call.owner, call.request)
+                .unwrap_or_else(|error| Reply::Error(format!("{error:#}")));
+            mouse_hook::set_radial_visible(self.radial.visible());
+            let _ = call.reply.send(reply);
+        }
     }
     fn request(&mut self, owner: u64, request: Request) -> Result<Reply> {
         use Request::*;
@@ -1455,56 +1964,62 @@ impl App {
         }
         let mut msg = MSG::default();
         loop {
-            // WM_TIMER clamps periods below 10 ms. Always drain queued Win32 messages first so
-            // low-level keyboard/mouse hooks are never starved during animations.
-            if let Some(ms) = self.radial.wait_ms() {
-                if unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                    if msg.message == WM_QUIT {
-                        return Ok(());
-                    }
-                } else if ms == 0 {
-                    msg = MSG {
-                        hwnd: self.hwnd,
-                        message: radial::FRAME,
-                        ..Default::default()
-                    };
-                } else {
-                    let ready = unsafe {
-                        MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-                    };
-                    if ready == WAIT_FAILED {
-                        let err = windows::core::Error::from_thread();
-                        let _ = self.radial.close();
-                        mouse_hook::set_radial_visible(false);
-                        self.report(&format!("消息等待异常，已自动恢复：{err}"));
-                        continue;
-                    }
-                    if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                        continue;
-                    }
-                    if msg.message == WM_QUIT {
-                        return Ok(());
-                    }
-                }
+            self.poll_settings_child_or_wait();
+            if let Err(error) = self.deliver_pending_settings_module() {
+                self.report_settings_issue(format!("无法转发设置中心模块请求：{error:#}"));
+            }
+            if IPC_PENDING.replace(HWND::default()) == self.hwnd {
+                self.drain_ipc(&calls);
+            }
+            if let Some(deferred) = take_deferred_event() {
+                msg = deferred;
             } else {
-                match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
-                    -1 => {
-                        let err = windows::core::Error::from_thread();
-                        self.report(&format!("GetMessageW 异常：{err}"));
-                        return Err(err.into());
+                // WM_TIMER clamps periods below 10 ms. Always drain queued Win32 messages first so
+                // low-level keyboard/mouse hooks are never starved during animations.
+                if let Some(ms) = self.radial.wait_ms() {
+                    if unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        if msg.message == WM_QUIT {
+                            return Ok(());
+                        }
+                    } else if ms == 0 {
+                        msg = MSG {
+                            hwnd: self.hwnd,
+                            message: radial::FRAME,
+                            ..Default::default()
+                        };
+                    } else {
+                        let ready = unsafe {
+                            MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                        };
+                        if ready == WAIT_FAILED {
+                            let err = windows::core::Error::from_thread();
+                            let _ = self.radial.close();
+                            mouse_hook::set_radial_visible(false);
+                            self.report(&format!("消息等待异常，已自动恢复：{err}"));
+                            continue;
+                        }
+                        if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                            continue;
+                        }
+                        if msg.message == WM_QUIT {
+                            return Ok(());
+                        }
                     }
-                    0 => return Ok(()),
-                    _ => {}
+                } else {
+                    match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
+                        -1 => {
+                            let err = windows::core::Error::from_thread();
+                            self.report(&format!("GetMessageW 异常：{err}"));
+                            return Err(err.into());
+                        }
+                        0 => return Ok(()),
+                        _ => {}
+                    }
                 }
             }
             if msg.message == server::WAKE && msg.hwnd == self.hwnd {
-                while let Ok(call) = calls.try_recv() {
-                    let reply = self
-                        .request(call.owner, call.request)
-                        .unwrap_or_else(|e| Reply::Error(format!("{e:#}")));
-                    mouse_hook::set_radial_visible(self.radial.visible());
-                    let _ = call.reply.send(reply);
-                }
+                IPC_PENDING.set(HWND::default());
+                self.drain_ipc(&calls);
                 continue;
             }
             let handled = self.drag_tools.search_message(&msg)
@@ -1521,7 +2036,7 @@ impl App {
                 enhance::window_enhance::cancel();
                 self.report(&format!("{e:#}"));
             }
-            if !handled && msg.message != radial::FRAME {
+            if !handled && msg.message != radial::FRAME && !is_deferred_event(msg.message) {
                 unsafe {
                     if self.picker.is_some() {
                         let _ = TranslateMessage(&msg);
@@ -1538,6 +2053,14 @@ impl App {
 pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
     register_class()?;
     let hwnd = window(WS_EX_TOOLWINDOW)?;
+    let identity = core_identity(&path)?;
+    unsafe { SetPropW(hwnd, &identity, Some(HANDLE(std::process::id() as _)))? };
+    #[cfg(test)]
+    CORE_WINDOWS.lock().unwrap().push((
+        hwnd.0 as isize,
+        unsafe { windows::Win32::System::Threading::GetCurrentThreadId() },
+        crate::ipc::pipe_name(&path)?,
+    ));
     enhance::wheel_edge::init(hwnd);
     enhance::window_enhance::init(hwnd);
     let tray = Tray::new(hwnd, &cfg)?;
@@ -1568,6 +2091,14 @@ pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
         mouse_hook: MouseHook::default(),
         picker: None,
         pending: None,
+        settings_child: None,
+        settings_window: None,
+        settings_process: None,
+        settings_pid: None,
+        settings_launch: SettingsLaunchState::default(),
+        settings_shutdown: false,
+        settings_close_posted: false,
+        settings_shutdown_reported: false,
     };
     let result = app.pump().and_then(|()| app.collect_placement());
     if app.pet_timer {
@@ -1602,6 +2133,397 @@ pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
         DestroyWindow(hwnd)?;
     }
     result
+}
+
+#[test]
+fn settings_exit_state_waits_for_child_and_keeps_core_on_failure() {
+    assert_eq!(
+        settings_exit_action(true, true, None, false),
+        SettingsExitAction::Wait
+    );
+    assert_eq!(
+        settings_exit_action(true, false, Some(true), false),
+        SettingsExitAction::Wait
+    );
+    assert_eq!(
+        settings_exit_action(true, false, Some(false), true),
+        SettingsExitAction::KeepCoreRunning
+    );
+    assert_eq!(
+        settings_exit_action(false, false, Some(false), true),
+        SettingsExitAction::KeepCoreRunning
+    );
+    assert_eq!(
+        settings_exit_action(false, false, Some(true), true),
+        SettingsExitAction::Wait
+    );
+}
+
+#[test]
+fn settings_process_query_errors_keep_core_running_and_report_once() {
+    let mut reported = false;
+    let (action, message) = settings_poll_or_wait(
+        Err(anyhow::anyhow!("injected process query failure")),
+        &mut reported,
+    );
+    assert_eq!(action, SettingsExitAction::Wait);
+    assert!(message.is_some_and(|message| {
+        message.contains("核心保持运行") && message.contains("injected process query failure")
+    }));
+
+    let (action, message) = settings_poll_or_wait(
+        Err(anyhow::anyhow!("same persistent failure")),
+        &mut reported,
+    );
+    assert_eq!(action, SettingsExitAction::Wait);
+    assert!(message.is_none(), "polling failures must not spam the user");
+}
+
+#[test]
+fn dispatched_ipc_wake_remains_pending_until_core_pump_resumes() -> Result<()> {
+    register_class()?;
+    let hwnd = window(WS_EX_TOOLWINDOW)?;
+    IPC_PENDING.set(HWND::default());
+    let mut message = MSG::default();
+    let dispatched = unsafe {
+        PostMessageW(Some(hwnd), server::WAKE, WPARAM(0), LPARAM(0))?;
+        let queued = PeekMessageW(
+            &mut message,
+            Some(hwnd),
+            server::WAKE,
+            server::WAKE,
+            PM_REMOVE,
+        )
+        .as_bool();
+        if queued {
+            DispatchMessageW(&message);
+        }
+        queued
+    };
+    let pending = IPC_PENDING.replace(HWND::default());
+    unsafe { DestroyWindow(hwnd)? };
+    assert!(dispatched, "IPC 唤醒未进入嵌套消息分发");
+    assert_eq!(pending, hwnd, "嵌套消息分发后 IPC 唤醒必须保留");
+    assert!(IPC_PENDING.get().is_invalid());
+    Ok(())
+}
+
+#[test]
+fn nested_modal_dispatch_preserves_module_wake_messages() -> Result<()> {
+    register_class()?;
+    let hwnd = window(WS_EX_TOOLWINDOW)?;
+    PENDING_MESSAGES.with(|pending| pending.borrow_mut().clear());
+    let events = [
+        crate::drag_tools::EVENT,
+        gesture::EVENT,
+        presentation::UPDATE,
+        enhance::WHEEL_EDGE_EVENT,
+        enhance::WINDOW_ENHANCE_EVENT,
+        hotkeys::side::EVENT,
+        radial::KEY,
+        FULLSCREEN_CHECK,
+        TASKBAR,
+    ];
+    for (index, event) in events.into_iter().enumerate() {
+        let word = WPARAM(index + 1);
+        let long = LPARAM(index as isize + 10);
+        let mut message = MSG::default();
+        unsafe {
+            PostMessageW(Some(hwnd), event, word, long)?;
+            ensure!(
+                PeekMessageW(&mut message, Some(hwnd), event, event, PM_REMOVE).as_bool(),
+                "唤醒消息未进入窗口队列"
+            );
+            DispatchMessageW(&message);
+        }
+        let queued = take_deferred_event().expect("嵌套分发丢失模块唤醒");
+        assert_eq!(queued.hwnd, hwnd);
+        assert_eq!(queued.message, event);
+        assert_eq!(queued.wParam, word);
+        assert_eq!(queued.lParam, long);
+        assert!(is_deferred_event(event));
+    }
+    assert!(take_deferred_event().is_none());
+    unsafe { DestroyWindow(hwnd)? };
+    Ok(())
+}
+
+#[test]
+fn core_window_class_registration_is_idempotent() -> Result<()> {
+    register_class()?;
+    register_class().context("重复初始化核心窗口类失败")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod settings_lifecycle_tests {
+    use super::*;
+    use crate::ipc::client::Client;
+    use std::{
+        cell::RefCell,
+        process::{Child, Command, Stdio},
+        sync::{Mutex, mpsc},
+        thread,
+        time::Duration,
+    };
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::core::HSTRING;
+
+    thread_local! {
+        static HELPER: RefCell<Option<(PathBuf, u32)>> = const { RefCell::new(None) };
+    }
+    static LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+
+    unsafe extern "system" fn helper_proc(
+        hwnd: HWND,
+        message: u32,
+        word: WPARAM,
+        long: LPARAM,
+    ) -> LRESULT {
+        match message {
+            WM_CLOSE => {
+                HELPER.with_borrow_mut(|state| {
+                    let (directory, count) = state.as_mut().unwrap();
+                    *count += 1;
+                    std::fs::write(directory.join("close-count"), count.to_string()).unwrap();
+                });
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                let ready = HELPER.with_borrow(|state| {
+                    let (directory, count) = state.as_ref().unwrap();
+                    *count > 0 && directory.join("continue").is_file()
+                });
+                if ready {
+                    unsafe { PostQuitMessage(0) };
+                }
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, message, word, long) },
+        }
+    }
+
+    #[test]
+    #[ignore = "Child-process fixture: requires settings window lifecycle handshake paths."]
+    fn settings_window_helper() -> Result<()> {
+        let directory = std::env::var_os("MOUSEINC_X_SETTINGS_HELPER")
+            .context("settings child fixture requires MOUSEINC_X_SETTINGS_HELPER")?;
+        let directory = PathBuf::from(directory);
+        let path = directory.join("MouseInc-X.json");
+        let identity = HSTRING::from(format!(
+            "MouseIncX.Settings.v1.{}.{}",
+            env!("CARGO_PKG_VERSION"),
+            crate::ipc::pipe_name(&path)?
+        ));
+        let instance = unsafe { GetModuleHandleW(None)? };
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(helper_proc),
+            hInstance: instance.into(),
+            lpszClassName: w!("MouseIncX.Settings.LifecycleTest"),
+            ..Default::default()
+        };
+        ensure!(unsafe { RegisterClassW(&class) } != 0, "helper class");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.lpszClassName,
+                SETTINGS_TITLE,
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )?
+        };
+        HELPER.with(|state| *state.borrow_mut() = Some((directory.clone(), 0)));
+        unsafe {
+            SetPropW(hwnd, &identity, Some(HANDLE(std::process::id() as _)))?;
+            ensure!(SetTimer(Some(hwnd), 91, 20, None) != 0, "helper timer");
+        }
+        std::fs::write(directory.join("ready"), format!("{}", hwnd.0 as usize))?;
+        let mut message = MSG::default();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if message.message == WM_QUIT {
+                    break;
+                }
+                unsafe { DispatchMessageW(&message) };
+            } else {
+                ensure!(Instant::now() < deadline, "helper watchdog expired");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        unsafe {
+            KillTimer(Some(hwnd), 91)?;
+            DestroyWindow(hwnd)?;
+        }
+        if directory.join("fail-exit").is_file() {
+            std::process::exit(19);
+        }
+        Ok(())
+    }
+
+    struct Helper(Child);
+
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn wait_until(mut predicate: impl FnMut() -> bool) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !predicate() {
+            ensure!(
+                Instant::now() < deadline,
+                "settings lifecycle watchdog expired"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn external_settings_shutdown(failing: bool) -> Result<()> {
+        let _guard = LIFECYCLE_LOCK.lock().unwrap();
+        SETTINGS_EXIT_REQUESTS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("MouseInc-X.json");
+        let config = Config {
+            setup_pending: false,
+            ..Config::default()
+        };
+        crate::config::save(&path, &config)?;
+        if failing {
+            std::fs::write(directory.path().join("fail-exit"), [])?;
+        }
+        let mut helper = Helper(
+            Command::new(std::env::current_exe()?)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "app::settings_lifecycle_tests::settings_window_helper",
+                    "--nocapture",
+                ])
+                .env("MOUSEINC_X_SETTINGS_HELPER", directory.path())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+        wait_until(|| directory.path().join("ready").is_file()).context("等待设置 helper ready")?;
+        let helper_hwnd = HWND(
+            std::fs::read_to_string(directory.path().join("ready"))?.parse::<usize>()? as *mut _,
+        );
+        let helper_identity = settings_identity(&path)?;
+        let marker = unsafe { GetPropW(helper_hwnd, &helper_identity) };
+        ensure!(
+            marker.0 as usize != 0,
+            "helper identity marker missing before core starts"
+        );
+        ensure!(
+            context::process_path(helper_hwnd)? == std::env::current_exe()?.to_string_lossy(),
+            "helper process path differs"
+        );
+        ensure!(
+            find_settings_window(&path)? == Some(helper_hwnd),
+            "core enumeration did not find helper HWND"
+        );
+        let worker_path = path.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            started_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            let result = run(worker_path, config);
+            finished_tx
+                .send(result.map_err(|error| format!("{error:#}")))
+                .unwrap();
+        });
+        let thread_id = started_rx.recv_timeout(Duration::from_secs(4))?;
+        let result = (|| -> Result<()> {
+            wait_until(|| Client::connect(&path).is_ok()).context("等待核心 IPC")?;
+            wait_until(|| {
+                CORE_WINDOWS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, _, pipe)| pipe == &crate::ipc::pipe_name(&path).unwrap())
+            })
+            .context("等待核心泵窗口")?;
+            let (core_value, pump_thread, _) = CORE_WINDOWS
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(_, _, pipe)| pipe == &crate::ipc::pipe_name(&path).unwrap())
+                .unwrap()
+                .to_owned();
+            let core = HWND(core_value as *mut _);
+            ensure!(!core.is_invalid(), "core HWND was not published");
+            let identity = core_identity(&path)?;
+            ensure!(
+                unsafe { GetPropW(core, &identity) }.0 as usize == std::process::id() as usize,
+                "published HWND belongs to another process"
+            );
+            let mut core_pid = 0;
+            let core_thread = unsafe { GetWindowThreadProcessId(core, Some(&mut core_pid)) };
+            ensure!(
+                core_thread == pump_thread
+                    && pump_thread == thread_id
+                    && core_pid == std::process::id(),
+                "core HWND owner does not match pump worker: window={core_thread}, pump={pump_thread}, worker={thread_id}, pid={core_pid}"
+            );
+            unsafe { PostMessageW(Some(core), WM_CLOSE, WPARAM(0), LPARAM(0))? };
+            wait_until(|| SETTINGS_EXIT_REQUESTS.load(std::sync::atomic::Ordering::Relaxed) > 0)
+                .context("等待核心路由 WM_CLOSE")?;
+            wait_until(|| directory.path().join("close-count").is_file())
+                .context("等待 WM_CLOSE")?;
+            ensure!(
+                matches!(Client::connect(&path)?.request(Request::Ping)?, Reply::Ok),
+                "core must keep serving while settings refuses close"
+            );
+            thread::sleep(Duration::from_millis(250));
+            ensure!(
+                std::fs::read_to_string(directory.path().join("close-count"))? == "1",
+                "close must not be repeatedly posted while the user resolves a save error"
+            );
+            std::fs::write(directory.path().join("continue"), [])?;
+            wait_until(|| helper.0.try_wait().is_ok_and(|status| status.is_some()))
+                .context("等待设置 helper 退出")?;
+            if failing {
+                ensure!(
+                    matches!(Client::connect(&path)?.request(Request::Ping)?, Reply::Ok),
+                    "abnormal settings exit must leave the core running"
+                );
+                unsafe { PostMessageW(Some(core), WM_CLOSE, WPARAM(0), LPARAM(0))? };
+            }
+            let result = finished_rx.recv_timeout(Duration::from_secs(4))?;
+            ensure!(result.is_ok(), "core failed: {result:?}");
+            Ok(())
+        })();
+        if result.is_err() {
+            unsafe {
+                let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            let _ = finished_rx.recv_timeout(Duration::from_secs(4));
+        }
+        worker.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn external_settings_close_waits_for_window_completion_and_keeps_ipc_alive() -> Result<()> {
+        external_settings_shutdown(false)
+    }
+
+    #[test]
+    fn abnormal_external_settings_exit_keeps_the_core_running() -> Result<()> {
+        external_settings_shutdown(true)
+    }
 }
 
 #[test]
@@ -1677,3 +2599,7 @@ fn has_volume_feedback(actions: &[Action], cfg: &Config) -> bool {
             _ => actions::volume_op(action).is_some(),
         })
 }
+
+#[cfg(test)]
+#[path = "app/settings_launch_tests.rs"]
+mod settings_launch_tests;

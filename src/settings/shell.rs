@@ -4,6 +4,7 @@ use component::{
     IndexPath, Selectable,
     select::{Select, SelectEvent, SelectState},
 };
+use gpui_kit::component::WindowExt as _;
 
 fn sync_dwm_dark_mode(dark: bool, preset: crate::config::ThemePreset) {
     use crate::config::ThemePreset;
@@ -690,6 +691,10 @@ fn parse_number<T: std::str::FromStr + PartialOrd>(
         .filter(|value| range.contains(value))
 }
 
+fn can_handle_history_shortcut(_has_no_invalid_numeric_draft: bool, input_focused: bool) -> bool {
+    !input_focused
+}
+
 impl Settings {
     pub fn hotkey_recorder_btn(
         &self,
@@ -747,9 +752,7 @@ impl Settings {
                             s.changed();
                         }
                     }
-                    InputEvent::Blur if s.numbers.remove(key).is_some() => {
-                        s.controls.inputs.remove(key);
-                    }
+                    InputEvent::Blur if s.numbers.contains_key(key) => {}
                     _ => return,
                 }
                 cx.notify();
@@ -1448,7 +1451,9 @@ impl Render for Settings {
                     s.palette_key(&e.keystroke.key, w, c);
                     return;
                 }
-                if e.keystroke.modifiers.control && s.numbers.is_empty() {
+                if e.keystroke.modifiers.control
+                    && can_handle_history_shortcut(s.numbers.is_empty(), w.has_focused_input(c))
+                {
                     let key = e.keystroke.key.as_str();
                     let shift = e.keystroke.modifiers.shift;
                     if key == "z" && !shift {
@@ -1493,6 +1498,12 @@ mod tests {
         assert_eq!(parse_number(" 48 ", &(2_u32..=48)), Some(48));
         assert_eq!(parse_number("NaN", &(1.0_f32..=12.0)), None);
         assert_eq!(parse_number("2.5", &(1.0_f32..=12.0)), Some(2.5));
+    }
+
+    #[::core::prelude::v1::test]
+    fn invalid_numeric_draft_does_not_block_history_after_blur() {
+        assert!(can_handle_history_shortcut(false, false));
+        assert!(!can_handle_history_shortcut(false, true));
     }
 
     #[::core::prelude::v1::test]

@@ -162,6 +162,10 @@ pub(crate) fn raise_topmost(window: HWND) -> Result<()> {
 }
 
 impl Overlay {
+    pub(crate) fn raise_topmost(&self) -> Result<()> {
+        raise_topmost(self.0)
+    }
+
     #[cfg(feature = "settings-ui")]
     pub(crate) fn interactive() -> Result<Self> {
         let flags = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;

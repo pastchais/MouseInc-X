@@ -314,6 +314,38 @@ pub fn save(path: &Path, cfg: &Config) -> Result<()> {
 
 fn write_lock(path: &Path) -> Result<fs::File> {
     check_path(path)?;
+    storage::reject_redirect(path)?;
+    #[cfg(test)]
+    if let Some(hook) = WRITE_LOCK_PRECHECK_HOOK.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+    write_lock_unchecked(path)
+}
+
+#[cfg(test)]
+thread_local! {
+    static WRITE_LOCK_PRECHECK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_write_lock_precheck_hook(hook: impl FnOnce() + 'static) {
+    WRITE_LOCK_PRECHECK_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn write_lock_unchecked(path: &Path) -> Result<fs::File> {
+    let lock = acquire_write_lock(path)?;
+    storage::reject_redirect(path)?;
+    Ok(lock)
+}
+
+#[cfg(any(feature = "settings-ui", test))]
+pub(crate) fn write_lock_for_migration(path: &Path) -> Result<fs::File> {
+    acquire_write_lock(path)
+}
+
+fn acquire_write_lock(path: &Path) -> Result<fs::File> {
+    check_path(path)?;
     let directory = path.parent().context("无效配置目录")?.join(".backups");
     fs::create_dir_all(&directory)?;
     let lock = fs::File::options()

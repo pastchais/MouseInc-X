@@ -3,10 +3,17 @@ use ab_glyph::{Font, FontRef, ScaleFont, point};
 use anyhow::{Context, Result, ensure};
 use gif::{Encoder, Frame, Repeat};
 use std::{
-    fs::{self, File},
-    path::{Path, PathBuf},
+    fs,
+    io::Write,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    path::{Component, Path, PathBuf},
 };
+use tempfile::NamedTempFile;
 use tiny_skia::*;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 
 pub const SIZE: u32 = 280;
 pub const FRAME_COUNT: usize = 21;
@@ -35,6 +42,133 @@ pub fn default_gif_path(config_path: &Path, sign: &str) -> PathBuf {
         .join("exports")
         .join("gestures");
     dir.join(format!("{}.gif", sanitize_sign_filename(sign)))
+}
+
+fn lock_export_directory(directory: &Path) -> Result<fs::File> {
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(directory)
+        .with_context(|| format!("锁定手势导出目录失败：{}", directory.display()))?;
+    let metadata = handle
+        .metadata()
+        .with_context(|| format!("读取手势导出目录失败：{}", directory.display()))?;
+    ensure!(
+        metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+        "手势导出目录不能是链接或普通文件：{}",
+        directory.display()
+    );
+    Ok(handle)
+}
+
+fn resolve_export_path(
+    config_path: &Path,
+    requested_path: Option<&str>,
+    sign: &str,
+) -> Result<(PathBuf, Vec<fs::File>)> {
+    let requested = requested_path
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("{}.gif", sanitize_sign_filename(sign))));
+    ensure!(
+        !requested
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::CurDir)),
+        "GIF 文件必须直接保存到手势导出目录"
+    );
+    let filename = requested.file_name().context("GIF 文件名无效")?;
+    let filename_text = filename.to_str().context("GIF 文件名必须是有效文本")?;
+    ensure!(
+        !filename_text.ends_with([' ', '.'])
+            && !filename_text
+                .chars()
+                .any(|character| character.is_control() || r#"<>:"/\|?*"#.contains(character)),
+        "手势导出目录中的 GIF 文件名包含无效字符"
+    );
+    let stem = filename_text
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let numbered_device = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|number| {
+            matches!(
+                number,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        });
+    ensure!(
+        !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") && !numbered_device,
+        "手势导出目录中的 GIF 文件名不能使用设备名称"
+    );
+    ensure!(
+        requested
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("gif")),
+        "手势导出目录只接受 .gif 文件"
+    );
+    let config_dir = config_path.parent().context("配置文件没有父目录")?;
+    let config_dir = fs::canonicalize(config_dir)
+        .with_context(|| format!("解析配置目录失败：{}", config_dir.display()))?;
+    let mut directory_handles = vec![lock_export_directory(&config_dir)?];
+    let exports_dir = config_dir.join("exports");
+    let output_dir = exports_dir.join("gestures");
+    for directory in [&exports_dir, &output_dir] {
+        match fs::create_dir(directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("创建手势导出目录失败：{}", directory.display()));
+            }
+        }
+        directory_handles.push(lock_export_directory(directory)?);
+    }
+    if requested.is_absolute() {
+        let requested_parent = requested.parent().context("GIF 文件路径无效")?;
+        let requested_parent = fs::canonicalize(requested_parent)
+            .with_context(|| format!("解析 GIF 文件目录失败：{}", requested_parent.display()))?;
+        ensure!(
+            crate::config::storage::paths_equal(&requested_parent, &output_dir),
+            "GIF 文件必须直接保存到手势导出目录"
+        );
+    } else {
+        ensure!(
+            requested.components().count() == 1,
+            "GIF 文件必须直接保存到手势导出目录"
+        );
+    }
+    let output = output_dir.join(filename);
+    match fs::symlink_metadata(&output) {
+        Ok(metadata) => ensure!(
+            metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
+            "GIF 输出目标必须是普通文件：{}",
+            output.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("读取 GIF 输出目标失败：{}", output.display()));
+        }
+    }
+    Ok((output, directory_handles))
+}
+
+pub fn export_for_mcp(
+    config_path: &Path,
+    requested_path: Option<&str>,
+    points: &[[f32; 2]],
+    sign: &str,
+    label: Option<&str>,
+    pal: &BrandPalette,
+) -> Result<(PathBuf, usize)> {
+    let (path, _directory_handles) = resolve_export_path(config_path, requested_path, sign)?;
+    let count = export_to_file(&path, points, sign, label, pal)?;
+    Ok((path, count))
 }
 
 fn resample(points: &[[f32; 2]], count: usize) -> Vec<[f32; 2]> {
@@ -368,11 +502,28 @@ pub fn export_to_file(
     pal: &BrandPalette,
 ) -> Result<usize> {
     let bytes = encode_gif(points, sign, label, pal)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut f = File::create(path).with_context(|| format!("创建 GIF 文件 {}", path.display()))?;
-    std::io::Write::write_all(&mut f, &bytes)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("创建 GIF 目录 {}", parent.display()))?;
+
+    let mut temporary = NamedTempFile::new_in(parent)
+        .with_context(|| format!("在 {} 创建 GIF 临时文件失败", parent.display()))?;
+    temporary
+        .write_all(&bytes)
+        .with_context(|| format!("写入 GIF 临时文件 {} 失败", temporary.path().display()))?;
+    temporary
+        .flush()
+        .with_context(|| format!("刷新 GIF 临时文件 {} 失败", temporary.path().display()))?;
+    temporary
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("同步 GIF 临时文件 {} 失败", temporary.path().display()))?;
+    temporary
+        .persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("替换 GIF 文件 {} 失败", path.display()))?;
     Ok(bytes.len())
 }
 
@@ -380,6 +531,176 @@ pub fn export_to_file(
 mod tests {
     use super::*;
     use crate::config::ThemeConfig;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    fn export_test_gif(path: &Path) -> Result<usize> {
+        export_to_file(
+            path,
+            &[[0.0, 10.0], [10.0, 0.0]],
+            "UP-RIGHT",
+            None,
+            &BrandPalette::resolve(&ThemeConfig::default()),
+        )
+    }
+
+    #[test]
+    fn mcp_export_paths_reject_traversal_streams_devices_and_other_extensions() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config_path = directory.path().join("MouseInc-X.json");
+        for requested in [
+            r"..\outside.gif",
+            r"nested\..\gesture.gif",
+            "other.txt",
+            "gesture.gif:stream.gif",
+            "CON.gif",
+            "LPT9.gif",
+            "gesture.gif ",
+            "gesture.gif.",
+            "bad\0.gif",
+        ] {
+            assert!(
+                resolve_export_path(&config_path, Some(requested), "UP").is_err(),
+                "accepted unsafe export path {requested:?}"
+            );
+        }
+        assert_eq!(fs::read_dir(directory.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_export_accepts_absolute_verbatim_and_case_variant_paths() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config_path = directory.path().join("MouseInc-X.json");
+        let (initial, handles) = resolve_export_path(&config_path, Some("custom.gif"), "UP")?;
+        drop(handles);
+        let ordinary = default_gif_path(&config_path, "custom");
+        let uppercase = ordinary.to_string_lossy().to_ascii_uppercase();
+        for requested in [
+            ordinary.to_string_lossy().into_owned(),
+            initial.to_string_lossy().into_owned(),
+            uppercase,
+        ] {
+            let (resolved, _handles) = resolve_export_path(&config_path, Some(&requested), "UP")?;
+            assert!(crate::config::storage::paths_equal(&resolved, &initial));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_export_keeps_the_output_directory_locked_until_write_finishes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config_path = directory.path().join("MouseInc-X.json");
+        let (output, handles) = resolve_export_path(&config_path, Some("custom.gif"), "UP")?;
+        let parent = output.parent().unwrap();
+        let moved = parent.with_file_name("replaced");
+        assert!(fs::rename(parent, &moved).is_err());
+        export_test_gif(&output)?;
+        drop(handles);
+        fs::rename(parent, &moved)?;
+        assert!(fs::read(moved.join("custom.gif"))?.starts_with(b"GIF89a"));
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_export_rejects_directory_junctions() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let exports = directory.path().join("exports");
+        fs::create_dir(&exports)?;
+        let junction = exports.join("gestures");
+        let powershell = PathBuf::from(std::env::var_os("SystemRoot").context("缺少 SystemRoot")?)
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let result = std::process::Command::new(powershell)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path $env:MOUSEINC_TEST_GIF_LINK -Target $env:MOUSEINC_TEST_GIF_TARGET | Out-Null",
+            ])
+            .env("MOUSEINC_TEST_GIF_LINK", &junction)
+            .env("MOUSEINC_TEST_GIF_TARGET", outside.path())
+            .output()
+            .context("目录链接回归未执行：无法启动 Windows PowerShell")?;
+        ensure!(
+            result.status.success(),
+            "目录链接回归未执行：创建 junction 失败：{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let refused = resolve_export_path(
+            &directory.path().join("MouseInc-X.json"),
+            Some("gesture.gif"),
+            "UP",
+        )
+        .unwrap_err();
+        fs::remove_dir(&junction)?;
+        assert!(refused.to_string().contains("不能是链接"));
+        assert_eq!(fs::read_dir(outside.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn export_creates_parents_and_replaces_only_with_complete_gif() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let output = directory.path().join("nested").join("gesture.gif");
+        let count = export_test_gif(&output)?;
+        let expected = fs::read(&output)?;
+        assert!(expected.starts_with(b"GIF89a"));
+        assert_eq!(count, expected.len());
+
+        fs::write(&output, b"previous complete file")?;
+        assert_eq!(export_test_gif(&output)?, count);
+        assert_eq!(fs::read(&output)?, expected);
+        assert_eq!(fs::read_dir(output.parent().unwrap())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn export_parent_file_error_identifies_the_parent_path() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let parent = directory.path().join("ordinary-file");
+        fs::write(&parent, b"keep parent")?;
+        let output = parent.join("gesture.gif");
+
+        let error = export_test_gif(&output).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(parent.to_str().unwrap()),
+            "error must identify the failed parent path: {error:#}"
+        );
+        assert_eq!(fs::read(&parent)?, b"keep parent");
+        Ok(())
+    }
+
+    #[test]
+    fn export_failed_replacement_preserves_the_old_file_and_cleans_temporary_files() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let output = directory.path().join("gesture.gif");
+        let original = b"previous complete file";
+        fs::write(&output, original)?;
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&output)?;
+
+        let error = export_test_gif(&output).unwrap_err();
+        assert!(format!("{error:#}").contains(output.to_str().unwrap()));
+        assert_eq!(fs::read(&output)?, original);
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+        drop(locked);
+        Ok(())
+    }
+
+    #[test]
+    fn export_accepts_a_relative_filename() -> Result<()> {
+        let output = tempfile::NamedTempFile::new_in(".")?.into_temp_path();
+        let relative = Path::new(output.file_name().unwrap());
+
+        let count = export_test_gif(relative)?;
+        let bytes = fs::read(relative)?;
+        assert_eq!(count, bytes.len());
+        assert!(bytes.starts_with(b"GIF89a"));
+        Ok(())
+    }
 
     #[test]
     fn encodes_valid_animated_gif89a_and_decodes_frames() {

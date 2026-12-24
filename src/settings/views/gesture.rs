@@ -241,12 +241,34 @@ impl Settings {
             source: schemes::Source::Pack(pack),
             ..schemes::Options::default()
         };
-        let plan = schemes::preview_global(&self.draft, &options)?;
-        ensure!(
-            plan.rows.iter().any(|row| !row.same),
-            "已包含该手势包的全部规则"
-        );
-        Ok(plan)
+        schemes::preview_global(&self.draft, &options)
+    }
+
+    fn global_pack_status(&self, pack: schemes::Pack) -> Result<String> {
+        let plan = self.global_pack_preview(pack)?;
+        let total = plan.rows.len();
+        let configured = plan.rows.iter().filter(|row| row.same).count();
+        Ok(format!("已配置 {configured}/{total} 条"))
+    }
+
+    fn global_pack_row(&self, item: &schemes::Row, cx: &Context<Self>) -> Div {
+        let status = if item.same {
+            "已有"
+        } else if item.conflict {
+            "冲突"
+        } else {
+            "新增"
+        };
+        let detail = if item.conflict && !item.same {
+            format!("原：{} → 新：{}", item.current, item.proposed)
+        } else {
+            item.proposed.clone()
+        };
+        row()
+            .items_start()
+            .child(kbd(schemes::gesture_label(&item.sign), cx))
+            .child(col().gap_0().flex_1().child(note(detail, cx)))
+            .child(note(status, cx))
     }
 
     fn apply_global_pack(&mut self, pack: schemes::Pack, overwrite: bool) -> Result<()> {
@@ -651,45 +673,64 @@ impl Settings {
             let mut pack_list = col().gap_1();
             for pack in schemes::Pack::ALL {
                 let label = pack.label();
-                let description = pack.description();
+                let title = format!("{} · {} 条", label, schemes::rule_count(pack));
+                let status = match self.global_pack_status(pack) {
+                    Ok(status) => note(status, cx),
+                    Err(error) => {
+                        note(format!("预览失败：{error:#}"), cx).text_color(cx.theme().danger)
+                    }
+                };
+                let examples = schemes::pack_examples(pack)
+                    .into_iter()
+                    .map(|(sign, name)| format!("{sign} {name}"))
+                    .collect::<Vec<_>>()
+                    .join("　");
                 pack_list = pack_list.child(
                     row()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .child(link_btn(
-                            cx,
-                            format!("global-pack-{pack:?}"),
-                            label,
-                            move |state| {
+                        .child(
+                            link_btn(cx, format!("global-pack-{pack:?}"), title, move |state| {
                                 state.pending_global_pack = Some(pack);
                                 Ok(())
-                            },
-                        ))
-                        .child(note(description, cx)),
+                            })
+                            .aria_label(format!(
+                                "查看{}：{}",
+                                pack.label(),
+                                pack.description()
+                            )),
+                        )
+                        .child(status)
+                        .child(note(examples, cx)),
                 );
             }
             packs = packs.child(heading("手势包")).child(pack_list);
             if let Some(pack) = self.pending_global_pack {
-                let mut confirmation = row().flex_wrap();
+                let mut confirmation = col().gap_2();
                 match self.global_pack_preview(pack) {
                     Ok(plan) => {
                         let conflicts = plan.rows.iter().filter(|entry| entry.conflict).count();
-                        let summary = if conflicts > 0 {
-                            format!(
-                                "「{}」新增 {} 条，冲突 {conflicts} 条",
-                                pack.label(),
-                                plan.added
-                            )
-                        } else {
-                            format!("套用「{}」并新增 {} 条规则？", pack.label(), plan.added)
-                        };
-                        confirmation = confirmation.child(summary);
+                        let existing = plan.rows.iter().filter(|entry| entry.same).count();
+                        confirmation = confirmation.child(heading(format!(
+                            "{} · 新增 {} · 冲突 {} · 已有 {}",
+                            pack.label(),
+                            plan.added,
+                            conflicts,
+                            existing
+                        )));
+                        let mut details = col().gap_1();
+                        for item in &plan.rows {
+                            details = details.child(self.global_pack_row(item, cx));
+                        }
+                        confirmation = confirmation.child(details);
+                        let mut actions = row().flex_wrap();
                         if plan.added > 0 {
-                            confirmation = confirmation.child(button(
+                            actions = actions.child(button(
                                 cx,
                                 "global-pack-skip",
                                 if conflicts > 0 {
-                                    "跳过冲突套用"
+                                    "只添加新手势"
                                 } else {
                                     "确认套用"
                                 },
@@ -697,25 +738,26 @@ impl Settings {
                             ));
                         }
                         if conflicts > 0 {
-                            confirmation = confirmation.child(button(
+                            actions = actions.child(button(
                                 cx,
                                 "global-pack-overwrite",
-                                "覆盖并套用",
+                                "替换冲突并添加",
                                 move |state| state.apply_global_pack(pack, true),
                             ));
                         }
+                        confirmation = confirmation.child(actions);
                     }
                     Err(error) => confirmation = confirmation.child(note(error.to_string(), cx)),
                 }
-                packs = packs.child(confirmation.child(link_btn(
+                packs = packs.child(card(cx).child(confirmation.child(row().child(link_btn(
                     cx,
                     "global-pack-cancel",
-                    "取消",
+                    "收起",
                     |state| {
                         state.pending_global_pack = None;
                         Ok(())
                     },
-                )));
+                )))));
             }
         }
         let app_pack_target = self.trial_app.clone().or_else(|| {

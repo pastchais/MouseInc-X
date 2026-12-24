@@ -46,7 +46,20 @@ use windows::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::{DataExchange::*, Memory::*, Ole::*},
+    UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW, WM_USER},
 };
+
+pub(crate) fn wait_hook_messages(duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        let mut message = MSG::default();
+        unsafe {
+            let _ = PeekMessageW(&mut message, None, WM_USER, WM_USER, PM_NOREMOVE);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        sleep(remaining.min(Duration::from_millis(1)));
+    }
+}
 
 struct Clipboard;
 impl Clipboard {
@@ -56,7 +69,7 @@ impl Clipboard {
             match unsafe { OpenClipboard(Some(owner)) } {
                 Ok(()) => return Ok(Self),
                 Err(e) if start.elapsed() >= Duration::from_millis(60) => return Err(e.into()),
-                _ => sleep(Duration::from_millis(3)),
+                _ => wait_hook_messages(Duration::from_millis(3)),
             }
         }
     }
@@ -161,7 +174,7 @@ fn selected(owner: HWND, target: HWND) -> Result<String> {
         if start.elapsed() >= Duration::from_millis(150) {
             bail!("150 ms 内未复制到选中文字");
         }
-        sleep(Duration::from_millis(3));
+        wait_hook_messages(Duration::from_millis(3));
     }
     let copied_seq = sequence();
     let clipboard = Clipboard::open(owner)?;
@@ -177,6 +190,15 @@ pub fn selected_text(owner: HWND, target: HWND) -> Result<String> {
 pub fn clipboard_text(owner: HWND) -> Result<String> {
     Clipboard::open(owner)?.text()
 }
+
+pub(crate) fn validate_cmd_data(value: &str) -> Result<()> {
+    ensure!(
+        !value.chars().any(char::is_control),
+        "剪贴板或选区内容包含无法安全传递给 cmd.exe 的控制字符"
+    );
+
+    Ok(())
+}
 pub fn copy_text(owner: HWND, text: &str) -> Result<()> {
     Clipboard::open(owner)?.write_text(text).map(drop)
 }
@@ -191,12 +213,171 @@ pub fn paste(owner: HWND, target: HWND, text: &str) -> Result<()> {
     drop(clipboard);
     let written = sequence();
     let sent = input_sim::chord(target, "Ctrl+V");
-    sleep(Duration::from_millis(100));
+    wait_hook_messages(Duration::from_millis(100));
     let clipboard = Clipboard::open(owner)?;
     if sequence() == written {
         clipboard.restore(backup)?;
     }
     sent
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{Action, Config},
+        modules::context::InvocationContext,
+    };
+    use std::{fs, path::Path, sync::Mutex, thread, time::Instant};
+
+    static CLIPBOARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ClipboardOwner(HWND);
+
+    impl ClipboardOwner {
+        fn new() -> Result<Self> {
+            let window = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::CreateWindowExW(
+                    Default::default(),
+                    windows::core::w!("STATIC"),
+                    windows::core::w!("MouseInc clipboard test"),
+                    windows::Win32::UI::WindowsAndMessaging::WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?.into()),
+                    None,
+                )?
+            };
+            Ok(Self(window))
+        }
+    }
+
+    impl Drop for ClipboardOwner {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+            }
+        }
+    }
+
+    fn execute_with_clipboard(command: String, text: &str) -> Result<()> {
+        let _lock = CLIPBOARD_TEST_LOCK.lock().unwrap();
+        let completion_directory = tempfile::tempdir()?;
+        let completion = completion_directory.path().join("completed");
+        let owner = ClipboardOwner::new()?;
+        let clipboard = Clipboard::open(owner.0)?;
+        let backup = clipboard.snapshot()?;
+        clipboard.write_text(text)?;
+        let written = sequence();
+        drop(clipboard);
+
+        let action = Action::RunCommand {
+            command: format!("{command}&type nul > \"{}\"", completion.display()),
+            hidden: true,
+        };
+        let result = crate::actions::execute(
+            owner.0,
+            &InvocationContext::default(),
+            &action,
+            &Config::default(),
+        );
+        let clipboard = Clipboard::open(owner.0)?;
+        if sequence() == written {
+            clipboard.restore(backup)?;
+        }
+        result?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !completion.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        ensure!(completion.exists(), "RunCommand 测试子进程没有完成");
+        Ok(())
+    }
+
+    fn wait_for_output_or_marker(output: &Path, marker: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !output.exists() && !marker.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn clipboard_special_characters_are_literal_shell_data() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("clipboard-output.txt");
+        let marker = dir.path().join("clipboard-injected.txt");
+        let text = format!("literal & echo injected > \"{}\" & tail", marker.display());
+        let command = format!("echo %clipboard% > \"{}\"", output.display());
+
+        execute_with_clipboard(command, &text)?;
+        wait_for_output_or_marker(&output, &marker);
+
+        assert!(!marker.exists(), "clipboard data executed a second command");
+        assert_eq!(fs::read_to_string(output)?.trim_end(), text);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_clipboard_value_is_preserved() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let empty_output = dir.path().join("empty.txt");
+        let result = execute_with_clipboard(
+            format!("echo %clipboard% > \"{}\"", empty_output.display()),
+            "",
+        );
+        result?;
+        wait_for_output_or_marker(&empty_output, &dir.path().join("unexpected-marker"));
+        assert_eq!(fs::read_to_string(empty_output)?, "\r\n");
+        Ok(())
+    }
+
+    #[test]
+    fn control_clipboard_value_is_rejected_instead_of_reported_success() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("unicode.txt");
+        let result = execute_with_clipboard(
+            format!("echo %clipboard% > \"{}\"", output.display()),
+            concat!("line", "\r", "\n", "next"),
+        );
+        assert!(
+            result.is_err(),
+            "control characters must be rejected explicitly"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_clipboard_value_is_accepted() {
+        assert!(validate_cmd_data("中文用户目录🐈").is_ok());
+    }
+
+    #[test]
+    fn explicit_run_command_operators_do_not_change_clipboard_data() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("explicit-shell-output.txt");
+        let marker = dir.path().join("explicit-shell-injected.txt");
+        let text = format!("literal & echo injected > \"{}\" & tail", marker.display());
+        let command = format!(
+            "echo begin > \"{}\" && echo %clipboard% >> \"{}\" && echo end >> \"{}\"",
+            output.display(),
+            output.display(),
+            output.display()
+        );
+
+        execute_with_clipboard(command, &text)?;
+        wait_for_output_or_marker(&output, &marker);
+
+        assert!(!marker.exists(), "clipboard data executed a second command");
+        assert_eq!(
+            fs::read_to_string(output)?,
+            format!("begin  \r\n{text}  \r\nend \r\n")
+        );
+        Ok(())
+    }
 }
 
 impl Clipboard {

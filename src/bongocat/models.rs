@@ -15,13 +15,17 @@ use std::{
 use tempfile::TempDir;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
+fn is_model_manifest_name(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".model3.json")
+}
+
 fn manifest(root: &Path) -> Result<PathBuf> {
     let mut path = None;
     for file in
         fs::read_dir(root).with_context(|| format!("无法读取桌宠目录 {}", root.display()))?
     {
         let file = file?;
-        if file.file_name().to_string_lossy().ends_with(".model3.json") {
+        if is_model_manifest_name(&file.file_name().to_string_lossy()) {
             ensure!(path.is_none(), "桌宠目录中只能有一个 .model3.json 文件");
             path = Some(file.path());
         }
@@ -164,11 +168,7 @@ fn copy_package(
             );
             limits.maximum_package_bytes -= meta.len();
             limits.maximum_file_count -= 1;
-            if !entry
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".model3.json")
-            {
+            if !is_model_manifest_name(&entry.file_name().to_string_lossy()) {
                 fs::copy(entry.path(), dest)?;
             }
         }
@@ -224,7 +224,7 @@ pub(crate) fn import_model(path: &Path) -> Result<String> {
     let folder = if path.is_file() {
         ensure!(
             path.file_name()
-                .is_some_and(|name| name.to_string_lossy().ends_with(".model3.json")),
+                .is_some_and(|name| is_model_manifest_name(&name.to_string_lossy())),
             "请选择 .model3.json 文件或模型目录"
         );
         path.parent().context("无法确定桌宠模型目录")?
@@ -237,6 +237,14 @@ pub(crate) fn import_model(path: &Path) -> Result<String> {
         .to_str()
         .context("桌宠模型路径不是有效的 Unicode")?
         .to_owned())
+}
+
+#[cfg(test)]
+#[test]
+fn model_manifest_extension_is_case_insensitive() {
+    assert!(is_model_manifest_name("cat.model3.json"));
+    assert!(is_model_manifest_name("CAT.MODEL3.JSON"));
+    assert!(!is_model_manifest_name("cat.model.json"));
 }
 
 #[cfg(any(feature = "settings-ui", test))]

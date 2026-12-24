@@ -32,6 +32,130 @@ fn from_chrome() -> Options {
 }
 
 #[test]
+fn pack_choice_labels_and_descriptions_identify_all_six_uses() {
+    let choices = Pack::ALL.map(|pack| (pack.label(), pack.description()));
+    assert_eq!(
+        choices,
+        [
+            ("日常操作", "常用网页与窗口基础操作"),
+            ("浏览器", "浏览器导航、刷新与标签页"),
+            ("文件资源管理器", "文件夹导航、刷新与新建目录"),
+            ("VS Code", "VS Code 编辑位置与命令面板"),
+            ("窗口布局", "窗口分屏、居中与布局恢复"),
+            ("媒体控制", "音量、静音与媒体播放控制"),
+        ]
+    );
+}
+
+#[test]
+fn pack_examples_use_readable_gesture_labels() {
+    assert_eq!(gesture_label("DOWN-UP"), "↓↑");
+    assert_eq!(gesture_label("\\ UP"), "↖");
+    assert_eq!(gesture_label("WheelSwitchDown"), "轮↓");
+    let examples = pack_examples(Pack::Browser);
+    assert_eq!(examples.len(), 3);
+    assert_eq!(examples[0], ("←".into(), "后退".into()));
+}
+
+#[test]
+fn installed_pack_toggle_state_tracks_rule_availability() -> Result<()> {
+    let mut cfg = Config::default();
+    cfg.gesture.global_rules.clear();
+    let options = Options {
+        source: Source::Pack(Pack::Browser),
+        ..Options::default()
+    };
+    cfg = preview(&cfg, CHROME, &options)?.draft;
+    assert_eq!(installed(&cfg, CHROME), [(Pack::Browser, true)]);
+    assert_eq!(
+        installed_counts(&cfg, CHROME, Pack::Browser),
+        Some((10, 10))
+    );
+
+    manage(&mut cfg, CHROME, Pack::Browser, Some(false))?;
+    assert_eq!(installed(&cfg, CHROME), [(Pack::Browser, false)]);
+    assert_eq!(installed_counts(&cfg, CHROME, Pack::Browser), Some((0, 10)));
+    assert!(cfg.gesture.app_groups.iter().any(|group| {
+        group
+            .match_apps
+            .iter()
+            .any(|app| app.eq_ignore_ascii_case(CHROME))
+            && group.rules.iter().all(|rule| !rule.valid)
+    }));
+
+    manage(&mut cfg, CHROME, Pack::Browser, Some(true))?;
+    assert_eq!(installed(&cfg, CHROME), [(Pack::Browser, true)]);
+    assert!(cfg.gesture.app_groups.iter().any(|group| {
+        group
+            .match_apps
+            .iter()
+            .any(|app| app.eq_ignore_ascii_case(CHROME))
+            && group.rules.iter().any(|rule| rule.valid)
+    }));
+    Ok(())
+}
+
+#[test]
+fn installed_pack_counts_only_its_current_unmodified_bindings() -> Result<()> {
+    let mut cfg = Config::default();
+    cfg.gesture.global_rules.clear();
+    cfg = preview(&cfg, CHROME, &Options::default())?.draft;
+    assert_eq!(
+        installed_counts(&cfg, CHROME, Pack::Browser),
+        Some((10, 10))
+    );
+
+    cfg.gesture.app_groups[0]
+        .rules
+        .insert(0, rule("left", "用户优先动作"));
+    assert_eq!(installed_counts(&cfg, CHROME, Pack::Browser), Some((9, 10)));
+    let rules = installed_rules(&cfg, CHROME, Pack::Browser).unwrap();
+    assert_eq!(
+        rules
+            .iter()
+            .find(|row| row.rule.sign == "LEFT")
+            .unwrap()
+            .status,
+        "已修改"
+    );
+
+    cfg.gesture.app_groups[0]
+        .rules
+        .retain(|rule| !rule.sign.eq_ignore_ascii_case("LEFT"));
+    cfg.gesture
+        .global_rules
+        .push(Pack::Browser.rules().remove(0));
+    assert_eq!(installed_counts(&cfg, CHROME, Pack::Browser), Some((9, 10)));
+    let rules = installed_rules(&cfg, CHROME, Pack::Browser).unwrap();
+    assert_eq!(
+        rules
+            .iter()
+            .find(|row| row.rule.sign == "LEFT")
+            .unwrap()
+            .status,
+        "已移除"
+    );
+    Ok(())
+}
+
+#[test]
+fn installed_pack_count_uses_the_imported_entries_not_the_catalog_total() -> Result<()> {
+    let mut cfg = Config::default();
+    cfg.gesture.global_rules.clear();
+    let existing = Pack::Browser.rules().remove(0);
+    cfg.gesture
+        .app_groups
+        .push(group("原有", &[CHROME], vec![existing]));
+    cfg = preview(&cfg, CHROME, &Options::default())?.draft;
+    assert_eq!(installed_counts(&cfg, CHROME, Pack::Browser), Some((9, 9)));
+    assert_eq!(
+        installed_rules(&cfg, CHROME, Pack::Browser).unwrap().len(),
+        9
+    );
+    Ok(())
+}
+
+#[test]
 fn packs_install_valid_actions_without_claiming_identical_bindings() -> Result<()> {
     for (pack, count) in Pack::ALL.into_iter().zip([9, 10, 5, 5, 4, 6]) {
         let mut cfg = Config::default();

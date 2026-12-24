@@ -145,13 +145,22 @@ fn serve(file: File, owner: u64, hwnd: usize, queue: Sender<Call>) -> Result<()>
         }
         Ok(())
     })();
-    if practice {
-        dispatch(Request::SetPractice(false))?;
+    let mut cleanup_errors = Vec::new();
+    if practice && let Err(error) = dispatch(Request::SetPractice(false)) {
+        cleanup_errors.push(format!("实践模式清理失败：{error:#}"));
     }
-    if preview {
-        dispatch(Request::CancelPreview)?;
+    if preview && let Err(error) = dispatch(Request::CancelPreview) {
+        cleanup_errors.push(format!("预览清理失败：{error:#}"));
     }
-    result
+    match result {
+        Ok(()) if cleanup_errors.is_empty() => Ok(()),
+        Ok(()) => Err(anyhow::anyhow!(
+            "管道断开后的清理失败：{}",
+            cleanup_errors.join("；")
+        )),
+        Err(error) if cleanup_errors.is_empty() => Err(error),
+        Err(error) => Err(anyhow::anyhow!("{error:#}；{}", cleanup_errors.join("；"))),
+    }
 }
 pub fn start(path: &Path, hwnd: HWND) -> Result<Receiver<Call>> {
     let name = HSTRING::from(pipe_name(path)?);
@@ -196,4 +205,87 @@ pub fn start(path: &Path, hwnd: HWND) -> Result<Receiver<Call>> {
             }
         })?;
     Ok(rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Seek, time::Duration};
+    use windows::core::w;
+
+    #[test]
+    fn disconnect_cleanup_preserves_the_request_error_and_attempts_every_cleanup() -> Result<()> {
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("MouseInc-X cleanup regression"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| -> Result<()> {
+            let mut input = tempfile::tempfile()?;
+            write(&mut input, 1, Request::ApplyPreview(Box::default()))?;
+            write(&mut input, 2, Request::SetPractice(true))?;
+            std::io::Write::write_all(&mut input, b"truncated original request")?;
+            input.rewind()?;
+            let (sender, receiver) = mpsc::channel::<Call>();
+            let responder = thread::spawn(move || {
+                let mut requests = Vec::new();
+                while let Ok(call) = receiver.recv_timeout(Duration::from_secs(5)) {
+                    match call.request {
+                        Request::ApplyPreview(_) => {
+                            requests.push("preview-on");
+                            call.reply.send(Reply::Ok).unwrap();
+                        }
+                        Request::SetPractice(true) => {
+                            requests.push("practice-on");
+                            call.reply.send(Reply::Ok).unwrap();
+                        }
+                        Request::SetPractice(false) => {
+                            requests.push("practice-off");
+                            drop(call.reply);
+                        }
+                        Request::CancelPreview => {
+                            requests.push("preview-off");
+                            drop(call.reply);
+                        }
+                        _ => panic!("unexpected cleanup request"),
+                    }
+                }
+                requests
+            });
+            let error = serve(input, 1, window.0 as usize, sender)
+                .expect_err("the malformed request and cleanup errors must be reported");
+            let requests = responder.join().unwrap();
+            assert_eq!(
+                requests,
+                ["preview-on", "practice-on", "practice-off", "preview-off"]
+            );
+            let details = format!("{error:#}");
+            assert!(
+                details.contains("缺少换行"),
+                "original error lost: {details}"
+            );
+            assert!(
+                details.contains("receiving on a closed channel"),
+                "practice cleanup error lost: {details}"
+            );
+            assert!(
+                details.contains("receiving on a closed channel"),
+                "preview cleanup error lost: {details}"
+            );
+            Ok(())
+        })();
+        unsafe { DestroyWindow(window)? };
+        result
+    }
 }

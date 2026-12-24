@@ -284,6 +284,12 @@ impl Radial {
     pub fn visible(&self) -> bool {
         self.session.is_some()
     }
+    pub fn raise_topmost(&self) -> Result<()> {
+        if self.visible() {
+            self.window.raise_topmost()?;
+        }
+        Ok(())
+    }
     pub fn register(&mut self, text: &str) -> Result<()> {
         let chord = parse(text)?;
         self.chord = Some(chord);

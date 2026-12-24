@@ -3,6 +3,7 @@ use crate::{
     config::{Action, DynamicMenuKind, Page, RadialItem, ThemePreset, WindowOp},
     radial::layout,
 };
+use anyhow::Context as _;
 use std::{cell::Cell, rc::Rc};
 
 fn item_icon(item: &RadialItem) -> &'static [u8] {
@@ -80,6 +81,25 @@ fn hit(center: Point<Pixels>, p: Point<Pixels>, sectors: usize) -> Option<usize>
 
 fn polar(center: Point<Pixels>, a: f32, r: f32) -> Point<Pixels> {
     center + point(px(a.cos() * r), px(a.sin() * r))
+}
+
+fn validate_external_paths(paths: &[std::path::PathBuf]) -> Result<()> {
+    ensure!(paths.len() == 1, "一次只能拖入一个 .exe、.lnk 或文件夹");
+    let path = &paths[0];
+    let metadata = path
+        .metadata()
+        .with_context(|| format!("无法读取拖入路径：{}", path.display()))?;
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    ensure!(
+        metadata.is_dir()
+            || extension.eq_ignore_ascii_case("exe")
+            || extension.eq_ignore_ascii_case("lnk"),
+        "请拖入 .exe、.lnk 或文件夹"
+    );
+    Ok(())
 }
 
 /// 与桌面浮层一致的固定半径圆角花瓣；选中只换材质，不改变外径。
@@ -370,19 +390,13 @@ impl Settings {
                 if s.setup.is_some() {
                     return;
                 }
-                let Some(path) = paths.paths().first() else {
-                    return;
-                };
-                let ext = path
-                    .extension()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_ascii_lowercase();
-                if !path.is_dir() && !matches!(ext.as_str(), "exe" | "lnk") {
-                    s.error = "请拖入 .exe、.lnk 或文件夹".into();
+                let dropped = paths.paths();
+                if let Err(error) = validate_external_paths(dropped) {
+                    s.error = format!("{error:#}");
                     cx.notify();
                     return;
                 }
+                let path = &dropped[0];
                 if let Some(slot) = hit(drag.get(), w.mouse_position(), sectors) {
                     s.pos.slot = slot;
                 }
@@ -516,5 +530,29 @@ impl Settings {
                 .text_color(rgb(pal.fg))
                 .child(center),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_external_paths;
+    use std::path::PathBuf;
+
+    #[test]
+    fn external_drop_rejects_multiple_paths_before_binding() {
+        let paths = [PathBuf::from("first.exe"), PathBuf::from("second.exe")];
+        assert!(validate_external_paths(&paths).is_err());
+    }
+
+    #[test]
+    fn external_drop_rejects_missing_and_unsupported_paths() {
+        assert!(validate_external_paths(&[PathBuf::from("missing.exe")]).is_err());
+        assert!(validate_external_paths(&[PathBuf::from("Cargo.toml")]).is_err());
+    }
+
+    #[test]
+    fn external_drop_accepts_an_existing_executable() {
+        let path = std::env::current_exe().unwrap();
+        assert!(validate_external_paths(&[path]).is_ok());
     }
 }

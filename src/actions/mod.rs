@@ -2,6 +2,7 @@ pub mod background;
 pub mod hotkey_parse;
 mod input_sim;
 pub mod launcher;
+mod run_command;
 pub mod selection;
 pub mod volume;
 pub(crate) mod window_ops;
@@ -14,14 +15,11 @@ use crate::{
 };
 use anyhow::Result;
 use std::{
-    os::windows::process::CommandExt,
-    process::Command,
     thread,
     time::{Duration, Instant},
 };
 use windows::Win32::{
     Foundation::HWND,
-    System::Threading::CREATE_NO_WINDOW,
     UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow},
 };
 
@@ -131,28 +129,24 @@ pub fn execute(
         Action::WindowOp { op } => window_ops::run(target, *op),
         Action::Switch { hwnd } => launcher::activate(HWND(*hwnd as _)),
         Action::RunCommand { command, hidden } => {
-            let mut cmd = Command::new("cmd.exe");
             let selection = if command.contains("%selection%") {
                 ensure_foreground(target)?;
-                selection::selected_text(owner, target)?
+                Some(selection::selected_text(owner, target)?)
             } else {
-                String::new()
+                None
             };
             let clipboard = if command.contains("%clipboard%") {
-                selection::clipboard_text(owner)?
+                Some(selection::clipboard_text(owner)?)
             } else {
-                String::new()
+                None
             };
-            let command = command
-                .replace("%selection%", &selection)
-                .replace("%clipboard%", &clipboard);
-            let command = expand_environment(&command);
-            cmd.args(["/D", "/S", "/C"])
-                .raw_arg(format!("\"{command}\""));
-            if *hidden {
-                cmd.creation_flags(CREATE_NO_WINDOW.0);
-            }
-            cmd.spawn()?;
+            run_command::prepare_for_action(
+                command,
+                selection.as_deref(),
+                clipboard.as_deref(),
+                *hidden,
+            )?
+            .spawn()?;
             Ok(())
         }
         Action::PostMessage {
@@ -204,6 +198,7 @@ pub fn expand_environment(command: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, thread};
 
     #[test]
     fn dynamic_pages_exclude_uninstalled_and_companion_modules() -> Result<()> {
@@ -243,5 +238,31 @@ mod tests {
             Some(value) => unsafe { std::env::set_var("MOUSEINC_X_TEST_VALUE", value) },
             None => unsafe { std::env::remove_var("MOUSEINC_X_TEST_VALUE") },
         }
+    }
+
+    #[test]
+    fn run_command_executes_a_regular_template() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("run-command-output.txt");
+        let command = format!("echo expected-value > \"{}\"", output.display());
+        let action = Action::RunCommand {
+            command,
+            hidden: true,
+        };
+
+        execute(
+            HWND::default(),
+            &InvocationContext::default(),
+            &action,
+            &Config::default(),
+        )?;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !output.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let text = fs::read_to_string(output)?;
+        assert_eq!(text.trim_end(), "expected-value");
+        Ok(())
     }
 }

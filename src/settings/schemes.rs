@@ -11,6 +11,86 @@ use std::collections::{BTreeMap, BTreeSet};
 mod packs;
 pub use packs::{installed, manage};
 
+pub(super) fn rule_count(pack: Pack) -> usize {
+    pack.rules().len()
+}
+
+pub(super) fn gesture_label(sign: &str) -> String {
+    if let Some(label) = crate::presentation::Source::direction_label(sign) {
+        return label;
+    }
+    match edit::wheel_index(sign) {
+        Some(0) => "轮↑".into(),
+        Some(1) => "轮↓".into(),
+        _ => sign.into(),
+    }
+}
+
+pub(super) fn pack_examples(pack: Pack) -> Vec<(String, String)> {
+    pack.rules()
+        .into_iter()
+        .take(3)
+        .map(|rule| (gesture_label(&rule.sign), rule.name))
+        .collect()
+}
+
+pub(super) struct InstalledRule<'a> {
+    pub rule: &'a GestureRule,
+    pub status: &'static str,
+}
+
+pub(super) fn installed_rules<'a>(
+    cfg: &'a Config,
+    target: &str,
+    pack: Pack,
+) -> Option<Vec<InstalledRule<'a>>> {
+    let install = cfg
+        .gesture_packs
+        .iter()
+        .find(|entry| entry.app.eq_ignore_ascii_case(target) && entry.pack == pack)?;
+    let resolved = resolver::configured(cfg, target);
+    let local = groups(&cfg.gesture, target);
+    Some(
+        install
+            .entries
+            .iter()
+            .map(|entry| {
+                let effective = resolver::get_rule(&resolved, &entry.installed.sign)
+                    .filter(|rule| rule.scope > 0);
+                let status = if effective.is_some_and(|rule| rule.rule == entry.installed) {
+                    "已配置"
+                } else if !entry.installed.valid
+                    && effective.is_none()
+                    && local
+                        .iter()
+                        .flat_map(|group| &group.rules)
+                        .any(|rule| rule == &entry.installed)
+                {
+                    "已停用"
+                } else if local
+                    .iter()
+                    .flat_map(|group| &group.rules)
+                    .any(|rule| rule.sign.eq_ignore_ascii_case(&entry.installed.sign))
+                {
+                    "已修改"
+                } else {
+                    "已移除"
+                };
+                InstalledRule {
+                    rule: &entry.installed,
+                    status,
+                }
+            })
+            .collect(),
+    )
+}
+
+pub(super) fn installed_counts(cfg: &Config, target: &str, pack: Pack) -> Option<(usize, usize)> {
+    let rules = installed_rules(cfg, target, pack)?;
+    let configured = rules.iter().filter(|rule| rule.status == "已配置").count();
+    Some((configured, rules.len()))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     Pack(Pack),
@@ -143,7 +223,7 @@ pub fn preview_global(cfg: &Config, options: &Options) -> Result<Preview> {
                 .unwrap_or(!conflict);
         let current = match &before {
             Some(r) if r.valid => format!("{} · 全局", r.name),
-            Some(_) => "全局 · 已停用".into(),
+            Some(rule) => format!("{} · 已停用", rule.name),
             None => "未绑定".into(),
         };
         plan.rows.push(Row {

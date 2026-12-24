@@ -19,11 +19,17 @@ pub const PIPE: &str = r"\\.\pipe\MouseIncX_Settings_v1";
 const LIMIT: usize = 8 * 1024 * 1024 + 1024;
 const VERSION: u32 = 1;
 pub fn pipe_name(path: &Path) -> Result<String> {
+    pipe_name_for(path, Some(&config::storage::pipe_default_config_path()?))
+}
+
+fn pipe_name_for(path: &Path, default: Option<&Path>) -> Result<String> {
     let key = |p: &Path| -> Result<String> {
         Ok(std::path::absolute(p)?.to_string_lossy().to_lowercase())
     };
     let name = key(path)?;
-    if name == key(&config::resolve(None)?)? {
+    if let Some(default) = default
+        && name == key(default)?
+    {
         return Ok(PIPE.into());
     }
     // Stable FNV-1a so independent clients can derive the same endpoint.
@@ -388,6 +394,71 @@ mod tests {
         drop(observer);
         daemon.join().unwrap()?;
         std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pipe_roundtrip_matches_request_ids_across_read_only_calls() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("MouseInc-X.json");
+        let saved = Config::default();
+        config::save(&path, &saved)?;
+        let worker_path = path.clone();
+        let (thread_sender, thread_receiver) = std::sync::mpsc::channel();
+        let daemon = thread::spawn(move || {
+            thread_sender.send(unsafe { GetCurrentThreadId() }).unwrap();
+            crate::app::run(worker_path, saved)
+        });
+        let thread_id = thread_receiver.recv()?;
+        let connect = || -> Result<Client> {
+            for _ in 0..100 {
+                if let Ok(client) = Client::connect(&path) {
+                    return Ok(client);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Client::connect(&path)
+        };
+
+        let result = (|| -> Result<()> {
+            let mut client = connect()?;
+            assert!(matches!(client.request(Request::Ping)?, Reply::Ok));
+            assert!(matches!(
+                client.request(Request::GetStatus)?,
+                Reply::Status { .. }
+            ));
+            assert!(matches!(
+                client.request(Request::ExitForUpdate(std::env::current_exe()?))?,
+                Reply::Ok
+            ));
+            Ok(())
+        })();
+        if result.is_err() {
+            unsafe {
+                PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0))?;
+            }
+        }
+        let daemon_result = daemon.join().unwrap();
+        result?;
+        daemon_result?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pipe_name_tests {
+    use super::*;
+
+    #[test]
+    fn default_pipe_is_retained_and_isolated_paths_are_stable() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let default = directory.path().join("MouseInc-X.json");
+        let isolated = directory.path().join("other").join("MouseInc-X.json");
+        assert_eq!(pipe_name_for(&default, Some(&default))?, PIPE);
+        let first = pipe_name_for(&isolated, Some(&default))?;
+        assert_ne!(first, PIPE);
+        assert_eq!(first, pipe_name_for(&isolated, Some(&default))?);
+        assert_eq!(first, pipe_name_for(&isolated, None)?);
         Ok(())
     }
 }

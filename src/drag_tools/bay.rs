@@ -794,6 +794,16 @@ impl Bay {
         self.mode != Mode::Hidden
     }
 
+    pub fn raise_topmost(&self) -> Result<()> {
+        if self.is_visible() {
+            self.main.raise_topmost()?;
+            if self.preview_rect.is_some() {
+                self.preview.raise_topmost()?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_expanded(&self) -> bool {
         matches!(self.mode, Mode::Docked | Mode::Floating { .. })
     }

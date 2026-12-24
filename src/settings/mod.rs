@@ -39,6 +39,7 @@ use gpui_kit::{
     *,
 };
 use palette::SearchPalette;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use setup::Setup;
 use shell::*;
 use state::*;
@@ -164,7 +165,7 @@ pub fn apply_theme(cfg: &ThemeConfig, cx: &mut App) {
 
 const OPEN_MODULE: windows::core::PCWSTR = windows::core::w!("MouseIncX.Settings.OpenModule.v1");
 
-fn request_module(hwnd: windows::Win32::Foundation::HWND, id: ModuleId) -> Result<()> {
+pub(crate) fn request_module(hwnd: windows::Win32::Foundation::HWND, id: ModuleId) -> Result<()> {
     use windows::Win32::{Foundation::HANDLE, UI::WindowsAndMessaging::SetPropW};
     // 只传递非零模块序号，跨进程不传指针。
     let index = ModuleId::AVAILABLE
@@ -172,6 +173,29 @@ fn request_module(hwnd: windows::Win32::Foundation::HWND, id: ModuleId) -> Resul
         .position(|&module| module == id)
         .expect("内置模块索引");
     unsafe { SetPropW(hwnd, OPEN_MODULE, Some(HANDLE((index + 1) as _)))? };
+    Ok(())
+}
+
+pub(crate) fn mark_window_identity(win: &Window, path: &std::path::Path) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::SetPropW;
+    let handle = HasWindowHandle::window_handle(win)
+        .map_err(|error| anyhow::anyhow!("获取设置中心窗口句柄失败：{error}"))?;
+    let RawWindowHandle::Win32(window) = handle.as_raw() else {
+        anyhow::bail!("设置中心窗口类型无效");
+    };
+    let hwnd = windows::Win32::Foundation::HWND(window.hwnd.get() as *mut _);
+    let key = windows::core::HSTRING::from(format!(
+        "MouseIncX.Settings.v1.{}.{}",
+        env!("CARGO_PKG_VERSION"),
+        crate::ipc::pipe_name(path)?
+    ));
+    unsafe {
+        SetPropW(
+            hwnd,
+            &key,
+            Some(windows::Win32::Foundation::HANDLE(std::process::id() as _)),
+        )?;
+    }
     Ok(())
 }
 
@@ -258,7 +282,12 @@ pub fn run(path: PathBuf, module: Option<ModuleId>) -> Result<()> {
                 window_min_size: Some(size(px(920.), px(620.))),
                 ..TitleBar::window_options()
             };
+            let mark_failure = failure.clone();
             if let Err(e) = gpui_kit::open_window(opts, cx, move |win, cx| {
+                if let Err(error) = mark_window_identity(win, &path) {
+                    *mark_failure.borrow_mut() = Some(error);
+                    cx.quit();
+                }
                 cx.new(|cx| {
                     let mut settings = Settings::new(path, name, cfg, win, cx);
                     if let Some(id) = module {

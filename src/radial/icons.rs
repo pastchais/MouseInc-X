@@ -284,3 +284,42 @@ impl Icons {
         pix.stroke_path(&path.finish().unwrap(), &paint, &stroke, transform, None);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Threading::{
+        GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+    };
+
+    fn gui_resources() -> (u32, u32) {
+        unsafe {
+            (
+                GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS),
+                GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS),
+            )
+        }
+    }
+
+    #[test]
+    fn shell_icon_extraction_releases_hicon_resources() -> Result<()> {
+        let _lock = crate::audit_windows_tests::resource_test_lock();
+        let path = std::env::current_exe()?;
+        let _ = extract(&path.to_string_lossy())?;
+        let before = gui_resources();
+        for _ in 0..16 {
+            let image = extract(&path.to_string_lossy())?;
+            assert!(image.width() > 0 && image.height() > 0);
+        }
+        let after = gui_resources();
+        assert!(
+            after.0 <= before.0 + 4,
+            "GDI resources grew during icon extraction: {before:?} -> {after:?}"
+        );
+        assert!(
+            after.1 <= before.1 + 4,
+            "USER resources grew during icon extraction: {before:?} -> {after:?}"
+        );
+        Ok(())
+    }
+}

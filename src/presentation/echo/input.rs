@@ -560,6 +560,23 @@ mod tests {
     }
 
     #[test]
+    fn low_level_keyboard_hook_can_start_and_stop_without_input_injection() -> Result<()> {
+        let owner = unsafe { GetForegroundWindow() };
+        let target = unsafe { GetForegroundWindow() };
+        let filter = Some(Filter::new(KeyboardScope::Demo, &Default::default()));
+        let mut input = Input::default();
+        input.start(owner)?;
+        input.refresh(target, true, filter, false)?;
+        assert!(
+            input.keyboard.is_some(),
+            "keyboard hook should be installed"
+        );
+        input.stop()?;
+        assert!(!input.listening());
+        Ok(())
+    }
+
+    #[test]
     fn precision_wheel_accumulates_within_one_direction() {
         let mut state = State::default();
         let pt = POINT::default();

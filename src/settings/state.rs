@@ -863,6 +863,37 @@ struct PendingSave {
     setup: bool,
 }
 
+#[derive(Default)]
+struct CloseIntent {
+    requested: bool,
+    pending: bool,
+}
+
+impl CloseIntent {
+    fn request(&mut self) {
+        self.requested = true;
+        self.pending = true;
+    }
+
+    fn defer(&mut self) {
+        self.pending = true;
+    }
+
+    fn block(&mut self, blocked: &mut bool) {
+        self.pending = false;
+        *blocked = self.requested;
+    }
+
+    fn resume(&mut self, blocked: &mut bool) {
+        *blocked = false;
+        self.pending = self.requested;
+    }
+
+    fn should_retry(&self, blocked: bool) -> bool {
+        self.pending || (self.requested && !blocked)
+    }
+}
+
 pub struct Settings {
     pub echo_preview: views::presentation::Preview,
     pub(crate) pet_ui: views::bongocat::PetUiState,
@@ -964,7 +995,7 @@ pub struct Settings {
     saving: Option<PendingSave>,
     pub(super) conflict: Option<Box<Config>>,
     pub(super) close_blocked: bool,
-    closing: bool,
+    close_intent: CloseIntent,
     active_slider: Option<&'static str>,
     preview_due: Option<Instant>,
     preview_pending: usize,
@@ -1128,7 +1159,7 @@ impl Settings {
             saving: None,
             conflict: None,
             close_blocked: false,
-            closing: false,
+            close_intent: CloseIntent::default(),
             active_slider: None,
             preview_due: None,
             preview_pending: 0,
@@ -1174,7 +1205,7 @@ impl Settings {
                     | Job::ClearCache
             )
         {
-            self.closing = false;
+            self.close_intent.pending = false;
             if matches!(job, Job::Save(_)) {
                 self.save_error = Some(message.clone());
             }
@@ -1701,8 +1732,7 @@ impl Settings {
                     self.busy = false;
                 }
                 self.preview = false;
-                self.close_blocked = self.closing;
-                self.closing = false;
+                self.close_intent.block(&mut self.close_blocked);
                 self.due = None;
                 self.poll = Instant::now();
                 self.saved_revision = None;
@@ -1718,7 +1748,7 @@ impl Settings {
             }
             Operation::Exclusive => {
                 self.busy = false;
-                self.closing = false;
+                self.close_intent.pending = false;
             }
             Operation::Other => {}
         }
@@ -1726,6 +1756,7 @@ impl Settings {
     }
 
     fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
+        self.close_intent.request();
         self.finish_slider();
         if self.setup.is_some()
             && !self.saved.setup_pending
@@ -1733,7 +1764,7 @@ impl Settings {
             && let Err(error) = self.leave_setup(false)
         {
             self.error = format!("{error:#}");
-            self.closing = false;
+            self.close_intent.pending = false;
             cx.notify();
             return false;
         }
@@ -1741,7 +1772,7 @@ impl Settings {
             self.cancel_review();
         }
         if self.busy || self.saving.is_some() || self.storage_busy {
-            self.closing = true;
+            self.close_intent.defer();
             self.wake.notify();
             return false;
         }
@@ -1755,15 +1786,14 @@ impl Settings {
         );
         if job.is_err() || (self.dirty() && (self.conflict.is_some() || self.save_error.is_some()))
         {
-            self.close_blocked = true;
-            self.closing = false;
+            self.close_intent.block(&mut self.close_blocked);
             cx.notify();
             return false;
         }
         let Ok(Some(job)) = job else {
             return true;
         };
-        self.closing = true;
+        self.close_intent.defer();
         self.submit(job);
         cx.notify();
         false
@@ -1785,7 +1815,7 @@ impl Settings {
                 self.adopt_merged(merged);
             }
             Err(error) => {
-                self.closing = false;
+                self.close_intent.block(&mut self.close_blocked);
                 self.due = None;
                 self.toast = None;
                 self.conflict = Some(current);
@@ -1824,7 +1854,7 @@ impl Settings {
         }
         self.saved = *self.conflict.take().unwrap();
         self.save_error = None;
-        self.close_blocked = false;
+        self.close_intent.resume(&mut self.close_blocked);
         self.adopt_merged(next);
         self.wake.notify();
         Ok(())
@@ -2042,7 +2072,7 @@ impl Settings {
                         && (pending.setup || pending.review);
                     self.preview = false;
                     self.save_error = None;
-                    self.close_blocked = false;
+                    self.close_intent.resume(&mut self.close_blocked);
                     if pending.setup || pending.review {
                         self.busy = false;
                         self.reviewing = false;
@@ -2087,7 +2117,7 @@ impl Settings {
                     self.preview = false;
                     self.saved_revision = None;
                     self.save_error = None;
-                    self.close_blocked = false;
+                    self.close_intent.resume(&mut self.close_blocked);
                     self.busy = false;
                     self.error.clear();
                     self.merge_external(cfg);
@@ -2101,7 +2131,7 @@ impl Settings {
                     }
                 }
                 Event::StorageFailed(message) => {
-                    self.closing = false;
+                    self.close_intent.pending = false;
                     self.storage_busy = false;
                     self.storage_error = Some(message);
                     redraw = true;
@@ -2155,7 +2185,11 @@ impl Settings {
         if redraw {
             cx.notify();
         }
-        if self.closing && !self.busy && self.saving.is_none() && !self.storage_busy {
+        if self.close_intent.should_retry(self.close_blocked)
+            && !self.busy
+            && self.saving.is_none()
+            && !self.storage_busy
+        {
             if self.request_close(cx) {
                 cx.quit();
             }
@@ -2198,11 +2232,42 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, Event, History, Job, ModuleId, Status, StorageSwitchMode, check_core,
+        CloseIntent, Config, Event, History, Job, ModuleId, Status, StorageSwitchMode, check_core,
         compatibility_error, describe_change, merge_draft, merge_switches, pending_write,
         save_changes,
     };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn close_intent_resumes_after_failed_save_is_corrected() {
+        let mut intent = CloseIntent::default();
+        let mut blocked = false;
+
+        intent.request();
+        assert!(intent.should_retry(blocked));
+        intent.block(&mut blocked);
+        assert!(blocked);
+        assert!(!intent.should_retry(blocked));
+
+        intent.resume(&mut blocked);
+        assert!(!blocked);
+        assert!(intent.should_retry(blocked));
+        intent.defer();
+        assert!(intent.should_retry(blocked));
+    }
+
+    #[test]
+    fn close_intent_stays_blocked_until_conflict_resolution() {
+        let mut intent = CloseIntent::default();
+        let mut blocked = false;
+
+        intent.request();
+        intent.block(&mut blocked);
+        assert!(!intent.should_retry(blocked));
+
+        intent.resume(&mut blocked);
+        assert!(intent.should_retry(blocked));
+    }
 
     #[test]
     fn core_must_use_the_settings_config() {

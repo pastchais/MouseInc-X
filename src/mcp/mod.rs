@@ -218,17 +218,17 @@ fn tools_schema() -> Value {
         },
         {
             "name": "mouseinc_list_radial",
-            "description": "查看灵控 6 格圆盘的所有页面与扇区配置",
+            "description": "查看灵控圆盘的所有页面与扇区配置",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "mouseinc_upsert_radial_slot",
-            "description": "修改灵控圆盘指定页面指定扇区（0~5）的名称与动作并即时生效",
+            "description": "修改灵控圆盘指定页面指定扇区（最多 8 格）的名称与动作并即时生效",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "page_index": { "type": "integer", "minimum": 0 },
-                    "slot_index": { "type": "integer", "minimum": 0, "maximum": 5 },
+                    "slot_index": { "type": "integer", "minimum": 0, "maximum": 7 },
                     "label": { "type": "string" },
                     "action": { "type": "object", "description": "MouseInc-X 统一 Action JSON 对象，如 {\"type\":\"SendKeys\",\"keys\":\"Ctrl+C\"}" }
                 },
@@ -276,7 +276,7 @@ fn tools_schema() -> Value {
                 "properties": {
                     "sign": { "type": "string", "description": "手势模板标识，如 UP-RIGHT" },
                     "label": { "type": "string", "description": "可选中文说明文字" },
-                    "out_path": { "type": "string", "description": "可选导出文件路径，默认导出到 exports/gestures/<sign>.gif" },
+                    "out_path": { "type": "string", "description": "可选 GIF 文件名或 exports/gestures 下的完整路径，默认 exports/gestures/<sign>.gif" },
                     "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 } }
                 },
                 "required": ["sign"]
@@ -501,8 +501,12 @@ fn call_tool(cfg_path: &Path, name: &str, args: &Value) -> Result<Value> {
             "profiles": cfg.radial.profiles.keys().collect::<Vec<_>>(),
         })),
         "mouseinc_upsert_radial_slot" => {
-            let page_idx = args["page_index"].as_u64().context("缺少 page_index")? as usize;
-            let slot_idx = args["slot_index"].as_u64().context("缺少 slot_index")? as usize;
+            let page_idx = args["page_index"]
+                .as_u64()
+                .context("page_index 必须是非负整数")? as usize;
+            let slot_idx = args["slot_index"]
+                .as_u64()
+                .context("slot_index 必须是非负整数")? as usize;
             let label = args["label"]
                 .as_str()
                 .context("缺少 label")?
@@ -510,7 +514,11 @@ fn call_tool(cfg_path: &Path, name: &str, args: &Value) -> Result<Value> {
                 .to_owned();
             ensure!(!label.is_empty(), "扇区名称不能为空");
             ensure!(page_idx < cfg.radial.pages.len(), "page_index 越界");
-            ensure!(slot_idx < 6, "slot_index 必须在 0..=5 之间");
+            let page = &cfg.radial.pages[page_idx];
+            ensure!(
+                slot_idx < page.items.len() && slot_idx < usize::from(page.sectors),
+                "slot_index 超出当前页面扇区范围"
+            );
             let action: Action = serde_json::from_value(args["action"].clone())
                 .context("action JSON 格式不符合 MouseInc-X Action 结构")?;
             cfg.radial.pages[page_idx].items[slot_idx] = RadialItem::Action { label, action };
@@ -572,15 +580,35 @@ fn call_tool(cfg_path: &Path, name: &str, args: &Value) -> Result<Value> {
             let sign = args["sign"].as_str().context("缺少 sign")?.trim();
             let pts: Vec<[f32; 2]> = if let Some(arr) = args.get("points").and_then(Value::as_array)
             {
+                ensure!(arr.len() >= 2, "points 至少需要两个坐标点");
                 arr.iter()
-                    .filter_map(|p| {
-                        let pair = p.as_array()?;
-                        Some([
-                            pair.first()?.as_f64()? as f32,
-                            pair.get(1)?.as_f64()? as f32,
-                        ])
+                    .enumerate()
+                    .map(|(index, point)| {
+                        let pair = point
+                            .as_array()
+                            .with_context(|| format!("points[{index}] 必须是两个数字"))?;
+                        ensure!(pair.len() == 2, "points[{index}] 必须恰好包含两个坐标");
+                        let x = pair[0]
+                            .as_f64()
+                            .with_context(|| format!("points[{index}][0] 必须是有限数字"))?;
+                        let y = pair[1]
+                            .as_f64()
+                            .with_context(|| format!("points[{index}][1] 必须是有限数字"))?;
+                        ensure!(
+                            x.is_finite() && y.is_finite(),
+                            "points[{index}] 必须是有限数字"
+                        );
+                        let x = x as f32;
+                        let y = y as f32;
+                        ensure!(
+                            x.is_finite() && y.is_finite(),
+                            "points[{index}] 超出可表示范围"
+                        );
+                        Ok([x, y])
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>>>()?
+            } else if args.get("points").is_some() {
+                bail!("points 必须是坐标数组");
             } else {
                 cfg.gesture
                     .templates
@@ -600,17 +628,33 @@ fn call_tool(cfg_path: &Path, name: &str, args: &Value) -> Result<Value> {
                         .find(|r| r.sign.eq_ignore_ascii_case(sign))
                         .map(|r| r.name.clone())
                 });
-            let out_path = args
-                .get("out_path")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| gif_export::default_gif_path(cfg_path, sign));
+            let requested_path = args.get("out_path").and_then(Value::as_str);
             let pal = BrandPalette::resolve(&cfg.theme);
-            let bytes = gif_export::export_to_file(&out_path, &pts, sign, label.as_deref(), &pal)?;
+            let (out_path, bytes) = gif_export::export_for_mcp(
+                cfg_path,
+                requested_path,
+                &pts,
+                sign,
+                label.as_deref(),
+                &pal,
+            )?;
+            let path_text = out_path.to_string_lossy();
+            let reported_path = if let Some(unc) = path_text.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{unc}")
+            } else if let Some(ordinary) = path_text.strip_prefix(r"\\?\")
+                && ordinary.as_bytes().get(1) == Some(&b':')
+                && ordinary
+                    .as_bytes()
+                    .get(2)
+                    .is_some_and(|separator| *separator == b'\\' || *separator == b'/')
+            {
+                ordinary.to_owned()
+            } else {
+                path_text.into_owned()
+            };
             Ok(json!({
                 "ok": true,
-                "path": out_path.display().to_string(),
+                "path": reported_path,
                 "bytes": bytes,
                 "sign": sign,
             }))
@@ -739,6 +783,9 @@ pub fn handle_message(cfg_path: &Path, req: &Value) -> Option<Value> {
         })),
         "resources/read" => match params.get("uri").and_then(Value::as_str) {
             Some("mouseinc://config") => match load_live_config(cfg_path) {
+                Ok((cfg, _)) if !cfg.agent.mcp_enabled => {
+                    err(-32001, "MouseInc-X 已在设置中关闭 Agent MCP 接入".into())
+                }
                 Ok((cfg, _)) => ok(json!({
                     "contents": [{
                         "uri": "mouseinc://config",
@@ -791,6 +838,306 @@ pub fn run_stdio(cfg_path: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn config_with_radial_sectors(sectors: u8) -> Config {
+        let mut cfg = Config::default();
+        let page = &mut cfg.radial.pages[0];
+        page.sectors = sectors;
+        page.items = (0..sectors)
+            .map(|_| RadialItem::Action {
+                label: "空槽".into(),
+                action: Action::Delay { ms: 1 },
+            })
+            .collect();
+        cfg.radial.pages.truncate(1);
+        cfg
+    }
+
+    #[test]
+    fn disabled_mcp_rejects_config_resource_reads_without_changing_config() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("MouseInc-X.json");
+        let mut cfg = Config::default();
+        cfg.agent.mcp_enabled = false;
+        config::save(&path, &cfg)?;
+        let original = std::fs::read(&path)?;
+
+        let refused = handle_message(
+            &path,
+            &json!({
+                "jsonrpc":"2.0",
+                "id":1,
+                "method":"resources/read",
+                "params":{"uri":"mouseinc://config"}
+            }),
+        )
+        .unwrap();
+        assert!(refused["error"].is_object());
+
+        let call = handle_message(
+            &path,
+            &json!({
+                "jsonrpc":"2.0",
+                "id":2,
+                "method":"tools/call",
+                "params":{"name":"mouseinc_get_status","arguments":{}}
+            }),
+        )
+        .unwrap();
+        assert_eq!(call["result"]["isError"], true);
+
+        let resources = handle_message(
+            &path,
+            &json!({"jsonrpc":"2.0","id":3,"method":"resources/list"}),
+        )
+        .unwrap();
+        assert_eq!(
+            resources["result"]["resources"].as_array().unwrap().len(),
+            2
+        );
+
+        let skill = handle_message(
+            &path,
+            &json!({
+                "jsonrpc":"2.0",
+                "id":4,
+                "method":"resources/read",
+                "params":{"uri":"mouseinc://skill"}
+            }),
+        )
+        .unwrap();
+        assert!(skill["result"]["contents"][0]["text"].is_string());
+        assert_eq!(std::fs::read(&path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn radial_slot_upsert_accepts_last_slot_of_four_six_and_eight_sector_pages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("MouseInc-X.json");
+        for sectors in [4, 6, 8] {
+            let cfg = config_with_radial_sectors(sectors);
+            config::save(&path, &cfg)?;
+            let slot = usize::from(sectors - 1);
+            call_tool(
+                &path,
+                "mouseinc_upsert_radial_slot",
+                &json!({
+                    "page_index":0,
+                    "slot_index":slot,
+                    "label":"目标槽位",
+                    "action":serde_json::to_value(Action::Delay { ms: 10 })?
+                }),
+            )?;
+            let updated = config::load(&path)?;
+            assert_eq!(updated.radial.pages[0].sectors, sectors);
+            assert!(matches!(
+                &updated.radial.pages[0].items[slot],
+                RadialItem::Action { label, action: Action::Delay { ms: 10 } } if label == "目标槽位"
+            ));
+            assert!(matches!(
+                &updated.radial.pages[0].items[0],
+                RadialItem::Action { label, .. } if label == "空槽"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_radial_slot_requests_return_errors_without_changing_config() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("MouseInc-X.json");
+        let cfg = config_with_radial_sectors(4);
+        config::save(&path, &cfg)?;
+        let original = std::fs::read(&path)?;
+        let valid_action = serde_json::to_value(Action::Delay { ms: 10 })?;
+        let requests = [
+            json!({"page_index":1,"slot_index":0,"label":"x","action":valid_action}),
+            json!({"page_index":-1,"slot_index":0,"label":"x","action":valid_action}),
+            json!({"page_index":0.5,"slot_index":0,"label":"x","action":valid_action}),
+            json!({"page_index":0,"slot_index":-1,"label":"x","action":valid_action}),
+            json!({"page_index":0,"slot_index":4,"label":"x","action":valid_action}),
+            json!({"page_index":0,"slot_index":0,"label":"   ","action":valid_action}),
+            json!({"page_index":0,"slot_index":0,"label":"x","action":{"type":"Unknown"}}),
+            json!({"slot_index":0,"label":"x","action":valid_action}),
+        ];
+
+        for request in requests {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                call_tool(&path, "mouseinc_upsert_radial_slot", &request)
+            }));
+            assert!(
+                matches!(result, Ok(Err(_))),
+                "request should return an error without panicking: {request}"
+            );
+            assert_eq!(std::fs::read(&path)?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_window_and_app_permissions_reject_before_side_effects() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("MouseInc-X.json");
+        let mut cfg = Config::default();
+        cfg.agent.allow_window_control = false;
+        cfg.agent.allow_app_launch = false;
+        config::save(&path, &cfg)?;
+        let original = std::fs::read(&path)?;
+
+        let denied_windows = call_tool(&path, "mouseinc_list_windows", &json!({})).unwrap_err();
+        assert!(
+            denied_windows
+                .to_string()
+                .contains("已在设置中关闭后台窗口管理权限")
+        );
+        let denied_control = call_tool(
+            &path,
+            "mouseinc_window_control_background",
+            &json!({"hwnd":0,"op":"close"}),
+        )
+        .unwrap_err();
+        assert!(
+            denied_control
+                .to_string()
+                .contains("已在设置中关闭后台窗口管理权限")
+        );
+        let denied_launch = call_tool(
+            &path,
+            "mouseinc_launch_background",
+            &json!({"path":"missing.exe"}),
+        )
+        .unwrap_err();
+        assert!(
+            denied_launch
+                .to_string()
+                .contains("已在设置中关闭后台启动程序权限")
+        );
+        assert_eq!(std::fs::read(&path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_gif_points_do_not_create_or_replace_output_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("MouseInc-X.json");
+        config::save(&path, &Config::default())?;
+        let output = gif_export::default_gif_path(&path, "custom");
+        let malformed = json!({
+            "sign":"UP-RIGHT",
+            "out_path":output.display().to_string(),
+            "points":[[0,0],[1],[100,100]]
+        });
+        let refused = handle_message(
+            &path,
+            &json!({
+                "jsonrpc":"2.0",
+                "id":1,
+                "method":"tools/call",
+                "params":{"name":"mouseinc_export_gesture_gif","arguments":malformed}
+            }),
+        )
+        .unwrap();
+        assert_eq!(refused["result"]["isError"], true);
+        assert!(!output.exists());
+
+        std::fs::create_dir_all(output.parent().unwrap())?;
+        let original = b"existing export";
+        std::fs::write(&output, original)?;
+        let refused = handle_message(
+            &path,
+            &json!({
+                "jsonrpc":"2.0",
+                "id":2,
+                "method":"tools/call",
+                "params":{"name":"mouseinc_export_gesture_gif","arguments":malformed}
+            }),
+        )
+        .unwrap();
+        assert_eq!(refused["result"]["isError"], true);
+        assert_eq!(std::fs::read(&output)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn valid_gif_export_creates_parent_and_replaces_existing_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("MouseInc-X.json");
+        config::save(&path, &Config::default())?;
+        let output = gif_export::default_gif_path(&path, "custom");
+        let args = json!({
+            "sign":"UP-RIGHT",
+            "out_path":output.display().to_string(),
+            "points":[[0,0],[100,100]]
+        });
+        let result = call_tool(&path, "mouseinc_export_gesture_gif", &args)?;
+        let bytes = std::fs::read(&output)?;
+        assert!(bytes.starts_with(b"GIF89a"));
+        assert_eq!(result["bytes"].as_u64(), Some(bytes.len() as u64));
+        assert_eq!(result["path"], output.display().to_string());
+
+        std::fs::write(&output, b"old file")?;
+        let result = call_tool(&path, "mouseinc_export_gesture_gif", &args)?;
+        let bytes = std::fs::read(&output)?;
+        assert!(bytes.starts_with(b"GIF89a"));
+        assert_eq!(result["bytes"].as_u64(), Some(bytes.len() as u64));
+        Ok(())
+    }
+
+    #[test]
+    fn gif_export_rejects_paths_outside_the_export_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("MouseInc-X.json");
+        let cfg = Config::default();
+        config::save(&path, &cfg)?;
+        let args = json!({
+            "sign":"UP-RIGHT",
+            "out_path":path.display().to_string(),
+            "points":[[0,0],[100,100]]
+        });
+        let error = call_tool(&path, "mouseinc_export_gesture_gif", &args).unwrap_err();
+        assert!(error.to_string().contains("手势导出目录"));
+        assert!(config::load(&path)? == cfg);
+        Ok(())
+    }
+
+    #[test]
+    fn gif_export_uses_optional_template_and_default_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("MouseInc-X.json");
+        let cfg = Config::default();
+        let sign = cfg.gesture.templates[0].sign.clone();
+        config::save(&path, &cfg)?;
+        let expected = gif_export::default_gif_path(&path, &sign);
+        let result = call_tool(&path, "mouseinc_export_gesture_gif", &json!({"sign":sign}))?;
+        assert_eq!(result["path"], expected.display().to_string());
+        let bytes = std::fs::read(&expected)?;
+        assert!(bytes.starts_with(b"GIF89a"));
+        assert_eq!(result["bytes"].as_u64(), Some(bytes.len() as u64));
+        Ok(())
+    }
+
+    #[test]
+    fn gif_export_reports_the_actual_absolute_path_for_a_filename() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config_path = directory.path().join("MouseInc-X.json");
+        config::save(&config_path, &Config::default())?;
+        let result = call_tool(
+            &config_path,
+            "mouseinc_export_gesture_gif",
+            &json!({
+                "sign":"UP",
+                "out_path":"relative.gif",
+                "points":[[0,100],[0,0]]
+            }),
+        )?;
+        let expected = gif_export::default_gif_path(&config_path, "relative");
+        assert_eq!(result["path"], expected.display().to_string());
+        assert!(expected.is_absolute());
+        assert!(std::fs::read(expected)?.starts_with(b"GIF89a"));
+        Ok(())
+    }
 
     #[test]
     fn gesture_crud_respects_scope_and_uninstall() -> Result<()> {
@@ -909,7 +1256,7 @@ mod tests {
         assert!((loaded.pointer.fast_move_ratio - 0.36).abs() < 1e-6);
 
         // Export GIF via MCP tool
-        let gif_path = dir.join("up-right.gif");
+        let gif_path = gif_export::default_gif_path(&cfg_path, "UP-RIGHT");
         let exp = handle_message(
             &cfg_path,
             &json!({
@@ -933,6 +1280,52 @@ mod tests {
         assert_eq!(refused["result"]["isError"], true);
 
         std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn background_launch_errors_are_reported_before_success() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg_path = dir.path().join("MouseInc-X.json");
+        let marker = dir.path().join("permission-side-effect.txt");
+        let mut cfg = Config::default();
+        cfg.agent.allow_app_launch = false;
+        config::save(&cfg_path, &cfg)?;
+
+        let denied = handle_message(
+            &cfg_path,
+            &json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"mouseinc_launch_background","arguments":{
+                    "path":"cmd.exe",
+                    "args":format!("/D /C echo launched > \"{}\"", marker.display()),
+                    "hidden":true
+                }}
+            }),
+        )
+        .unwrap();
+        assert_eq!(denied["result"]["isError"], true);
+        assert!(!marker.exists());
+
+        cfg.agent.allow_app_launch = true;
+        config::save(&cfg_path, &cfg)?;
+        let missing = handle_message(
+            &cfg_path,
+            &json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"mouseinc_launch_background","arguments":{
+                    "path":dir.path().join("missing executable.exe").display().to_string(),
+                    "hidden":true
+                }}
+            }),
+        )
+        .unwrap();
+        assert_eq!(missing["result"]["isError"], true);
+        assert!(
+            missing["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        );
         Ok(())
     }
 }

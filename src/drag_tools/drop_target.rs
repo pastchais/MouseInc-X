@@ -222,7 +222,13 @@ impl Drop for Target {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
+    use windows::{
+        Win32::{
+            System::Ole::{DROPEFFECT_MOVE, OleInitialize, OleUninitialize},
+            UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE, WS_POPUP},
+        },
+        core::w,
+    };
 
     #[test]
     fn never_negotiates_a_move_with_the_file_source() {
@@ -252,5 +258,49 @@ mod tests {
             Some(Ok(items)) if items == vec![ItemKind::Text("second".into())]
         ));
         assert!(result.borrow().is_empty());
+    }
+
+    #[test]
+    fn ole_drop_target_registration_can_be_released_and_repeated() -> Result<()> {
+        unsafe { OleInitialize(None)? };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("MouseInc-X audit"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )?
+        };
+        let result = (|| {
+            let first = Target::new(hwnd, hwnd)?;
+            drop(first);
+            let second = Target::new(hwnd, hwnd)?;
+            drop(second);
+            Ok(())
+        })();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+            OleUninitialize();
+        }
+        result
+    }
+
+    #[test]
+    fn ole_drop_target_rejects_an_invalid_window() {
+        unsafe { OleInitialize(None).expect("OLE initialization failed") };
+        let result = Target::new(HWND::default(), HWND::default());
+        unsafe { OleUninitialize() };
+        assert!(
+            result.is_err(),
+            "invalid HWND must not register an OLE target"
+        );
     }
 }

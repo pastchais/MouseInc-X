@@ -263,14 +263,13 @@ pub fn control_window(
 pub fn launch_background(path: &str, args: &str, hidden: bool) -> Result<String> {
     let target = path.trim();
     ensure!(!target.is_empty() && !target.contains('\0'), "启动路径无效");
+    ensure!(!args.contains('\0'), "启动参数包含无效的 NUL 字符");
     if hidden {
-        let cmdline = if args.trim().is_empty() {
-            target.to_owned()
-        } else {
-            format!("{target} {args}")
-        };
-        Command::new("cmd.exe")
-            .args(["/C", &cmdline])
+        let mut command = Command::new(target);
+        if !args.trim().is_empty() {
+            command.raw_arg(args);
+        }
+        command
             .creation_flags(CREATE_NO_WINDOW.0)
             .spawn()
             .with_context(|| format!("后台静默启动失败: {target}"))?;
@@ -295,8 +294,103 @@ pub fn launch_background(path: &str, args: &str, hidden: bool) -> Result<String>
     };
     ensure!(
         res.0 as isize > 32,
-        "后台最小化启动失败（错误码 {}）",
+        "后台最小化启动 {target} 失败（错误码 {}）",
         res.0 as isize
     );
     Ok(format!("已后台最小化启动（不抢焦点）: {target}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        env, fs,
+        path::PathBuf,
+        sync::Mutex,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const CAPTURE_PATH: &str = "MOUSEINC_LAUNCH_TEST_CAPTURE_PATH";
+    static LAUNCH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn hidden_launch_resolves_program_names_and_reports_os_errors() -> Result<()> {
+        launch_background("cmd.exe", "/D /C exit 0", true)?;
+        let directory = tempfile::tempdir()?;
+        let missing = directory.path().join("missing program.exe");
+        let error = launch_background(&missing.to_string_lossy(), "", true).unwrap_err();
+        assert!(error.to_string().contains(&missing.display().to_string()));
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.downcast_ref::<std::io::Error>().is_some())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn both_launch_modes_reject_invalid_arguments_before_starting() {
+        for hidden in [false, true] {
+            assert!(launch_background("", "", hidden).is_err());
+            assert!(launch_background("cmd.exe\0ignored", "", hidden).is_err());
+            assert!(launch_background("cmd.exe", "/C exit 0\0ignored", hidden).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "Child-process fixture: requires argument capture marker and output path."]
+    fn capture_child_arguments() {
+        let arguments: Vec<_> = env::args().collect();
+        let Some(marker) = arguments
+            .iter()
+            .position(|argument| argument == "--mouseinc-capture-child")
+        else {
+            panic!("argument capture child fixture requires --mouseinc-capture-child");
+        };
+        let output = env::var_os(CAPTURE_PATH)
+            .map(PathBuf::from)
+            .expect("argument capture child fixture requires MOUSEINC_LAUNCH_TEST_CAPTURE_PATH");
+        fs::write(
+            output,
+            serde_json::to_vec(&arguments[marker + 1..]).expect("serialize child arguments"),
+        )
+        .expect("write child arguments");
+    }
+
+    #[test]
+    fn hidden_launch_preserves_path_and_special_arguments() -> Result<()> {
+        let _lock = LAUNCH_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir()?;
+        let executable = dir.path().join("child process fixture.exe");
+        let capture = dir.path().join("captured-arguments.json");
+        fs::copy(env::current_exe()?, &executable)?;
+
+        let before = env::var_os(CAPTURE_PATH);
+        unsafe { env::set_var(CAPTURE_PATH, &capture) };
+        let payload = "value with spaces &|<>^%";
+        let arguments = format!(
+            "--ignored --exact actions::background::tests::capture_child_arguments --nocapture -- --mouseinc-capture-child \"{payload}\""
+        );
+        let launch = launch_background(&executable.display().to_string(), &arguments, true);
+        unsafe {
+            match before {
+                Some(value) => env::set_var(CAPTURE_PATH, value),
+                None => env::remove_var(CAPTURE_PATH),
+            }
+        }
+        launch?;
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !capture.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            capture.exists(),
+            "launch did not pass the target path to the child process"
+        );
+        let actual: Vec<String> = serde_json::from_slice(&fs::read(capture)?)?;
+        assert_eq!(actual, [payload.to_owned()]);
+        Ok(())
+    }
 }

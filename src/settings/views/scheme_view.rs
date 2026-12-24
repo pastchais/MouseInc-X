@@ -21,6 +21,18 @@ fn needs_choice(options: &Options, row: &schemes::Row) -> bool {
     options.shared && row.conflict && !options.choices.contains_key(&row.sign)
 }
 
+fn installed_pack_summary(pack: Pack, enabled: bool, active: usize, total: usize) -> String {
+    format!(
+        "{} · {active}/{total} 条已配置 · {}",
+        pack.label(),
+        installed_pack_state(enabled)
+    )
+}
+
+fn installed_pack_state(enabled: bool) -> &'static str {
+    if enabled { "已启用" } else { "已停用" }
+}
+
 fn compare(trial: &mut Trial, cfg: &Config, app: &str) -> String {
     let rules = resolver::configured(cfg, app);
     let binding = trial.select_binding(&rules);
@@ -116,23 +128,40 @@ impl Settings {
         }
         let mut panel = card(cx).child(heading("已添加的手势包"));
         for (i, (pack, on)) in installed.into_iter().enumerate() {
-            panel = panel.child(
-                row()
-                    .child(pack.label())
-                    .child(div().flex_1())
-                    .child(button(
-                        cx,
-                        format!("pack-toggle-{i}"),
-                        if on { "停用整包" } else { "启用整包" },
-                        move |s| s.manage_pack(pack, Some(!on)),
-                    ))
-                    .child(danger_btn(
-                        cx,
-                        format!("pack-remove-{i}"),
-                        "移除",
-                        move |s| s.manage_pack(pack, None),
-                    )),
-            );
+            let (active, total) = schemes::installed_counts(&self.draft, &self.app, pack)
+                .expect("listed gesture pack has an installation record");
+            let rules = schemes::installed_rules(&self.draft, &self.app, pack)
+                .expect("listed gesture pack has an installation record");
+            let header = row()
+                .child(
+                    col()
+                        .gap_0()
+                        .flex_1()
+                        .child(note(installed_pack_summary(pack, on, active, total), cx)),
+                )
+                .child(div().flex_1())
+                .child(button(
+                    cx,
+                    format!("pack-toggle-{i}"),
+                    if on { "停用整包" } else { "启用整包" },
+                    move |s| s.manage_pack(pack, Some(!on)),
+                ))
+                .child(danger_btn(
+                    cx,
+                    format!("pack-remove-{i}"),
+                    "移除",
+                    move |s| s.manage_pack(pack, None),
+                ));
+            let mut details = col().gap_1();
+            for entry in rules {
+                details = details.child(
+                    row()
+                        .child(kbd(schemes::gesture_label(&entry.rule.sign), cx))
+                        .child(div().flex_1().child(entry.rule.name.clone()))
+                        .child(note(entry.status, cx)),
+                );
+            }
+            panel = panel.child(col().gap_2().child(header).child(details));
         }
         panel
     }
@@ -146,10 +175,19 @@ impl Settings {
         let mut sources = col().gap_1();
         if self.draft.installed(ModuleId::MouseGesture) {
             for pack in Pack::ALL {
-                let label = pack.label();
-                let description = pack.description();
+                let total = schemes::rule_count(pack);
+                let status = schemes::installed_counts(&self.draft, &self.app, pack)
+                    .map(|(configured, _)| format!("已配置 {configured}/{total}"))
+                    .unwrap_or_else(|| format!("未添加 · {total} 条"));
+                let label = format!("{} · {total} 条", pack.label());
+                let examples = schemes::pack_examples(pack)
+                    .into_iter()
+                    .map(|(sign, name)| format!("{sign} {name}"))
+                    .collect::<Vec<_>>()
+                    .join("　");
                 sources = sources.child(
                     row()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .child(segment(
@@ -166,7 +204,8 @@ impl Settings {
                                 Ok(())
                             },
                         ))
-                        .child(note(description, cx)),
+                        .child(note(status, cx))
+                        .child(note(examples, cx)),
                 );
             }
         }
@@ -321,7 +360,9 @@ impl Settings {
     ) -> Div {
         let mut line = row().pt_2().border_t_1().border_color(cx.theme().border);
         let sign = item.sign.clone();
+        let display_sign = schemes::gesture_label(&sign);
         let suggested = item.rename.as_deref().unwrap_or(&sign);
+        let defaults = config::GestureConfig::default();
         let path = self
             .draft
             .gesture
@@ -329,13 +370,18 @@ impl Settings {
             .iter()
             .find(|t| t.sign == suggested);
         let reuse = path.is_some();
-        if let Some(t) = path {
-            line = line.child(gesture::thumbnail(&t.points, cx));
+        if let Some(template) = path.or_else(|| {
+            defaults
+                .templates
+                .iter()
+                .find(|template| template.sign == sign)
+        }) {
+            line = line.child(gesture::thumbnail(&template.points, cx));
         }
         let mut label = col()
             .gap_1()
             .flex_1()
-            .child(heading(format!("{sign} · {}", item.proposed)))
+            .child(heading(format!("{display_sign} · {}", item.proposed)))
             .child(note(
                 format!("来源 {}　当前 {}", item.origin, item.current),
                 cx,
@@ -365,7 +411,7 @@ impl Settings {
         }
         let mut choice = segment_group(cx);
         let labels = if item.conflict {
-            ["保留目标", "采用来源"]
+            ["保留原动作", "换成新动作"]
         } else if item.inherited {
             ["继续继承", "单独复制"]
         } else {
@@ -409,7 +455,7 @@ impl Settings {
             }
         };
         let mut changes = card(cx).gap_2().child(heading(format!(
-            "影响预览 · 新增 {} 条，替换 {} 条",
+            "手势清单 · 新增 {} 条，替换 {} 条",
             plan.added, plan.replaced
         )));
         for msg in plan.notes {
@@ -478,5 +524,23 @@ impl Settings {
                     .disabled(identical || unresolved > 0 || self.busy),
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn installed_pack_summary_includes_rule_count() {
+        let pack = Pack::Browser;
+        let summary = installed_pack_summary(pack, true, 8, schemes::rule_count(pack));
+        assert!(summary.contains(&format!("8/{} 条已配置", schemes::rule_count(pack))));
+    }
+
+    #[::core::prelude::v1::test]
+    fn installed_pack_state_identifies_current_state() {
+        assert_eq!(installed_pack_state(true), "已启用");
+        assert_eq!(installed_pack_state(false), "已停用");
     }
 }
