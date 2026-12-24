@@ -112,7 +112,32 @@ fn apply_global_scenario(cfg: &mut Config, name: &str, switches: &Switches) -> R
     Ok(())
 }
 
+fn scenario_switches(cfg: &Config, name: &str) -> Result<Switches> {
+    if let Some((_, enabled)) = PRESETS.iter().find(|(preset, _)| *preset == name) {
+        return Ok(preset_switches(cfg, enabled));
+    }
+    cfg.scenarios
+        .get(name)
+        .cloned()
+        .with_context(|| format!("场景「{name}」不存在"))
+}
+
 impl Settings {
+    // 命令面板与场景面板共享全局场景应用逻辑：更新模块开关、关联桌宠预设并校验配置。
+    pub(crate) fn apply_named_scenario(cfg: &mut Config, name: &str) -> Result<()> {
+        let switches = scenario_switches(cfg, name)?;
+        apply_global_scenario(cfg, name, &switches)
+    }
+
+    pub(crate) fn run_scenario_command(&mut self, name: &str) -> Result<()> {
+        Self::apply_named_scenario(&mut self.draft, name)?;
+        self.clear_controls();
+        self.pet_ui.reset();
+        self.changed();
+        self.toast(format!("已应用「{name}」场景"));
+        Ok(())
+    }
+
     pub(super) fn scenario_panel(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
         let (input, name) = self.new_name(SCENARIO, win, cx);
         let mut panel = card(cx).child(heading("切换场景"));

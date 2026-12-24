@@ -212,27 +212,9 @@ impl Settings {
                 self.sync_theme(cx);
             }
             Command::Scenario(name) => {
-                if self.draft.app_profiles.is_empty() {
-                    self.error = "请先添加应用规则".into();
-                    return;
+                if let Err(error) = self.run_scenario_command(&name) {
+                    self.error = format!("{error:#}");
                 }
-                if !self.draft.app_profiles.contains_key(&self.app) {
-                    self.app = self
-                        .draft
-                        .app_profiles
-                        .keys()
-                        .next()
-                        .cloned()
-                        .unwrap_or_default();
-                }
-                let Some(policy) = self.draft.app_profiles.get_mut(&self.app) else {
-                    return;
-                };
-                if policy.scenario.as_deref() == Some(name.as_str()) {
-                    return;
-                }
-                policy.scenario = Some(name);
-                self.changed();
             }
         }
     }
