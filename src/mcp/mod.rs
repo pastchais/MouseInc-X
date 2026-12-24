@@ -840,6 +840,13 @@ mod tests {
     use super::*;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
+    fn canonical_export_path(path: &Path) -> Result<String> {
+        Ok(std::fs::canonicalize(path)?
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_owned())
+    }
+
     fn config_with_radial_sectors(sectors: u8) -> Config {
         let mut cfg = Config::default();
         let page = &mut cfg.radial.pages[0];
@@ -1075,7 +1082,7 @@ mod tests {
         let bytes = std::fs::read(&output)?;
         assert!(bytes.starts_with(b"GIF89a"));
         assert_eq!(result["bytes"].as_u64(), Some(bytes.len() as u64));
-        assert_eq!(result["path"], output.display().to_string());
+        assert_eq!(result["path"], canonical_export_path(&output)?);
 
         std::fs::write(&output, b"old file")?;
         let result = call_tool(&path, "mouseinc_export_gesture_gif", &args)?;
@@ -1111,7 +1118,7 @@ mod tests {
         config::save(&path, &cfg)?;
         let expected = gif_export::default_gif_path(&path, &sign);
         let result = call_tool(&path, "mouseinc_export_gesture_gif", &json!({"sign":sign}))?;
-        assert_eq!(result["path"], expected.display().to_string());
+        assert_eq!(result["path"], canonical_export_path(&expected)?);
         let bytes = std::fs::read(&expected)?;
         assert!(bytes.starts_with(b"GIF89a"));
         assert_eq!(result["bytes"].as_u64(), Some(bytes.len() as u64));
@@ -1133,7 +1140,7 @@ mod tests {
             }),
         )?;
         let expected = gif_export::default_gif_path(&config_path, "relative");
-        assert_eq!(result["path"], expected.display().to_string());
+        assert_eq!(result["path"], canonical_export_path(&expected)?);
         assert!(expected.is_absolute());
         assert!(std::fs::read(expected)?.starts_with(b"GIF89a"));
         Ok(())
