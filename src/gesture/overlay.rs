@@ -1,67 +1,10 @@
-use crate::radial::overlay::Overlay;
+pub(crate) use crate::font_cache::FontFile;
+use crate::{font_cache, radial::overlay::Overlay};
 use ab_glyph::{Font, FontRef, ScaleFont, point};
-use anyhow::{Context, Result, bail, ensure};
-use std::{fs::File, os::windows::io::AsRawHandle, path::PathBuf};
+use anyhow::{Context, Result, ensure};
+use std::cell::RefCell;
 use tiny_skia::*;
-use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, POINT, RECT},
-    System::Memory::*,
-};
-
-pub(crate) struct FontFile {
-    view: MEMORY_MAPPED_VIEW_ADDRESS,
-    len: usize,
-}
-impl FontFile {
-    pub(crate) fn open(path: PathBuf) -> Result<Self> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len() as usize;
-        ensure!(len > 0 && len <= isize::MAX as usize, "无效字体大小");
-        unsafe {
-            let map = CreateFileMappingW(
-                HANDLE(file.as_raw_handle()),
-                None,
-                PAGE_READONLY,
-                0,
-                0,
-                None,
-            )?;
-            let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, len);
-            let _ = CloseHandle(map);
-            ensure!(!view.Value.is_null(), "无法映射字体文件");
-            Ok(Self { view, len })
-        }
-    }
-    pub(crate) fn load_system() -> Result<Self> {
-        let dir = PathBuf::from(std::env::var_os("WINDIR").context("WINDIR")?).join("Fonts");
-        for name in [
-            "msyh.ttc",
-            "msyh.ttf",
-            "simhei.ttf",
-            "simsun.ttc",
-            "msjh.ttc",
-        ] {
-            let Ok(font) = Self::open(dir.join(name)) else {
-                continue;
-            };
-            if font.face().is_ok_and(|face| face.glyph_id('手').0 != 0) {
-                return Ok(font);
-            }
-        }
-        bail!("未找到可用的系统中文字体")
-    }
-    pub(crate) fn face(&self) -> Result<FontRef<'_>> {
-        let data = unsafe { std::slice::from_raw_parts(self.view.Value.cast::<u8>(), self.len) };
-        Ok(FontRef::try_from_slice_and_index(data, 0)?)
-    }
-}
-impl Drop for FontFile {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = UnmapViewOfFile(self.view);
-        }
-    }
-}
+use windows::Win32::Foundation::{POINT, RECT};
 
 pub fn parse_hex_color(hex: &str, fallback: Color) -> Color {
     let s = hex.trim().trim_start_matches('#');
@@ -387,11 +330,22 @@ pub fn render_trace_styled(
     arrow: bool,
 ) -> Option<Pixmap> {
     let mut pix = Pixmap::new(width, height)?;
+    paint_trace_styled(&mut pix, points, color, stroke_width, arrow);
+    Some(pix)
+}
+
+fn paint_trace_styled(
+    pix: &mut Pixmap,
+    points: &[[f32; 2]],
+    color: Color,
+    stroke_width: f32,
+    arrow: bool,
+) {
     if points.len() < 2 {
-        return Some(pix);
+        return;
     }
     paint_brush(
-        &mut pix,
+        pix,
         points,
         color,
         color.alpha(),
@@ -400,7 +354,6 @@ pub fn render_trace_styled(
         true,
         arrow,
     );
-    Some(pix)
 }
 
 pub(crate) fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
@@ -420,7 +373,40 @@ pub(crate) fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Pat
     p.finish()
 }
 
+#[allow(dead_code)]
 pub(crate) fn draw_centered_text(
+    face: &FontRef<'_>,
+    pix: &mut Pixmap,
+    text: &str,
+    center: (f32, f32),
+    (px_size, max_width): (f32, f32),
+    color: Color,
+) {
+    draw_centered_text_inner(None, face, pix, text, center, (px_size, max_width), color);
+}
+
+pub(crate) fn draw_centered_text_cached(
+    font_id: u64,
+    face: &FontRef<'_>,
+    pix: &mut Pixmap,
+    text: &str,
+    center: (f32, f32),
+    (px_size, max_width): (f32, f32),
+    color: Color,
+) {
+    draw_centered_text_inner(
+        Some(font_id),
+        face,
+        pix,
+        text,
+        center,
+        (px_size, max_width),
+        color,
+    );
+}
+
+fn draw_centered_text_inner(
+    font_id: Option<u64>,
     face: &FontRef<'_>,
     pix: &mut Pixmap,
     text: &str,
@@ -453,10 +439,12 @@ pub(crate) fn draw_centered_text(
     let rgb = color.to_color_u8();
     let stride = pix.width() as usize;
     for (id, offset) in glyphs {
-        let glyph = id.with_scale_and_position(
-            font.scale(),
-            point(center_x - width / 2.0 + offset, baseline),
-        );
+        let position = (center_x - width / 2.0 + offset, baseline);
+        if let Some(font_id) = font_id {
+            font_cache::draw_glyph(font_id, face, pix, id, font.scale(), position, color);
+            continue;
+        }
+        let glyph = id.with_scale_and_position(font.scale(), point(position.0, position.1));
         let Some(outline) = face.outline_glyph(glyph) else {
             continue;
         };
@@ -504,7 +492,7 @@ pub fn render_hud_offscreen_with_progress(
 ) -> Result<Pixmap> {
     let font = FontFile::load_system()?;
     let face = font.face()?;
-    render_hud_with_face(&face, spec, progress, unit)
+    render_hud_with_face(font.id(), &face, spec, progress, unit)
 }
 
 /// 使用 ab_glyph 真实字形推进宽度与字距测量单行文本像素宽度，彻底消除中文与数字估算截断。
@@ -647,6 +635,7 @@ fn draw_direction_arrow(
 }
 
 fn render_hud_with_face(
+    font_id: u64,
     face: &FontRef<'_>,
     spec: &HudSpec<'_>,
     progress: Option<f32>,
@@ -749,7 +738,8 @@ fn render_hud_with_face(
         Color::from_rgba8(186, 198, 218, 255)
     };
     if let Some(sub) = spec.subtitle {
-        draw_centered_text(
+        draw_centered_text_cached(
+            font_id,
             face,
             &mut pix,
             spec.title,
@@ -764,7 +754,8 @@ fn render_hud_with_face(
         } else {
             Color::from_rgba8(148, 163, 184, 255)
         };
-        draw_centered_text(
+        draw_centered_text_cached(
+            font_id,
             face,
             &mut pix,
             sub,
@@ -774,7 +765,8 @@ fn render_hud_with_face(
         );
     } else if let Some(frac) = progress {
         let frac = frac.clamp(0.0, 1.0);
-        draw_centered_text(
+        draw_centered_text_cached(
+            font_id,
             face,
             &mut pix,
             spec.title,
@@ -865,7 +857,8 @@ fn render_hud_with_face(
         }
         let text_end = pad + pill_w - 17.0 * unit;
         let text_cx = (text_start + text_end) / 2.0;
-        draw_centered_text(
+        draw_centered_text_cached(
+            font_id,
             face,
             &mut pix,
             spec.title,
@@ -880,6 +873,7 @@ fn render_hud_with_face(
 pub struct GestureOverlay {
     trace: Overlay,
     hud: HudOverlay,
+    trace_pixmap: RefCell<Option<Pixmap>>,
 }
 
 impl GestureOverlay {
@@ -887,16 +881,19 @@ impl GestureOverlay {
         Ok(Self {
             trace: Overlay::new_reusable(true, 128)?,
             hud: HudOverlay::new()?,
+            trace_pixmap: RefCell::new(None),
         })
     }
 
     pub fn hide(&self) {
         self.trace.hide();
         self.hud.window.hide();
+        self.trace_pixmap.borrow_mut().take();
     }
 
     pub fn hide_trace(&self) {
         self.trace.hide();
+        self.trace_pixmap.borrow_mut().take();
     }
 
     pub fn draw_trace(
@@ -923,8 +920,19 @@ impl GestureOverlay {
             .iter()
             .map(|p| [(p.x - min_x) as f32, (p.y - min_y) as f32])
             .collect();
-        if let Some(pix) = render_trace_styled(&local, w, h, color, stroke_px, arrow) {
-            self.trace.show(&pix, min_x, min_y, 255)?;
+        let mut trace_pixmap = self.trace_pixmap.borrow_mut();
+        let needs_buffer = trace_pixmap
+            .as_ref()
+            .is_none_or(|pix| pix.width() < w || pix.height() < h);
+        if needs_buffer {
+            let capacity = |value: u32| value.div_ceil(128).saturating_mul(128).min(16384);
+            *trace_pixmap = Pixmap::new(capacity(w), capacity(h));
+        }
+        if let Some(pix) = &mut *trace_pixmap {
+            pix.fill(Color::TRANSPARENT);
+            paint_trace_styled(pix, &local, color, stroke_px, arrow);
+            self.trace.upload_region(pix, w, h)?;
+            self.trace.present(min_x, min_y, 255)?;
         }
         Ok(())
     }
@@ -963,7 +971,13 @@ impl HudOverlay {
         }
         let face = self.font.as_ref().unwrap().face()?;
         let unit = hud_scale(monitor, dpi)?;
-        let pix = render_hud_with_face(&face, spec, progress, unit)?;
+        let pix = render_hud_with_face(
+            self.font.as_ref().unwrap().id(),
+            &face,
+            spec,
+            progress,
+            unit,
+        )?;
         let pos = match spec.cursor {
             Some(cursor) => hud_origin_near(
                 monitor,

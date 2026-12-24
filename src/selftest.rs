@@ -200,6 +200,15 @@ pub fn run() -> Result<()> {
     );
     let renderer = Renderer::new()?;
     println!("[OK] font {}", renderer.family);
+    let first_font = crate::font_cache::FontFile::load_system()?;
+    let second_font = crate::font_cache::FontFile::load_system()?;
+    ensure!(first_font.id() == second_font.id(), "系统字体映射未共享");
+    ensure!(
+        crate::font_cache::live_mapping_count() == 1,
+        "系统字体存在重复映射"
+    );
+    drop((first_font, second_font));
+    println!("[OK] shared font mapping count=1");
     let pal = crate::theme::BrandPalette::resolve(&copy.theme);
     let tray_icon = crate::theme::create_hicon(32, &copy.theme)?;
     unsafe {
@@ -245,6 +254,15 @@ pub fn run() -> Result<()> {
             );
         }
     }
+    ensure!(
+        crate::font_cache::glyph_cache_bytes() <= 2 * 1024 * 1024,
+        "字形位图缓存超过 2 MiB"
+    );
+    crate::font_cache::clear_glyph_cache();
+    ensure!(
+        crate::font_cache::glyph_cache_bytes() == 0,
+        "字形缓存清理失败"
+    );
     println!("[OK] radial 6 sectors 100%/125%/150%/200% offscreen");
     for sectors in [4u8, 8] {
         let mut pages = copy.radial.pages.clone();
@@ -289,6 +307,58 @@ pub fn run() -> Result<()> {
     drop(renderer);
     app::register_class()?;
     let hwnd = app::window(WS_EX_TOOLWINDOW)?;
+    let release_window = crate::radial::overlay::Overlay::new(true)?;
+    release_window.upload(&tiny_skia::Pixmap::new(512, 256).context("DIB 回收测试画布")?)?;
+    ensure!(
+        release_window.allocated_bytes() == 512 * 256 * 4,
+        "DIB 分配尺寸异常"
+    );
+    let release_hwnd = release_window.0;
+    release_window.release_buffer();
+    ensure!(release_window.allocated_bytes() == 0, "Overlay DIB 未释放");
+    ensure!(
+        unsafe { IsWindow(Some(release_hwnd)).as_bool() },
+        "释放缓冲时销毁了 HWND"
+    );
+    println!("[OK] overlay release_buffer bytes=0 HWND retained");
+
+    let spotlight_window = crate::radial::overlay::Overlay::new(true)?;
+    let monitor_4k = windows::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: 3840,
+        bottom: 2160,
+    };
+    let mut spotlight = None;
+    let spotlight_start = std::time::Instant::now();
+    crate::pointer::overlay::draw_buffered(
+        &spotlight_window,
+        &image,
+        windows::Win32::Foundation::POINT { x: 1920, y: 1080 },
+        1.0,
+        192,
+        crate::config::Style::Spotlight,
+        [24, 184, 155, 255],
+        crate::pointer::detector::PointerEffect {
+            scale: 1.0,
+            fade: 1.0,
+            ripple: 0.0,
+        },
+        monitor_4k,
+        &mut spotlight,
+    )?;
+    let spotlight_ms = spotlight_start.elapsed().as_secs_f64() * 1000.0;
+    spotlight_window.hide();
+    ensure!(
+        spotlight_window.allocated_bytes() == 0,
+        "聚光灯隐藏后 DIB 未回收"
+    );
+    drop(spotlight);
+    println!(
+        "[OK] 4K spotlight frame {:.3} ms, DIB released",
+        spotlight_ms
+    );
+
     // 手势轨迹 + HUD 120 帧真实分层窗口渲染耗时与 GDI 零泄漏校验
     {
         let mut g_overlay = overlay::GestureOverlay::new()?;

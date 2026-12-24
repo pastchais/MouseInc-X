@@ -8,10 +8,48 @@ use crate::{
     pointer,
 };
 use anyhow::{Result, ensure};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use windows::Win32::{
-    Foundation::{HWND, POINT, RECT},
-    UI::WindowsAndMessaging::{GetForegroundWindow, KillTimer, SetTimer},
+    Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
+    UI::WindowsAndMessaging::{GetForegroundWindow, KillTimer, PostMessageW, SetTimer},
 };
+
+static OWNER: AtomicIsize = AtomicIsize::new(0);
+static LATEST_POINT: AtomicU64 = AtomicU64::new(0);
+static MOVE_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn observe_mouse_move(point: POINT) {
+    let owner = OWNER.load(Ordering::Relaxed);
+    if owner == 0 {
+        return;
+    }
+    let packed = u64::from(point.x as u32) | (u64::from(point.y as u32) << 32);
+    LATEST_POINT.store(packed, Ordering::Relaxed);
+    if !MOVE_PENDING.swap(true, Ordering::Relaxed)
+        && unsafe {
+            PostMessageW(
+                Some(HWND(owner as _)),
+                super::HOT_CORNER_MOVE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        }
+        .is_err()
+    {
+        MOVE_PENDING.store(false, Ordering::Relaxed);
+    }
+}
+
+pub fn take_mouse_move() -> Option<POINT> {
+    if !MOVE_PENDING.swap(false, Ordering::Relaxed) {
+        return None;
+    }
+    let packed = LATEST_POINT.load(Ordering::Relaxed);
+    Some(POINT {
+        x: packed as u32 as i32,
+        y: (packed >> 32) as u32 as i32,
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Corner {
@@ -172,6 +210,7 @@ pub fn binding_for(cfg: &HotCornerConfig, corner: Corner) -> &CornerBinding {
 pub struct HotCornerEngine {
     hwnd: HWND,
     running: bool,
+    timer: bool,
     detector: HotCornerDetector,
     last_cursor: Option<POINT>,
 }
@@ -181,6 +220,7 @@ impl HotCornerEngine {
         Self {
             hwnd,
             running: false,
+            timer: false,
             detector: HotCornerDetector::default(),
             last_cursor: None,
         }
@@ -188,13 +228,14 @@ impl HotCornerEngine {
 
     pub fn enable(&mut self, on: bool) -> Result<()> {
         if on && !self.running {
-            ensure!(
-                unsafe { SetTimer(Some(self.hwnd), HOT_CORNER_TIMER, 60, None) } != 0,
-                "触发角定时器"
-            );
             self.running = true;
             self.detector.reset();
             self.last_cursor = None;
+            MOVE_PENDING.store(false, Ordering::Relaxed);
+            OWNER.store(self.hwnd.0 as isize, Ordering::Relaxed);
+            if let Ok(point) = context::cursor_pos() {
+                observe_mouse_move(point);
+            }
         } else if !on {
             self.disable();
         }
@@ -202,18 +243,31 @@ impl HotCornerEngine {
     }
 
     pub fn disable(&mut self) {
-        if self.running {
+        if self.timer {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), HOT_CORNER_TIMER);
             }
-            self.running = false;
+            self.timer = false;
         }
+        self.running = false;
+        let _ = OWNER.compare_exchange(
+            self.hwnd.0 as isize,
+            0,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
         self.reset_display();
     }
 
     pub fn reset_display(&mut self) {
         self.detector = HotCornerDetector::default();
         self.last_cursor = None;
+        if self.timer {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), HOT_CORNER_TIMER);
+            }
+            self.timer = false;
+        }
     }
 
     pub fn tick(
@@ -225,13 +279,46 @@ impl HotCornerEngine {
         if !self.running || radial_visible {
             self.detector.reset();
             self.last_cursor = None;
+            self.set_timer(false)?;
             return Ok(None);
         }
-        let pt = context::cursor_pos()?;
-        // 指针未移动且不在停留计时阶段时零开销早退，避免无意义的系统调用。
-        if !self.detector.is_dwelling() && self.last_cursor == Some(pt) {
+        let Some(pt) = self.last_cursor else {
+            self.set_timer(false)?;
+            return Ok(None);
+        };
+        if !self.detector.is_dwelling() {
+            self.set_timer(false)?;
             return Ok(None);
         }
+        self.evaluate(pt, now_ms, cfg)
+    }
+
+    pub fn moved(
+        &mut self,
+        pt: POINT,
+        now_ms: u64,
+        cfg: &Config,
+        radial_visible: bool,
+    ) -> Result<Option<(InvocationContext, Vec<Action>)>> {
+        if !self.running || radial_visible {
+            self.detector.reset();
+            self.last_cursor = None;
+            self.set_timer(false)?;
+            return Ok(None);
+        }
+        if self.last_cursor == Some(pt) && !self.detector.is_dwelling() {
+            return Ok(None);
+        }
+        self.last_cursor = Some(pt);
+        self.evaluate(pt, now_ms, cfg)
+    }
+
+    fn evaluate(
+        &mut self,
+        pt: POINT,
+        now_ms: u64,
+        cfg: &Config,
+    ) -> Result<Option<(InvocationContext, Vec<Action>)>> {
         let display = context::display(pt)?;
         let monitor = display.screen;
         let dpi = display.dpi;
@@ -241,30 +328,53 @@ impl HotCornerEngine {
             let scale = (dpi as f32 / 96.0).max(1.0);
             let size_px = (corner_cfg.corner_size_dp as f32 * scale).round() as i32;
             if detect_corner(pt.x, pt.y, monitor, size_px).is_none() {
+                self.set_timer(false)?;
                 return Ok(None);
             }
         }
         let fg = unsafe { GetForegroundWindow() };
         if crate::modules::pause::fullscreen_blocks_input(fg) {
             self.detector.reset();
+            self.set_timer(false)?;
             return Ok(None);
         }
         let proc_name = context::process_name(fg);
         if !cfg.module_policy(ModuleId::HotCorner, &proc_name).effective {
             self.detector.reset();
+            self.set_timer(false)?;
             return Ok(None);
         }
         let buttons = [1u16, 2, 4, 5, 6].into_iter().any(pointer::down);
-        if let Some(corner) = self
+        let triggered = self
             .detector
-            .poll(pt, monitor, dpi, buttons, now_ms, corner_cfg)
-        {
+            .poll(pt, monitor, dpi, buttons, now_ms, corner_cfg);
+        self.set_timer(self.detector.is_dwelling())?;
+        if let Some(corner) = triggered {
             let binding = binding_for(corner_cfg, corner);
             let mut ctx = InvocationContext::capture()?;
             ctx.open_cursor_pos = pt;
             return Ok(Some((ctx, binding.actions.clone())));
         }
         Ok(None)
+    }
+
+    fn set_timer(&mut self, enabled: bool) -> Result<()> {
+        if enabled == self.timer {
+            return Ok(());
+        }
+        if enabled {
+            ensure!(
+                unsafe { SetTimer(Some(self.hwnd), HOT_CORNER_TIMER, 60, None) } != 0,
+                "触发角停留计时器"
+            );
+            self.timer = true;
+        } else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), HOT_CORNER_TIMER);
+            }
+            self.timer = false;
+        }
+        Ok(())
     }
 }
 

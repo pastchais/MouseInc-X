@@ -4,6 +4,7 @@ use tiny_skia::Pixmap;
 use windows::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
 const MAX_DIB_DIM: i32 = 16384;
+const LARGE_BUFFER_BYTES: usize = 256 * 1024;
 
 pub struct Dib {
     pub dc: HDC,
@@ -58,43 +59,56 @@ impl Dib {
         }
     }
     pub fn pixels(&mut self) -> &mut [u8] {
-        unsafe {
-            let _ = GdiFlush();
-            std::slice::from_raw_parts_mut(self.bits, self.len)
-        }
+        unsafe { std::slice::from_raw_parts_mut(self.bits, self.len) }
     }
-    fn copy_pixmap(&mut self, pix: &Pixmap) {
-        let w = pix.width() as usize;
-        let h = pix.height() as usize;
+    fn copy_pixmap(&mut self, pix: &Pixmap, w: usize, h: usize) {
         let cap_w = self.width as usize;
         let dst_all = self.pixels();
         let src_all = pix.data();
-        if w == cap_w {
+        if w == cap_w && pix.width() as usize == w {
             let byte_len = w * h * 4;
-            for (out, src) in dst_all[..byte_len]
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src_all.as_chunks::<4>().0)
-            {
-                out.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
-            }
+            copy_rgba_to_bgra(&mut dst_all[..byte_len], &src_all[..byte_len]);
             return;
         }
-        let src_stride = w * 4;
+        let src_stride = pix.width() as usize * 4;
+        let copy_bytes = w * 4;
         let dst_stride = cap_w * 4;
         for row in 0..h {
-            let dst_row = &mut dst_all[row * dst_stride..row * dst_stride + src_stride];
-            let src_row = &src_all[row * src_stride..(row + 1) * src_stride];
-            for (out, src) in dst_row
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src_row.as_chunks::<4>().0)
-            {
-                out.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
-            }
+            let dst_row = &mut dst_all[row * dst_stride..row * dst_stride + copy_bytes];
+            let src_row = &src_all[row * src_stride..row * src_stride + copy_bytes];
+            copy_rgba_to_bgra(dst_row, src_row);
         }
+    }
+}
+
+fn copy_rgba_to_bgra(destination: &mut [u8], source: &[u8]) {
+    let (source_blocks, source_tail) = source.as_chunks::<16>();
+    let (destination_blocks, destination_tail) = destination.as_chunks_mut::<16>();
+    for (source, destination) in source_blocks.iter().zip(destination_blocks) {
+        destination[0] = source[2];
+        destination[1] = source[1];
+        destination[2] = source[0];
+        destination[3] = source[3];
+        destination[4] = source[6];
+        destination[5] = source[5];
+        destination[6] = source[4];
+        destination[7] = source[7];
+        destination[8] = source[10];
+        destination[9] = source[9];
+        destination[10] = source[8];
+        destination[11] = source[11];
+        destination[12] = source[14];
+        destination[13] = source[13];
+        destination[14] = source[12];
+        destination[15] = source[15];
+    }
+    for (source, destination) in source_tail
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(destination_tail.as_chunks_mut::<4>().0)
+    {
+        destination.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
     }
 }
 impl Drop for Dib {
@@ -203,16 +217,40 @@ impl Overlay {
         unsafe {
             let _ = ShowWindow(self.0, SW_HIDE);
         }
+        let mut buffer = self.1.borrow_mut();
+        if buffer
+            .dib
+            .as_ref()
+            .is_some_and(|dib| dib.len >= LARGE_BUFFER_BYTES)
+        {
+            buffer.dib = None;
+            buffer.content = SIZE::default();
+        }
+    }
+    pub fn release_buffer(&self) {
+        let mut buffer = self.1.borrow_mut();
+        buffer.dib = None;
+        buffer.content = SIZE::default();
+    }
+    pub fn allocated_bytes(&self) -> usize {
+        self.1.borrow().dib.as_ref().map_or(0, |dib| dib.len)
     }
     /// 将 Pixmap 像素上传至内部 DIB（按需扩容复用），不提交屏幕更新。
     pub fn upload(&self, pix: &Pixmap) -> Result<()> {
+        self.upload_region(pix, pix.width(), pix.height())
+    }
+    pub(crate) fn upload_region(&self, pix: &Pixmap, width: u32, height: u32) -> Result<()> {
+        ensure!(
+            width > 0 && height > 0 && width <= pix.width() && height <= pix.height(),
+            "无效叠层上传区域"
+        );
         let size = SIZE {
-            cx: pix.width() as i32,
-            cy: pix.height() as i32,
+            cx: width as i32,
+            cy: height as i32,
         };
         let mut buffer = self.1.borrow_mut();
         let dib = buffer.ensure_capacity(size)?;
-        dib.copy_pixmap(pix);
+        dib.copy_pixmap(pix, width as usize, height as usize);
         buffer.content = size;
         Ok(())
     }

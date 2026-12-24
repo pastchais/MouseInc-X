@@ -7,7 +7,7 @@ use super::{
 use crate::{
     config::Config,
     gesture::{
-        overlay::{FontFile, draw_centered_text, rounded_rect},
+        overlay::{FontFile, draw_centered_text_cached, rounded_rect},
         trigger,
     },
     modules::context,
@@ -274,6 +274,10 @@ pub(super) fn over(point: POINT) -> bool {
 
 pub(super) fn preview_open() -> bool {
     HITS.with(|cell| cell.borrow().preview_open)
+}
+
+pub(super) fn visible() -> bool {
+    HITS.with(|cell| cell.borrow().visible)
 }
 
 pub(super) fn over_editor(point: POINT) -> bool {
@@ -2282,7 +2286,8 @@ impl Bay {
         }
         if self.list.filtered() || self.search_active() {
             let center = (clear.left + clear.right) as f32 / 2.0 - layout.window.left as f32;
-            draw_centered_text(
+            draw_centered_text_cached(
+                self.font.id(),
                 &face,
                 &mut pix,
                 "×",
@@ -2297,7 +2302,8 @@ impl Bay {
         } else {
             palette.accent
         };
-        draw_centered_text(
+        draw_centered_text_cached(
+            self.font.id(),
             &face,
             &mut pix,
             self.list.filter.label(),
@@ -2329,7 +2335,8 @@ impl Bay {
                 ink(palette.muted),
             );
         } else if self.list.visible.is_empty() {
-            draw_centered_text(
+            draw_centered_text_cached(
+                self.font.id(),
                 &face,
                 &mut pix,
                 "没有匹配项",
@@ -2445,7 +2452,8 @@ impl Bay {
                 _ => continue,
             };
             let color = if enabled { palette.fg } else { palette.muted };
-            draw_centered_text(
+            draw_centered_text_cached(
+                self.font.id(),
                 &face,
                 &mut pix,
                 &label,

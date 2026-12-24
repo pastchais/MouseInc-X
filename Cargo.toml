@@ -44,7 +44,25 @@ windows = { version = "=0.62.2", features = [
 ] }
 
 [profile.release]
+codegen-units = 1
+opt-level = "s"
+lto = "fat"
 strip = true
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+
+[profile.release.package.ab_glyph]
+opt-level = 3
+
+[profile.release.package.gif]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
 
 # Keep software rasterizers & codecs fast even in debug (`cargo run`) builds
 # so live overlays (Radial Menu, Pointer Locator, Gesture GIF) stay silky smooth.

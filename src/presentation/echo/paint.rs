@@ -1,6 +1,6 @@
 use super::{EchoConfig, EchoPosition, EchoStyle, input::Mouse};
 use crate::{
-    gesture::overlay::{FontFile, draw_centered_text, rounded_rect},
+    gesture::overlay::{FontFile, draw_centered_text_cached, rounded_rect},
     modules::context,
     presentation::shortcuts::{Chord, modifier_labels},
     theme::{BrandPalette, hex_rgb},
@@ -142,7 +142,17 @@ impl Canvas {
             let sink = cap.offset(now, motion).min(depth - 0.8);
             let bounds = [x, 4.0, width, height];
             let accent = cap.pressed.then_some(self.palette.accent);
-            self.draw_cap(&mut pix, face, &cap.text, bounds, unit, accent, sink, depth);
+            self.draw_cap(
+                &mut pix,
+                font.id(),
+                face,
+                &cap.text,
+                bounds,
+                unit,
+                accent,
+                sink,
+                depth,
+            );
             x += width + gap;
         }
         Ok(self.fixed(pix, position))
@@ -165,6 +175,7 @@ impl Canvas {
         };
         self.draw_cap(
             &mut pix,
+            font.id(),
             &face,
             label,
             [4.0, 4.0, width - 8.0, 40.0],
@@ -256,6 +267,7 @@ impl Canvas {
         let sink = if motion && mouse.pressed() { 2.0 } else { 0.0 };
         self.draw_cap(
             &mut pix,
+            font.id(),
             &face,
             &label,
             [cap_x, 14.0, width, 32.0],
@@ -274,6 +286,7 @@ impl Canvas {
     fn draw_cap(
         &self,
         pix: &mut Pixmap,
+        font_id: u64,
         face: &FontRef<'_>,
         text: &str,
         bounds: [f32; 4],
@@ -376,7 +389,8 @@ impl Canvas {
             None,
         );
         let [r, g, b] = hex_rgb(text_color);
-        draw_centered_text(
+        draw_centered_text_cached(
+            font_id,
             face,
             pix,
             text,

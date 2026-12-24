@@ -965,8 +965,29 @@ impl App {
                 || self.modules[&ModuleId::WindowEnhance].running
                 || self.modules[&ModuleId::SuperDrag].running
                 || self.modules[&ModuleId::SelectionBar].running
+                || self.modules[&ModuleId::HotCorner].running
                 || (self.modules[&ModuleId::LiveEcho].running && self.cfg.live_echo.mouse));
         self.mouse_hook.sync(need_mouse_hook)?;
+        mouse_hook::set_active(
+            mouse_hook::DRAG_ACTIVE,
+            !interactive_paused && crate::drag_tools::mouse_move_needed(),
+        );
+        mouse_hook::set_active(
+            mouse_hook::WHEEL_ACTIVE,
+            !interactive_paused
+                && (self.modules[&ModuleId::WheelEdge].running
+                    || self.modules[&ModuleId::WindowEnhance].running),
+        );
+        mouse_hook::set_active(
+            mouse_hook::ECHO_MOUSE,
+            !interactive_paused
+                && self.modules[&ModuleId::LiveEcho].running
+                && self.cfg.live_echo.mouse,
+        );
+        mouse_hook::set_active(
+            mouse_hook::HOT_CORNER_ACTIVE,
+            !interactive_paused && self.modules[&ModuleId::HotCorner].running,
+        );
         if live_echo_changed {
             self.presentation
                 .sync(&self.cfg, self.modules[&ModuleId::LiveEcho].running)?;
@@ -1450,6 +1471,15 @@ impl App {
                 enhance::WINDOW_ENHANCE_EVENT => enhance::window_enhance::drain()?,
                 WM_TIMER if w == enhance::window_enhance::SNAP_TIMER => {
                     enhance::window_enhance::tick()?
+                }
+                enhance::HOT_CORNER_MOVE => {
+                    if let Some(point) = enhance::hot_corner::take_mouse_move()
+                        && let Some((ctx, list)) =
+                            self.hot_corner
+                                .moved(point, now, &self.cfg, self.radial.visible())?
+                    {
+                        self.execute(ctx, VecDeque::from(list), Source::HotCorner)?;
+                    }
                 }
                 crate::drag_tools::EVENT => self.drag_tools.dispatch(&self.cfg)?,
                 WM_TIMER if w == crate::drag_tools::TIMER => self.drag_tools.tick(&self.cfg)?,

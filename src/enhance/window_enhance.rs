@@ -197,6 +197,7 @@ impl WindowEnhanceState {
             }
             self.timer = false;
         }
+        crate::mouse_hook::set_active(crate::mouse_hook::WINDOW_DRAG, false);
     }
 
     fn drop_pending_wheel_events(&mut self) {
@@ -393,6 +394,7 @@ pub fn on_drag_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
                     started_maximized,
                     mode,
                 });
+                crate::mouse_hook::set_active(crate::mouse_hook::WINDOW_DRAG, true);
                 // 原生左键按下不立即唤醒主线程，等实际移动超过阈值后再检查 GUI_INMOVESIZE。
                 if !native {
                     s.wake();
@@ -422,6 +424,7 @@ pub fn on_drag_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
                 {
                     s.drag = None;
                     s.pending_drag = None;
+                    crate::mouse_hook::set_active(crate::mouse_hook::WINDOW_DRAG, false);
                     if matches!(session.mode, DragMode::Native)
                         && !session.native_started
                         && info.pt.x.abs_diff(session.start_pt.x) < 5
