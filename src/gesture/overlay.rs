@@ -11,7 +11,6 @@ use tiny_skia::*;
 use windows::Win32::Foundation::{POINT, RECT};
 
 fn overlay_palette() -> BrandPalette {
-    #[cfg(feature = "settings-ui")]
     if let Some(palette) = crate::theme::active_palette() {
         return palette;
     }
@@ -814,8 +813,10 @@ fn render_hud_with_face(
         let bar_x = pad + bar_pad_x;
         let bar_y = pad + pill_h - 11.0 * unit - bar_h;
         if let Some(track) = rounded_rect(bar_x, bar_y, bar_w, bar_h, bar_h / 2.0) {
-            let [r, g, b, a] = palette.card_highlight;
-            paint.set_color_rgba8(r, g, b, if a == 0 { 42 } else { a });
+            paint.set_color(palette_color(
+                palette.border,
+                if palette.dark { 140 } else { 180 },
+            ));
             pix.fill_path(
                 &track,
                 &paint,

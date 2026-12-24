@@ -709,7 +709,6 @@ impl App {
     }
 
     fn sync_with_previous(&mut self, previous: Option<(&Config, PauseState)>) -> Result<()> {
-        #[cfg(feature = "settings-ui")]
         crate::theme::set_active_palette(crate::theme::BrandPalette::radial(&self.cfg));
         let full = previous.is_none();
         let previous_config = previous.map(|(config, _)| config);

@@ -1,10 +1,8 @@
 use crate::config::{AccentColor, Config, ThemeAppearance, ThemeConfig, ThemePreset};
 use anyhow::{Context, Result, ensure};
-#[cfg(feature = "settings-ui")]
-use std::sync::Mutex;
 use std::{
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
@@ -91,18 +89,15 @@ pub struct BrandPalette {
     pub motion_ms: u64,
 }
 
-#[cfg(feature = "settings-ui")]
 static ACTIVE_PALETTE: Mutex<Option<BrandPalette>> = Mutex::new(None);
 
-/// 记录当前生效调色板，供不持有 Settings 的通用控件读取深色高光等 token。
-#[cfg(feature = "settings-ui")]
+/// 记录当前生效调色板，供不持有 Settings 的通用控件与桌面浮层读取统一视觉 token。
 pub fn set_active_palette(palette: BrandPalette) {
     if let Ok(mut active) = ACTIVE_PALETTE.lock() {
         *active = Some(palette);
     }
 }
 
-#[cfg(feature = "settings-ui")]
 pub fn active_palette() -> Option<BrandPalette> {
     ACTIVE_PALETTE.lock().ok().and_then(|active| *active)
 }
