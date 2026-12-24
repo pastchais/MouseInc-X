@@ -62,6 +62,7 @@ pub fn capture(icon: HICON) -> Result<Image> {
         dib.pixels().fill(color);
         unsafe {
             DrawIconEx(dib.dc, 0, 0, icon, w, h, 0, None, DI_NORMAL)?;
+            let _ = GdiFlush();
         }
         Ok(dib.pixels().to_vec())
     };

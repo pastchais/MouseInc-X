@@ -275,169 +275,178 @@ pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> HookResult {
             return Continue;
         };
         if !state.enabled {
+            crate::mouse_hook::set_active(crate::mouse_hook::GESTURE_ACTIVE, false);
             return Continue;
         }
-        match msg {
-            WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
-                let Some(button) = Button::event(msg, info.mouseData) else {
-                    return Continue;
-                };
-                if state.phase == Phase::PassThrough {
-                    return if state.button == button {
-                        PassThrough
+        let result = (|| {
+            match msg {
+                WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                    let Some(button) = Button::event(msg, info.mouseData) else {
+                        return Continue;
+                    };
+                    if state.phase == Phase::PassThrough {
+                        return if state.button == button {
+                            PassThrough
+                        } else {
+                            Continue
+                        };
+                    }
+                    if matches!(state.phase, Phase::Tracking { .. } | Phase::Drawing { .. }) {
+                        if state.button != button {
+                            state.phase = Phase::Cancelled;
+                            state.push(GestureEvent::Cancel);
+                        }
+                        return Continue;
+                    }
+                    if state.phase == Phase::Cancelled && state.button != button {
+                        return Continue;
+                    }
+                    let route = state.policy.routes[button as usize][trigger::modifiers() as usize];
+                    if route == Route::Native {
+                        return Continue;
+                    }
+                    state.button = button;
+                    state.route = route;
+                    let initial_fg = unsafe { GetForegroundWindow() };
+                    let fg = context::window_at_point(info.pt, initial_fg);
+                    // The settings canvas accepts right-drag too. Bypass global dispatch even
+                    // on the first click, before Windows activates the settings window.
+                    let target = unsafe { GetAncestor(WindowFromPoint(info.pt), GA_ROOT) };
+                    if let Ok(settings) =
+                        unsafe { FindWindowW(None, windows::core::w!("MouseInc-X 设置中心")) }
+                        && (target == settings || fg == settings)
+                    {
+                        state.phase = Phase::PassThrough;
+                        return PassThrough;
+                    }
+                    let elevated = context::is_elevated(fg);
+                    let fullscreen = fullscreen_blocks_input(fg);
+                    let dpi_scale = context::screen(info.pt)
+                        .map(|(_, dpi)| (dpi as f32 / 96.0).max(1.0))
+                        .unwrap_or(1.0);
+                    state.begin(
+                        InvocationContext {
+                            target_hwnd: fg,
+                            process_name: context::process_name(fg),
+                            open_cursor_pos: info.pt,
+                        },
+                        initial_fg,
+                        fullscreen,
+                        elevated,
+                        dpi_scale,
+                    )
+                }
+                WM_MOUSEMOVE => {
+                    if matches!(state.phase, Phase::Tracking { .. } | Phase::Drawing { .. })
+                        && crate::pointer::down(VK_ESCAPE.0)
+                    {
+                        state.phase = Phase::Cancelled;
+                        state.push(GestureEvent::Cancel);
+                        return Continue;
+                    }
+                    match state.phase {
+                        Phase::Tracking {
+                            start,
+                            wheel_used: false,
+                        } => {
+                            let dist =
+                                ((info.pt.x - start.x) as f32).hypot((info.pt.y - start.y) as f32);
+                            if dist >= state.start_threshold_px {
+                                state.phase = Phase::Drawing { last: info.pt };
+                                state.push(GestureEvent::Start(start, info.pt));
+                            }
+                        }
+                        Phase::Drawing { last } => {
+                            let dist =
+                                ((info.pt.x - last.x) as f32).hypot((info.pt.y - last.y) as f32);
+                            if dist >= state.sample_step_px {
+                                state.phase = Phase::Drawing { last: info.pt };
+                                state.push(GestureEvent::Move(info.pt));
+                            }
+                        }
+                        _ => {}
+                    }
+                    Continue
+                }
+                WM_MOUSEWHEEL => {
+                    if matches!(state.phase, Phase::Drawing { .. }) {
+                        return Consume;
+                    }
+                    if state.phase == Phase::Idle || state.button != Button::Right {
+                        return Continue;
+                    }
+                    let delta = (info.mouseData >> 16) as i16;
+                    if let Phase::Tracking { wheel_used, .. } = &mut state.phase
+                        && delta != 0
+                    {
+                        *wheel_used = true;
+                        if let Some(actions) = state.wheel[usize::from(delta < 0)].clone() {
+                            state.push(GestureEvent::Wheel(actions));
+                            return Consume;
+                        }
+                    }
+                    PassThrough
+                }
+                WM_MOUSEHWHEEL => {
+                    if matches!(state.phase, Phase::Drawing { .. }) {
+                        Consume
                     } else {
                         Continue
-                    };
+                    }
                 }
-                if matches!(state.phase, Phase::Tracking { .. } | Phase::Drawing { .. }) {
-                    if state.button != button {
+                WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+                    let button = state.button;
+                    if Button::event(msg, info.mouseData) != Some(button) {
+                        return Continue;
+                    }
+                    state.wheel = Default::default();
+                    let esc_down = crate::pointer::down(VK_ESCAPE.0);
+                    match std::mem::replace(&mut state.phase, Phase::Idle) {
+                        Phase::Idle => Continue,
+                        Phase::PassThrough => PassThrough,
+                        Phase::Tracking {
+                            start,
+                            wheel_used: false,
+                        } => {
+                            if esc_down {
+                                state.push(GestureEvent::Cancel);
+                            } else {
+                                state.push(GestureEvent::ReplayClick(button, start, info.time));
+                            }
+                            Consume
+                        }
+                        Phase::Tracking {
+                            wheel_used: true, ..
+                        }
+                        | Phase::Cancelled => {
+                            state.push(GestureEvent::Cancel);
+                            Consume
+                        }
+                        Phase::Drawing { .. } => {
+                            if esc_down {
+                                state.push(GestureEvent::Cancel);
+                            } else {
+                                state.push(GestureEvent::Finish(info.pt));
+                            }
+                            Consume
+                        }
+                    }
+                }
+                WM_LBUTTONDOWN => {
+                    if !matches!(state.phase, Phase::Idle | Phase::PassThrough) {
                         state.phase = Phase::Cancelled;
                         state.push(GestureEvent::Cancel);
                     }
-                    return Continue;
-                }
-                if state.phase == Phase::Cancelled && state.button != button {
-                    return Continue;
-                }
-                let route = state.policy.routes[button as usize][trigger::modifiers() as usize];
-                if route == Route::Native {
-                    return Continue;
-                }
-                state.button = button;
-                state.route = route;
-                let initial_fg = unsafe { GetForegroundWindow() };
-                let fg = context::window_at_point(info.pt, initial_fg);
-                // The settings canvas accepts right-drag too. Bypass global dispatch even
-                // on the first click, before Windows activates the settings window.
-                let target = unsafe { GetAncestor(WindowFromPoint(info.pt), GA_ROOT) };
-                if let Ok(settings) =
-                    unsafe { FindWindowW(None, windows::core::w!("MouseInc-X 设置中心")) }
-                    && (target == settings || fg == settings)
-                {
-                    state.phase = Phase::PassThrough;
-                    return PassThrough;
-                }
-                let elevated = context::is_elevated(fg);
-                let fullscreen = fullscreen_blocks_input(fg);
-                let dpi_scale = context::screen(info.pt)
-                    .map(|(_, dpi)| (dpi as f32 / 96.0).max(1.0))
-                    .unwrap_or(1.0);
-                state.begin(
-                    InvocationContext {
-                        target_hwnd: fg,
-                        process_name: context::process_name(fg),
-                        open_cursor_pos: info.pt,
-                    },
-                    initial_fg,
-                    fullscreen,
-                    elevated,
-                    dpi_scale,
-                )
-            }
-            WM_MOUSEMOVE => {
-                if matches!(state.phase, Phase::Tracking { .. } | Phase::Drawing { .. })
-                    && crate::pointer::down(VK_ESCAPE.0)
-                {
-                    state.phase = Phase::Cancelled;
-                    state.push(GestureEvent::Cancel);
-                    return Continue;
-                }
-                match state.phase {
-                    Phase::Tracking {
-                        start,
-                        wheel_used: false,
-                    } => {
-                        let dist =
-                            ((info.pt.x - start.x) as f32).hypot((info.pt.y - start.y) as f32);
-                        if dist >= state.start_threshold_px {
-                            state.phase = Phase::Drawing { last: info.pt };
-                            state.push(GestureEvent::Start(start, info.pt));
-                        }
-                    }
-                    Phase::Drawing { last } => {
-                        let dist = ((info.pt.x - last.x) as f32).hypot((info.pt.y - last.y) as f32);
-                        if dist >= state.sample_step_px {
-                            state.phase = Phase::Drawing { last: info.pt };
-                            state.push(GestureEvent::Move(info.pt));
-                        }
-                    }
-                    _ => {}
-                }
-                Continue
-            }
-            WM_MOUSEWHEEL => {
-                if matches!(state.phase, Phase::Drawing { .. }) {
-                    return Consume;
-                }
-                if state.phase == Phase::Idle || state.button != Button::Right {
-                    return Continue;
-                }
-                let delta = (info.mouseData >> 16) as i16;
-                if let Phase::Tracking { wheel_used, .. } = &mut state.phase
-                    && delta != 0
-                {
-                    *wheel_used = true;
-                    if let Some(actions) = state.wheel[usize::from(delta < 0)].clone() {
-                        state.push(GestureEvent::Wheel(actions));
-                        return Consume;
-                    }
-                }
-                PassThrough
-            }
-            WM_MOUSEHWHEEL => {
-                if matches!(state.phase, Phase::Drawing { .. }) {
-                    Consume
-                } else {
                     Continue
                 }
+                _ => Continue,
             }
-            WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
-                let button = state.button;
-                if Button::event(msg, info.mouseData) != Some(button) {
-                    return Continue;
-                }
-                state.wheel = Default::default();
-                let esc_down = crate::pointer::down(VK_ESCAPE.0);
-                match std::mem::replace(&mut state.phase, Phase::Idle) {
-                    Phase::Idle => Continue,
-                    Phase::PassThrough => PassThrough,
-                    Phase::Tracking {
-                        start,
-                        wheel_used: false,
-                    } => {
-                        if esc_down {
-                            state.push(GestureEvent::Cancel);
-                        } else {
-                            state.push(GestureEvent::ReplayClick(button, start, info.time));
-                        }
-                        Consume
-                    }
-                    Phase::Tracking {
-                        wheel_used: true, ..
-                    }
-                    | Phase::Cancelled => {
-                        state.push(GestureEvent::Cancel);
-                        Consume
-                    }
-                    Phase::Drawing { .. } => {
-                        if esc_down {
-                            state.push(GestureEvent::Cancel);
-                        } else {
-                            state.push(GestureEvent::Finish(info.pt));
-                        }
-                        Consume
-                    }
-                }
-            }
-            WM_LBUTTONDOWN => {
-                if !matches!(state.phase, Phase::Idle | Phase::PassThrough) {
-                    state.phase = Phase::Cancelled;
-                    state.push(GestureEvent::Cancel);
-                }
-                Continue
-            }
-            _ => Continue,
-        }
+        })();
+        crate::mouse_hook::set_active(
+            crate::mouse_hook::GESTURE_ACTIVE,
+            matches!(state.phase, Phase::Tracking { .. } | Phase::Drawing { .. }),
+        );
+        result
     })
 }
 
@@ -634,6 +643,7 @@ impl GestureEngine {
                 state.clear_events();
             }
         });
+        crate::mouse_hook::set_active(crate::mouse_hook::GESTURE_ACTIVE, false);
         if !on {
             self.cancel_visuals();
             self.overlay = None;
@@ -656,6 +666,7 @@ impl GestureEngine {
             state.wheel = Default::default();
             state.clear_events();
         });
+        crate::mouse_hook::set_active(crate::mouse_hook::GESTURE_ACTIVE, false);
     }
 
     /// 周期检查 Esc/前台切换取消，以及原地停顿超时后的灰退淡出。

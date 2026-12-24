@@ -12,7 +12,9 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
+    sync::{Mutex, OnceLock},
     thread,
 };
 use supervisor::Request;
@@ -26,14 +28,81 @@ pub(crate) use models::{behaviors, import_model};
 pub(crate) use placement::monitors;
 pub(crate) use renderer::run;
 
-fn extract_models() -> Result<tempfile::TempDir> {
-    let directory = tempfile::Builder::new().prefix("mouseinc-pet-").tempdir()?;
+struct ModelDirectory(PathBuf);
+
+impl ModelDirectory {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+fn extract_models() -> Result<ModelDirectory> {
+    static CACHE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = CACHE_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("桌宠缓存锁已损坏"))?;
+    let local = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?;
+    let cache_root = PathBuf::from(local).join("MouseInc-X").join("pet-assets");
+    fs::create_dir_all(&cache_root)?;
+    let hash = model_hash();
+    let cached = cache_root.join(&hash);
+    if model_cache_valid(&cached) {
+        return Ok(ModelDirectory(cached));
+    }
+
+    let staging = tempfile::Builder::new()
+        .prefix("pet-assets-")
+        .tempdir_in(&cache_root)?;
     for &(name, bytes) in MODEL_FILES {
-        let target = directory.path().join(name);
+        let target = staging.path().join(name);
         fs::create_dir_all(target.parent().context("桌宠模型路径无效")?)?;
         fs::write(&target, bytes).with_context(|| format!("无法写入桌宠资源 {name}"))?;
     }
-    Ok(directory)
+    ensure!(model_cache_valid(staging.path()), "桌宠缓存构建校验失败");
+
+    let backup = cache_root.join(format!(
+        ".{hash}.backup-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let moved_existing = cached.exists();
+    if moved_existing && let Err(error) = fs::rename(&cached, &backup) {
+        return Err(error).context("移动损坏的桌宠缓存失败");
+    }
+    if let Err(error) = fs::rename(staging.path(), &cached) {
+        if moved_existing {
+            fs::rename(&backup, &cached).context("恢复桌宠缓存失败")?;
+        }
+        return Err(error).context("发布桌宠缓存失败");
+    }
+    let _ = staging.keep();
+    if moved_existing {
+        fs::remove_dir_all(backup).context("清理旧桌宠缓存失败")?;
+    }
+    Ok(ModelDirectory(cached))
+}
+
+fn model_hash() -> String {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &(name, bytes) in MODEL_FILES {
+            for byte in name.bytes().chain(bytes.iter().copied()) {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        format!("{hash:016x}")
+    })
+    .clone()
+}
+
+fn model_cache_valid(directory: &Path) -> bool {
+    MODEL_FILES.iter().all(|(name, expected)| {
+        fs::read(directory.join(name)).is_ok_and(|actual| actual.as_slice() == *expected)
+    })
 }
 
 #[cfg(feature = "settings-ui")]
@@ -276,7 +345,17 @@ mod tests {
 
     #[test]
     fn local_models_accept_a_directory_or_manifest_and_keep_blank_names_off_disk() -> Result<()> {
-        let directory = extract_models()?;
+        let cached = extract_models()?;
+        let directory = tempfile::tempdir()?;
+        for (name, _) in MODEL_FILES
+            .iter()
+            .filter(|(name, _)| name.starts_with("keyboard/"))
+        {
+            let source = cached.path().join(name);
+            let target = directory.path().join(name);
+            fs::create_dir_all(target.parent().context("桌宠测试路径无效")?)?;
+            fs::copy(source, target)?;
+        }
         let folder = directory.path().join("keyboard");
         let entry = folder.join("cat.model3.json");
         assert_eq!(import_model(&folder)?, import_model(&entry)?);

@@ -331,6 +331,17 @@ impl Input {
         };
     }
 
+    fn move_needed(&self) -> bool {
+        !self.owner.is_invalid()
+            && (self.origin.is_some()
+                || self.dragging
+                || self.bay_press.is_some()
+                || self.bay_dragging
+                || self.bar.is_some()
+                || self.bay_hover.is_some()
+                || bay::visible())
+    }
+
     fn post(&mut self, event: Event) {
         if self.owner.is_invalid() || self.pending.len() >= PENDING_LIMIT {
             return;
@@ -642,7 +653,9 @@ impl Input {
 pub fn on_mouse_hook(msg: u32, info: &MSLLHOOKSTRUCT) -> HookAction {
     INPUT.with(|cell| {
         if let Ok(mut state) = cell.try_borrow_mut() {
-            state.intercept(msg, info.pt, info.mouseData)
+            let action = state.intercept(msg, info.pt, info.mouseData);
+            crate::mouse_hook::set_active(crate::mouse_hook::DRAG_ACTIVE, state.move_needed());
+            action
         } else {
             HookAction::Continue
         }
@@ -653,6 +666,7 @@ pub fn observe_mouse(msg: u32, info: &MSLLHOOKSTRUCT) {
     INPUT.with(|cell| {
         if let Ok(mut state) = cell.try_borrow_mut() {
             state.mouse(msg, info.pt, info.mouseData);
+            crate::mouse_hook::set_active(crate::mouse_hook::DRAG_ACTIVE, state.move_needed());
         }
     });
 }
@@ -666,7 +680,12 @@ pub fn cancel() {
         if !state.owner.is_invalid() {
             state.cancel();
         }
+        crate::mouse_hook::set_active(crate::mouse_hook::DRAG_ACTIVE, state.move_needed());
     });
+}
+
+pub(crate) fn mouse_move_needed() -> bool {
+    INPUT.with(|cell| cell.try_borrow().is_ok_and(|state| state.move_needed()))
 }
 
 #[derive(Clone, Copy)]

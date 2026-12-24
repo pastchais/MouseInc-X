@@ -199,17 +199,27 @@ fn draw_spotlight(
     let cx = (pos.x - monitor.left) as f32;
     let cy = (pos.y - monitor.top) as f32;
     let inner = spotlight_radius(scale) * unit;
-    let outer = cx
-        .hypot(cy)
-        .max((w as f32 - cx).hypot(cy))
-        .max(cx.hypot(h as f32 - cy))
-        .max((w as f32 - cx).hypot(h as f32 - cy))
-        .max(1.0);
     let dim = |a: f32| Color::from_rgba8(4, 7, 14, (a * fade).round().clamp(0.0, 255.0) as u8);
+    pix.fill(dim(208.0));
+    if let Some(hole) = PathBuilder::from_circle(cx, cy, inner) {
+        let clear = Paint {
+            anti_alias: true,
+            blend_mode: BlendMode::Clear,
+            ..Default::default()
+        };
+        pix.fill_path(
+            &hole,
+            &clear,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    let outer = inner * 1.9;
     let stops = vec![
-        GradientStop::new(0.0, dim(0.0)),
-        GradientStop::new((inner / outer).clamp(0.02, 0.85), dim(0.0)),
-        GradientStop::new(((inner * 1.9) / outer).clamp(0.1, 0.95), dim(150.0)),
+        GradientStop::new(0.0, Color::TRANSPARENT),
+        GradientStop::new((inner / outer).clamp(0.02, 0.85), Color::TRANSPARENT),
+        GradientStop::new(((inner * 1.35) / outer).clamp(0.1, 0.95), dim(150.0)),
         GradientStop::new(1.0, dim(208.0)),
     ];
     if let Some(shader) = RadialGradient::new(
@@ -219,17 +229,15 @@ fn draw_spotlight(
         stops,
         SpreadMode::Pad,
         Transform::identity(),
-    ) && let Some(rect) = Rect::from_xywh(0.0, 0.0, w as f32, h as f32)
+    ) && let Some(soft_edge) = PathBuilder::from_circle(cx, cy, outer)
     {
-        let full = PathBuilder::from_rect(rect);
         let mut paint = Paint {
             anti_alias: false,
-            blend_mode: BlendMode::Source,
             shader,
             ..Default::default()
         };
         pix.fill_path(
-            &full,
+            &soft_edge,
             &paint,
             FillRule::Winding,
             Transform::identity(),

@@ -323,6 +323,28 @@ fn main() {
         return;
     }
 
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-lib=delayimp");
+        if env::var_os("CARGO_FEATURE_SETTINGS_UI").is_some() {
+            for dll in [
+                "d3d11.dll",
+                "d3dcompiler_47.dll",
+                "dcomp.dll",
+                "dwrite.dll",
+                "dxgi.dll",
+                "gdiplus.dll",
+                "uiautomationcore.dll",
+                "WINTRUST.dll",
+                "comdlg32.dll",
+            ] {
+                println!("cargo:rustc-link-arg-bin=MouseInc-X=/DELAYLOAD:{dll}");
+            }
+        }
+        for dll in ["dxva2.dll", "wtsapi32.dll"] {
+            println!("cargo:rustc-link-arg-bin=MouseInc-X=/DELAYLOAD:{dll}");
+        }
+    }
+
     let sizes: &[u32] = &[16, 32, 48, 256];
     let mut res = Vec::new();
     // Standard 32-byte empty Win32 .res header

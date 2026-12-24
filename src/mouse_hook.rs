@@ -1,6 +1,9 @@
 use crate::{enhance, gesture, hotkeys::side, presentation::echo};
 use anyhow::Result;
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    sync::atomic::{AtomicU32, Ordering},
+};
 use windows::Win32::{
     Foundation::{LPARAM, LRESULT, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
@@ -9,6 +12,51 @@ use windows::Win32::{
 
 thread_local! {
     static RADIAL_VISIBLE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub const MOUSE_MOVE_NEEDED: u32 = 1 << 0;
+pub const GESTURE_ACTIVE: u32 = 1 << 1;
+pub const DRAG_ACTIVE: u32 = 1 << 2;
+pub const WINDOW_DRAG: u32 = 1 << 3;
+pub const WHEEL_ACTIVE: u32 = 1 << 4;
+pub const ECHO_MOUSE: u32 = 1 << 5;
+pub const HOT_CORNER_ACTIVE: u32 = 1 << 6;
+
+const MOVE_LISTENERS: u32 =
+    GESTURE_ACTIVE | DRAG_ACTIVE | WINDOW_DRAG | ECHO_MOUSE | HOT_CORNER_ACTIVE;
+static HOOK_ACTIVE_MASK: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_active(bit: u32, active: bool) {
+    let mut current = HOOK_ACTIVE_MASK.load(Ordering::Relaxed);
+    loop {
+        let mut next = if active {
+            current | bit
+        } else {
+            current & !bit
+        };
+        if next & MOVE_LISTENERS != 0 {
+            next |= MOUSE_MOVE_NEEDED;
+        } else {
+            next &= !MOUSE_MOVE_NEEDED;
+        }
+        match HOOK_ACTIVE_MASK.compare_exchange_weak(
+            current,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return,
+            Err(updated) => current = updated,
+        }
+    }
+}
+
+fn active_mask() -> u32 {
+    HOOK_ACTIVE_MASK.load(Ordering::Relaxed)
+}
+
+fn bypass_idle_move(mask: u32) -> bool {
+    mask & MOUSE_MOVE_NEEDED == 0
 }
 
 pub fn set_radial_visible(visible: bool) {
@@ -42,11 +90,23 @@ unsafe extern "system" fn shared_hook_proc(code: i32, w: WPARAM, l: LPARAM) -> L
     ) {
         return unsafe { CallNextHookEx(None, code, w, l) };
     }
+    let active = active_mask();
+    if msg == WM_MOUSEMOVE && bypass_idle_move(active) {
+        return unsafe { CallNextHookEx(None, code, w, l) };
+    }
     let info = unsafe { &*(l.0 as *const MSLLHOOKSTRUCT) };
     if info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0
         || RADIAL_VISIBLE.with(Cell::get)
     {
         return unsafe { CallNextHookEx(None, code, w, l) };
+    }
+    if msg == WM_MOUSEMOVE {
+        if active & HOT_CORNER_ACTIVE != 0 {
+            enhance::hot_corner::observe_mouse_move(info.pt);
+        }
+        if active & MOVE_LISTENERS & !HOT_CORNER_ACTIVE == 0 {
+            return unsafe { CallNextHookEx(None, code, w, l) };
+        }
     }
     if msg == WM_XBUTTONUP && side::on_mouse_hook(msg, info) {
         return LRESULT(1);
@@ -119,6 +179,7 @@ impl MouseHook {
 
     pub fn disable(&mut self) {
         side::cancel();
+        HOOK_ACTIVE_MASK.store(0, Ordering::Relaxed);
         if let Some(hook) = self.hook.take() {
             unsafe {
                 let _ = UnhookWindowsHookEx(hook);
@@ -134,5 +195,18 @@ impl MouseHook {
 impl Drop for MouseHook {
     fn drop(&mut self) {
         self.disable();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DRAG_ACTIVE, GESTURE_ACTIVE, MOUSE_MOVE_NEEDED, WHEEL_ACTIVE, bypass_idle_move};
+
+    #[test]
+    fn inactive_move_dispatch_uses_aggregate_listener_flag() {
+        assert!(bypass_idle_move(0));
+        assert!(bypass_idle_move(WHEEL_ACTIVE));
+        assert!(!bypass_idle_move(MOUSE_MOVE_NEEDED | GESTURE_ACTIVE));
+        assert!(!bypass_idle_move(MOUSE_MOVE_NEEDED | DRAG_ACTIVE));
     }
 }

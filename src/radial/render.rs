@@ -1,59 +1,16 @@
 use super::{icons::Icons, layout::*};
 use crate::{
     config::{Page, RadialItem, ThemePreset},
+    font_cache::{self, FontFile},
     theme::BrandPalette,
 };
-use ab_glyph::{Font, FontRef, ScaleFont, point};
-use anyhow::{Context, Result, bail, ensure};
+use ab_glyph::{Font, FontRef, ScaleFont};
+use anyhow::{Context, Result, bail};
 use std::{
-    fs::File,
-    os::windows::io::AsRawHandle,
     path::PathBuf,
     sync::{Arc, mpsc},
 };
 use tiny_skia::*;
-use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE},
-    System::Memory::*,
-};
-
-// Keep the system font file mapped read-only so only used glyph pages are resident.
-struct FontFile {
-    view: MEMORY_MAPPED_VIEW_ADDRESS,
-    len: usize,
-}
-impl FontFile {
-    fn open(path: PathBuf) -> Result<Self> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len() as usize;
-        ensure!(len > 0 && len <= isize::MAX as usize, "无效字体大小");
-        unsafe {
-            let map = CreateFileMappingW(
-                HANDLE(file.as_raw_handle()),
-                None,
-                PAGE_READONLY,
-                0,
-                0,
-                None,
-            )?;
-            let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, len);
-            let _ = CloseHandle(map);
-            ensure!(!view.Value.is_null(), "无法映射字体文件");
-            Ok(Self { view, len })
-        }
-    }
-    fn face(&self) -> Result<FontRef<'_>> {
-        let data = unsafe { std::slice::from_raw_parts(self.view.Value.cast::<u8>(), self.len) };
-        Ok(FontRef::try_from_slice_and_index(data, 0)?)
-    }
-}
-impl Drop for FontFile {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = UnmapViewOfFile(self.view);
-        }
-    }
-}
 
 const POD_W: f32 = 76.;
 const POD_H: f32 = 44.;
@@ -173,13 +130,13 @@ impl Renderer {
         );
         let mut sprites = Vec::with_capacity(sectors);
         let mut center_pods = Vec::with_capacity(sectors + 1);
-        center_pods.push(Self::idle_pod(&face, key, unit, pal)?);
+        center_pods.push(self.idle_pod(&face, key, unit, pal)?);
         for item in &key.page.items {
             let mut tile = Pixmap::new((80. * unit).ceil() as u32, (56. * unit).ceil() as u32)
                 .context("圆盘图标")?;
             self.icons
                 .draw(&mut tile, item, 40. * unit, 18. * unit, 25. * unit, accent);
-            Self::label(
+            self.label(
                 &face,
                 &mut tile,
                 item.label(),
@@ -192,7 +149,7 @@ impl Renderer {
                 .context("圆盘选中图标")?;
             self.icons
                 .draw(&mut active, item, 40. * unit, 18. * unit, 25. * unit, text);
-            Self::label(
+            self.label(
                 &face,
                 &mut active,
                 item.label(),
@@ -209,13 +166,7 @@ impl Renderer {
                     RadialItem::SubMenu { .. } | RadialItem::DynamicSubMenu { .. }
                 ),
             ));
-            center_pods.push(Self::item_pod(
-                &face,
-                item.label(),
-                &item_summary(item),
-                unit,
-                pal,
-            )?);
+            center_pods.push(self.item_pod(&face, item.label(), &item_summary(item), unit, pal)?);
         }
         let mut rest_slices = Vec::with_capacity(sectors);
         let side_i = side as i32;
@@ -254,6 +205,7 @@ impl Renderer {
         })
     }
     fn idle_pod(
+        &self,
         face: &FontRef<'_>,
         key: &PageKey,
         unit: f32,
@@ -264,7 +216,7 @@ impl Renderer {
         let text = rgba(pal.radial_text);
         let accent = rgba(pal.radial_active);
         if key.nested {
-            Self::label(
+            self.label(
                 face,
                 &mut tile,
                 "← 返回",
@@ -275,7 +227,7 @@ impl Renderer {
             );
             return Ok(tile);
         }
-        Self::label(
+        self.label(
             face,
             &mut tile,
             &key.page.name,
@@ -316,6 +268,7 @@ impl Renderer {
         Ok(tile)
     }
     fn item_pod(
+        &self,
         face: &FontRef<'_>,
         name: &str,
         summary: &str,
@@ -327,7 +280,7 @@ impl Renderer {
         let text = rgba(pal.radial_text);
         let muted = rgba(pal.radial_muted);
         if summary.trim().is_empty() {
-            Self::label(
+            self.label(
                 face,
                 &mut tile,
                 name,
@@ -337,7 +290,7 @@ impl Renderer {
                 text,
             );
         } else {
-            Self::label(
+            self.label(
                 face,
                 &mut tile,
                 name,
@@ -346,7 +299,7 @@ impl Renderer {
                 unit,
                 text,
             );
-            Self::label(
+            self.label(
                 face,
                 &mut tile,
                 summary,
@@ -358,7 +311,9 @@ impl Renderer {
         }
         Ok(tile)
     }
+    #[allow(clippy::too_many_arguments)]
     fn label(
+        &self,
         face: &FontRef<'_>,
         pix: &mut Pixmap,
         text: &str,
@@ -388,32 +343,16 @@ impl Renderer {
             width += font.h_advance(id);
         }
         let baseline = y * unit + (font.ascent() + font.descent()) / 2.;
-        let rgb = color.to_color_u8();
-        let stride = pix.width() as usize;
         for (id, offset) in glyphs {
-            let glyph = id.with_scale_and_position(
+            font_cache::draw_glyph(
+                self.font.id(),
+                face,
+                pix,
+                id,
                 font.scale(),
-                point(x * unit - width / 2. + offset, baseline),
+                (x * unit - width / 2. + offset, baseline),
+                color,
             );
-            let Some(outline) = face.outline_glyph(glyph) else {
-                continue;
-            };
-            let min = outline.px_bounds().min;
-            outline.draw(|gx, gy, coverage| {
-                let x = min.x as i32 + gx as i32;
-                let y = min.y as i32 + gy as i32;
-                if x < 0 || y < 0 || x >= pix.width() as i32 || y >= pix.height() as i32 {
-                    return;
-                }
-                let k = (y as usize * stride + x as usize) * 4;
-                let dst = &mut pix.data_mut()[k..k + 4];
-                for (out, src) in dst
-                    .iter_mut()
-                    .zip([rgb.red(), rgb.green(), rgb.blue(), 255])
-                {
-                    *out = (*out as f32 * (1. - coverage) + src as f32 * coverage).round() as u8;
-                }
-            });
         }
     }
 }

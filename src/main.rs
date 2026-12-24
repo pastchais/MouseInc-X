@@ -9,6 +9,7 @@ mod config;
 mod diagnostics;
 mod drag_tools;
 mod enhance;
+mod font_cache;
 mod gesture;
 mod hotkeys;
 pub mod ipc;

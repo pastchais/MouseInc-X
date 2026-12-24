@@ -1,7 +1,7 @@
 use super::Command;
 use crate::{
     config::Config,
-    gesture::overlay::{FontFile, draw_centered_text, measure_text, rounded_rect},
+    gesture::overlay::{FontFile, draw_centered_text_cached, measure_text, rounded_rect},
     modules::context,
     radial::overlay::Overlay,
     theme::{BrandPalette, hex_rgb},
@@ -368,7 +368,8 @@ impl Surface {
                 unit,
                 ink(fg),
             );
-            draw_centered_text(
+            draw_centered_text_cached(
+                self.font.id(),
                 &font,
                 &mut pix,
                 label,

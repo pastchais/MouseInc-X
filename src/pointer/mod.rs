@@ -72,7 +72,7 @@ fn classify_packet(flags: u16, now: u64, last: Option<u64>) -> Packet {
 
 pub struct Pointer {
     hwnd: HWND,
-    window: Overlay,
+    window: Option<Overlay>,
     detector: Detector,
     cache: cursor_capture::Cache,
     spotlight_buf: Option<Pixmap>,
@@ -87,7 +87,7 @@ impl Pointer {
     pub fn new(hwnd: HWND) -> Result<Self> {
         Ok(Self {
             hwnd,
-            window: Overlay::new(true)?,
+            window: None,
             detector: Detector::default(),
             cache: Default::default(),
             spotlight_buf: None,
@@ -103,6 +103,7 @@ impl Pointer {
         if !on {
             self.interrupt();
             self.cache = Default::default();
+            self.window = None;
         }
         raw_input(self.hwnd, on)
     }
@@ -119,8 +120,10 @@ impl Pointer {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER);
             }
-            self.window.hide();
             self.timer = false;
+        }
+        if let Some(window) = &self.window {
+            window.hide();
         }
     }
     fn allowed(&mut self, cfg: &Config) -> bool {
@@ -229,8 +232,11 @@ impl Pointer {
         };
         self.last_frame = Some(now);
         let pal = crate::theme::BrandPalette::resolve(&cfg.theme);
+        if self.window.is_none() {
+            self.window = Some(Overlay::new(true)?);
+        }
         overlay::draw_buffered(
-            &self.window,
+            self.window.as_ref().unwrap(),
             image,
             cursor.ptScreenPos,
             effect.scale,

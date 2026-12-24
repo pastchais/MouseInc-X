@@ -50,6 +50,34 @@ pub fn hit(dx: f32, dy: f32, flick: bool, sectors: usize) -> Option<usize> {
     }
     Some((degrees / step) as usize % sectors)
 }
+
+pub fn flick_release_candidate(
+    previous: Option<usize>,
+    current: Option<usize>,
+    dx: f32,
+    dy: f32,
+    sectors: usize,
+) -> Option<usize> {
+    let radius = dx.hypot(dy);
+    let Some(previous) = previous else {
+        return (radius > INNER + 6.0).then_some(current).flatten();
+    };
+    if current.is_none() && radius <= INNER + 14.0 {
+        return Some(previous);
+    }
+    let current = current?;
+    if current == previous {
+        return Some(current);
+    }
+    let step = 360.0 / sectors as f32;
+    let degrees = (dy.atan2(dx).to_degrees() + 90.0 + step / 2.0).rem_euclid(360.0);
+    let within_sector = degrees % step;
+    if within_sector.min(step - within_sector) <= 6.0 {
+        Some(previous)
+    } else {
+        Some(current)
+    }
+}
 pub fn clamp(pos: i32, low: i32, high: i32, scale: f32) -> i32 {
     let margin = ((HALF + 12.) * scale).ceil() as i32;
     if high - low < 2 * margin {
@@ -181,6 +209,30 @@ mod tests {
         assert_eq!(release(Mode::Auto, Some(1)), Release::Select(1));
         assert_eq!(release(Mode::HoldAndFlick, None), Release::Cancel);
         assert_eq!(release(Mode::TapAndClick, Some(1)), Release::Tap);
+    }
+
+    #[test]
+    fn flick_release_keeps_a_stable_sector_through_center_and_edge_bounce() {
+        let near_center = INNER + 10.0;
+        assert_eq!(
+            flick_release_candidate(Some(2), None, near_center, 0.0, 6),
+            Some(2)
+        );
+        let boundary = (-60.0f32).to_radians();
+        assert_eq!(
+            flick_release_candidate(
+                Some(0),
+                Some(1),
+                100.0 * boundary.cos(),
+                100.0 * boundary.sin(),
+                6,
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            flick_release_candidate(Some(0), Some(1), 100.0, -100.0, 6),
+            Some(1)
+        );
     }
     #[test]
     fn navigation_restores_page() {

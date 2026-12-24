@@ -135,6 +135,7 @@ struct Session {
     levels: [f32; 8],
     direction: Option<f32>,
     target: Option<f32>,
+    flick_target: Option<usize>,
     scene: Arc<Scene>,
     frame: Pixmap,
     scaled: Pixmap,
@@ -161,6 +162,15 @@ impl Session {
     fn track(&mut self, pt: POINT) {
         let hover = self.hit(pt);
         let (dx, dy) = self.offset(pt);
+        if self.holding {
+            self.flick_target = layout::flick_release_candidate(
+                self.flick_target,
+                hover,
+                dx,
+                dy,
+                layout::page_sectors(self.nav.page()),
+            );
+        }
         let target = (dx.hypot(dy) > 26.).then(|| dy.atan2(dx));
         if self.hover != hover || self.target != target {
             self.hover = hover;
@@ -266,7 +276,7 @@ impl Radial {
     pub fn new(hwnd: HWND) -> Result<Self> {
         Ok(Self {
             hwnd,
-            window: Overlay::new(false)?,
+            window: Overlay::with_hwnd(HWND::default()),
             renderer: None,
             session: None,
             hook: None,
@@ -317,6 +327,7 @@ impl Radial {
         }
         self.chord = None;
         self.renderer = None;
+        self.window = Overlay::with_hwnd(HWND::default());
         Ok(())
     }
     pub fn close(&mut self) -> Result<()> {
@@ -405,6 +416,9 @@ impl Radial {
             .as_mut()
             .unwrap()
             .get(PageKey::new(&nav, unit, pal))?;
+        if self.window.0.is_invalid() {
+            self.window = Overlay::new(false)?;
+        }
         let holding = !preview && cfg.radial.mode != Mode::TapAndClick;
         let interval = display_interval(pt);
         let start = Instant::now();
@@ -427,6 +441,7 @@ impl Radial {
             levels: [0.; 8],
             direction: None,
             target: None,
+            flick_target: None,
             frame: scene.rest_frame.clone(),
             scaled: scene.base.clone(),
             scene,
@@ -479,12 +494,24 @@ impl Radial {
         };
         let pt = context::cursor_pos()?;
         let hover = s.hit(pt);
+        let (dx, dy) = s.offset(pt);
+        let release_hover = if s.holding {
+            layout::flick_release_candidate(
+                s.flick_target,
+                hover,
+                dx,
+                dy,
+                layout::page_sectors(s.nav.page()),
+            )
+        } else {
+            hover
+        };
         if s.holding
             && self
                 .chord
                 .is_some_and(|c| !pointer::down(c.key) || !c.modifier_keys().all(pointer::down))
         {
-            match layout::release(cfg.radial.mode, hover) {
+            match layout::release(cfg.radial.mode, release_hover) {
                 Release::Select(i) => return self.select(i, cfg),
                 Release::Cancel => {
                     self.close()?;
