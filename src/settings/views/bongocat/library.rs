@@ -175,20 +175,21 @@ impl Settings {
                     .child(div().flex_1().min_w_0().truncate().child(path.clone()));
                 if self.pet_ui.removing_model.as_ref() == Some(path) {
                     line = line
-                        .child(button(cx, "pet-keep-model", "取消", |state| {
-                            state.pet_ui.removing_model = None;
-                            Ok(())
-                        }))
-                        .child(danger_btn(
-                            cx,
-                            "pet-remove-model",
-                            "确认移除",
-                            move |state| {
+                        .child(
+                            button(cx, "pet-keep-model", "取消", |state| {
+                                state.pet_ui.removing_model = None;
+                                Ok(())
+                            })
+                            .accessibility_label(format!("取消移除模型 {path}")),
+                        )
+                        .child(
+                            danger_btn(cx, "pet-remove-model", "确认移除", move |state| {
                                 state.draft.remove_pet_model(&choice)?;
                                 state.refresh_pet_controls();
                                 Ok(())
-                            },
-                        ));
+                            })
+                            .aria_label(format!("确认移除模型 {path}")),
+                        );
                 } else {
                     let removal = path.clone();
                     line = line
@@ -218,6 +219,7 @@ impl Settings {
                                 state.pet_ui.removing_model = Some(removal.clone());
                                 Ok(())
                             })
+                            .accessibility_label(format!("移除模型 {path}"))
                             .ghost(),
                         );
                 }
@@ -282,6 +284,7 @@ impl Settings {
             let changed = self.draft.pet_library.presets.get(&selected) != Some(&self.draft.pet);
             let save = selected.clone();
             let rename = selected.clone();
+            let rename_name = name.clone();
             let restore = selected.clone();
             editor = editor.child(
                 row()
@@ -302,18 +305,21 @@ impl Settings {
                     )
                     .child(
                         button(cx, "pet-rename-preset", "重命名", move |state| {
-                            state.draft.rename_pet_preset(&rename, &name)?;
+                            state.draft.rename_pet_preset(&rename, &rename_name)?;
                             state.refresh_pet_controls();
                             Ok(())
                         })
                         .ghost(),
                     )
-                    .child(danger_btn(cx, "pet-delete-preset", "删除", |state| {
-                        state.pet_ui.deleting_preset = true;
-                        state.pet_ui.replacement = None;
-                        state.controls.selects.remove(REPLACEMENT);
-                        Ok(())
-                    })),
+                    .child(
+                        danger_btn(cx, "pet-delete-preset", "删除", |state| {
+                            state.pet_ui.deleting_preset = true;
+                            state.pet_ui.replacement = None;
+                            state.controls.selects.remove(REPLACEMENT);
+                            Ok(())
+                        })
+                        .aria_label(format!("删除预设 {name}")),
+                    ),
             );
             if self.pet_ui.deleting_preset {
                 let references = self
@@ -347,23 +353,29 @@ impl Settings {
                 editor = editor.child(
                     row()
                         .flex_wrap()
-                        .child(button(cx, "pet-delete-cancel", "取消", |state| {
-                            state.pet_ui.deleting_preset = false;
-                            Ok(())
-                        }))
-                        .child(danger_btn(
-                            cx,
-                            "pet-delete-confirm",
-                            "确认删除预设",
-                            move |state| {
-                                state.draft.delete_pet_preset(
-                                    &selected,
-                                    state.pet_ui.replacement.as_deref(),
-                                )?;
-                                state.refresh_pet_controls();
+                        .child(
+                            button(cx, "pet-delete-cancel", "取消", |state| {
+                                state.pet_ui.deleting_preset = false;
                                 Ok(())
-                            },
-                        )),
+                            })
+                            .accessibility_label(format!("取消删除预设 {name}")),
+                        )
+                        .child(
+                            danger_btn(
+                                cx,
+                                "pet-delete-confirm",
+                                "确认删除预设",
+                                move |state| {
+                                    state.draft.delete_pet_preset(
+                                        &selected,
+                                        state.pet_ui.replacement.as_deref(),
+                                    )?;
+                                    state.refresh_pet_controls();
+                                    Ok(())
+                                },
+                            )
+                            .aria_label(format!("确认删除预设 {name}")),
+                        ),
                 );
             }
         }

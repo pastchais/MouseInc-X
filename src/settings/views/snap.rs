@@ -52,9 +52,15 @@ impl Settings {
                 row()
                     .justify_between()
                     .child(heading("拖动窗口吸附"))
-                    .child(toggle(cx, "snap-enabled", config.enabled, |s, enabled| {
-                        s.snap_mut().enabled = enabled;
-                    })),
+                    .child(toggle(
+                        cx,
+                        "snap-enabled",
+                        "拖动窗口吸附",
+                        config.enabled,
+                        |s, enabled| {
+                            s.snap_mut().enabled = enabled;
+                        },
+                    )),
             )
             .child(self.display_selector(ModuleId::WindowEnhance, win, cx));
         if !config.enabled

@@ -6,7 +6,7 @@ fn effect_preview(
     pointer: &config::PointerConfig,
     palette: BrandPalette,
     cx: &Context<Settings>,
-) -> Div {
+) -> Stateful<Div> {
     let [red, green, blue, _] = palette.pointer_halo(pointer);
     let accent = color(u32::from_be_bytes([0, red, green, blue]));
     let scale = pointer.max_scale;
@@ -17,6 +17,8 @@ fn effect_preview(
         _ => 21. * scale,
     };
     let mut surface = gesture_canvas::preview_surface(cx)
+        .id("pointer-preview")
+        .aria_label("指针定位实时预览")
         .w_full()
         .h(px(182.))
         .rounded(px(10.))
@@ -165,6 +167,7 @@ impl Settings {
             .child(settings_row(cx).child("快速甩动").child(toggle(
                 cx,
                 "fast",
+                "快速甩动",
                 p.fast_move_enabled,
                 |settings, enabled| settings.draft.pointer.fast_move_enabled = enabled,
             )))
@@ -172,9 +175,13 @@ impl Settings {
                 settings_row(cx)
                     .border_t_1()
                     .child("来回摇动")
-                    .child(toggle(cx, "shake", p.shake_enabled, |settings, enabled| {
-                        settings.draft.pointer.shake_enabled = enabled
-                    })),
+                    .child(toggle(
+                        cx,
+                        "shake",
+                        "来回摇动",
+                        p.shake_enabled,
+                        |settings, enabled| settings.draft.pointer.shake_enabled = enabled,
+                    )),
             )
             .child(
                 settings_row(cx)
@@ -242,7 +249,7 @@ impl Settings {
                 row()
                     .gap_4()
                     .child(div().w(px(235.)).child(scale))
-                    .child(note(size_text, cx).w(px(58.))),
+                    .child(kbd(size_text, cx).w(px(64.)).flex().justify_center()),
             ),
         );
         body = body.child(section("定位效果", effects));
@@ -371,15 +378,16 @@ impl Settings {
                         })),
                 );
             for (i, name) in p.excluded_apps.into_iter().enumerate() {
-                apps = apps.child(row().justify_between().child(name).child(danger_btn(
-                    cx,
-                    format!("remove-{i}"),
-                    "移除",
-                    move |s| {
-                        s.draft.pointer.excluded_apps.remove(i);
-                        Ok(())
-                    },
-                )))
+                let accessible = format!("移除排除应用 {name}");
+                apps = apps.child(
+                    row().justify_between().child(name).child(
+                        danger_btn(cx, format!("remove-exclusion-{i}"), "移除", move |s| {
+                            s.draft.pointer.excluded_apps.remove(i);
+                            Ok(())
+                        })
+                        .aria_label(accessible),
+                    ),
+                )
             }
             body = body.child(adv).child(apps);
         }

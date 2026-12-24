@@ -31,6 +31,7 @@ impl Settings {
                         .child(toggle(
                             cx,
                             "drag-click-summon",
+                            "拖拽时点按唤出",
                             options.click_summon,
                             |settings, enabled| {
                                 settings.draft.drag_tools.click_summon = enabled;
@@ -69,6 +70,7 @@ impl Settings {
                         .child(toggle(
                             cx,
                             "drag-shake",
+                            "拖拽时摇动唤出",
                             options.shake_summon,
                             |settings, enabled| settings.draft.drag_tools.shake_summon = enabled,
                         )),
@@ -80,6 +82,7 @@ impl Settings {
                         .child(toggle(
                             cx,
                             "drag-auto-remove",
+                            "拖出后自动移出",
                             options.auto_remove_on_drag_out,
                             |settings, enabled| {
                                 settings.draft.drag_tools.auto_remove_on_drag_out = enabled
@@ -93,6 +96,7 @@ impl Settings {
                         .child(toggle(
                             cx,
                             "drag-auto-hide",
+                            "清空后自动隐藏",
                             options.auto_hide_when_empty,
                             |settings, enabled| {
                                 settings.draft.drag_tools.auto_hide_when_empty = enabled
@@ -104,6 +108,7 @@ impl Settings {
         group = group.child(settings_row(cx).child("只显示复制").child(toggle(
             cx,
             "selection-local-only",
+            "只显示复制",
             options.local_only,
             |settings, enabled| settings.draft.drag_tools.local_only = enabled,
         )));

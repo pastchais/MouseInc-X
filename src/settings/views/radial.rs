@@ -67,18 +67,22 @@ impl Settings {
                 Ok(())
             }));
         if self.pos.profile.is_some() {
-            bar = bar.child(danger_btn(cx, "delete-profile", "删除应用盘", |s| {
-                let name = s.pos.profile.take().unwrap();
-                s.draft.radial.profiles.remove(&name);
-                for rule in s.draft.app_profiles.values_mut() {
-                    if rule.profile_id.as_ref() == Some(&name) {
-                        rule.profile_id = None
+            let profile_label = self.pos.profile.clone().unwrap_or_default();
+            bar = bar.child(
+                danger_btn(cx, "delete-profile", "删除应用盘", |s| {
+                    let name = s.pos.profile.take().unwrap();
+                    s.draft.radial.profiles.remove(&name);
+                    for rule in s.draft.app_profiles.values_mut() {
+                        if rule.profile_id.as_ref() == Some(&name) {
+                            rule.profile_id = None
+                        }
                     }
-                }
-                s.pos = Default::default();
-                s.clear_controls();
-                Ok(())
-            }))
+                    s.pos = Default::default();
+                    s.clear_controls();
+                    Ok(())
+                })
+                .aria_label(format!("删除应用盘 {profile_label}")),
+            )
         }
         bar = bar
             .child(div().flex_1())
@@ -171,20 +175,23 @@ impl Settings {
             .child(
                 div()
                     .flex_1()
-                    .child(self.input("页名", name, w, cx, |s, v| {
+                    .child(self.input("页名", name.clone(), w, cx, |s, v| {
                         let i = s.pos.page;
                         s.pages_mut()[i].name = v
                     })),
             );
         if multiple {
-            rename = rename.child(danger_btn(cx, "delete-page", "删除页", |s| {
-                let i = s.pos.page;
-                s.pages_mut().remove(i);
-                s.pos.page = i.saturating_sub(1);
-                s.pos.slot = 0;
-                s.clear_controls();
-                Ok(())
-            }))
+            rename = rename.child(
+                danger_btn(cx, "delete-page", "删除页", |s| {
+                    let i = s.pos.page;
+                    s.pages_mut().remove(i);
+                    s.pos.page = i.saturating_sub(1);
+                    s.pos.slot = 0;
+                    s.clear_controls();
+                    Ok(())
+                })
+                .aria_label(format!("删除页 {name}")),
+            )
         }
         let mut modes = segment_group(cx);
         for (title, mode) in [

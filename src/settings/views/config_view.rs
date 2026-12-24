@@ -309,6 +309,7 @@ impl Settings {
                     .child(toggle(
                         cx,
                         "sync-overlays",
+                        "同步浮层与托盘图标",
                         theme.sync_overlays,
                         |settings, enabled| settings.draft.theme.sync_overlays = enabled,
                     )),
@@ -335,6 +336,7 @@ impl Settings {
             .child(settings_row(cx).child("全屏时自动暂停").child(toggle(
                 cx,
                 "fullscreen-pause-enabled",
+                "全屏时自动暂停",
                 fp.enabled,
                 |s, on| s.draft.fullscreen_pause.enabled = on,
             )))
@@ -343,17 +345,29 @@ impl Settings {
                     .border_t_1()
                     .child("退出全屏后自动恢复")
                     .child(
-                        toggle(cx, "fullscreen-auto-resume", fp.auto_resume, |s, on| {
-                            s.draft.fullscreen_pause.auto_resume = on;
-                        })
+                        toggle(
+                            cx,
+                            "fullscreen-auto-resume",
+                            "退出全屏后自动恢复",
+                            fp.auto_resume,
+                            |s, on| {
+                                s.draft.fullscreen_pause.auto_resume = on;
+                            },
+                        )
                         .disabled(!fp.enabled),
                     ),
             )
             .child(
                 settings_row(cx).border_t_1().child("全屏时隐藏桌宠").child(
-                    toggle(cx, "fullscreen-hide-bongocat", fp.hide_bongocat, |s, on| {
-                        s.draft.fullscreen_pause.hide_bongocat = on;
-                    })
+                    toggle(
+                        cx,
+                        "fullscreen-hide-bongocat",
+                        "全屏时隐藏桌宠",
+                        fp.hide_bongocat,
+                        |s, on| {
+                            s.draft.fullscreen_pause.hide_bongocat = on;
+                        },
+                    )
                     .disabled(!fp.enabled),
                 ),
             )

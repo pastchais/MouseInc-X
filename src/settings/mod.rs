@@ -81,8 +81,14 @@ pub(crate) fn resolve_fonts(fonts: &[String]) -> (String, Vec<String>, String) {
     (family, fallbacks, mono)
 }
 
+pub(crate) fn tabular_digits() -> FontFeatures {
+    use std::sync::Arc;
+    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+}
+
 pub fn apply_theme(cfg: &ThemeConfig, cx: &mut App) {
     let pal = BrandPalette::resolve(cfg);
+    crate::theme::set_active_palette(pal);
     Theme::change(
         if pal.dark {
             ThemeMode::Dark

@@ -1,5 +1,7 @@
 use crate::config::{AccentColor, Config, ThemeAppearance, ThemeConfig, ThemePreset};
 use anyhow::{Context, Result, ensure};
+#[cfg(feature = "settings-ui")]
+use std::sync::Mutex;
 use std::{
     sync::{
         OnceLock,
@@ -78,6 +80,31 @@ pub struct BrandPalette {
     pub radial_text: [u8; 4],
     pub radial_muted: [u8; 4],
     pub halo: [u8; 4],
+    pub surface_1: u32,
+    pub surface_2: u32,
+    pub surface_3: u32,
+    pub sidebar_mica_alpha: f32,
+    pub titlebar_mica_alpha: f32,
+    pub card_highlight: [u8; 4],
+    pub overlay_radius: f32,
+    pub motion_fast_ms: u64,
+    pub motion_ms: u64,
+}
+
+#[cfg(feature = "settings-ui")]
+static ACTIVE_PALETTE: Mutex<Option<BrandPalette>> = Mutex::new(None);
+
+/// 记录当前生效调色板，供不持有 Settings 的通用控件读取深色高光等 token。
+#[cfg(feature = "settings-ui")]
+pub fn set_active_palette(palette: BrandPalette) {
+    if let Ok(mut active) = ACTIVE_PALETTE.lock() {
+        *active = Some(palette);
+    }
+}
+
+#[cfg(feature = "settings-ui")]
+pub fn active_palette() -> Option<BrandPalette> {
+    ACTIVE_PALETTE.lock().ok().and_then(|active| *active)
 }
 
 /// 系统关闭“在 Windows 中显示动画”时，所有浮层直接落到终态，不调度过渡帧。
@@ -217,6 +244,15 @@ impl BrandPalette {
                 radial_text: [237, 240, 242, 255],
                 radial_muted: [155, 163, 174, 255],
                 halo: [24, 184, 155, 255],
+                surface_1: 0x1d2225,
+                surface_2: 0x23292c,
+                surface_3: 0x2a3236,
+                sidebar_mica_alpha: 0.72,
+                titlebar_mica_alpha: 0.60,
+                card_highlight: [255, 255, 255, 22],
+                overlay_radius: 12.0,
+                motion_fast_ms: 120,
+                motion_ms: 180,
             },
             (ThemePreset::Graphite, false) => Self {
                 preset,
@@ -230,11 +266,11 @@ impl BrandPalette {
                 hover: 0xe2eaea,
                 fg: 0x121719,
                 muted: 0x4a565b,
-                accent: 0x0d8a72,
-                accent_hover: 0x0a7662,
-                accent_active: 0x086354,
+                accent: 0x0b7f69,
+                accent_hover: 0x096d5a,
+                accent_active: 0x085c4d,
                 accent_fg: 0xffffff,
-                ok: 0x0d8a72,
+                ok: 0x0b7f69,
                 nav_active_bg: 0xdcf0ec,
                 nav_active_fg: 0x0a6a5a,
                 switch_off: 0xc3cdcf,
@@ -243,12 +279,21 @@ impl BrandPalette {
                 logo_fg: 0xffffff,
                 radial_base: [247, 250, 250, 244],
                 radial_border: [18, 23, 25, 30],
-                radial_active: [13, 138, 114, 248],
+                radial_active: [11, 127, 105, 248],
                 radial_tile_active: [191, 223, 217, 255],
                 radial_center: [232, 241, 240, 250],
                 radial_text: [18, 23, 25, 255],
                 radial_muted: [80, 91, 96, 255],
-                halo: [13, 138, 114, 255],
+                halo: [11, 127, 105, 255],
+                surface_1: 0xffffff,
+                surface_2: 0xffffff,
+                surface_3: 0xf7fafa,
+                sidebar_mica_alpha: 0.80,
+                titlebar_mica_alpha: 0.68,
+                card_highlight: [255, 255, 255, 0],
+                overlay_radius: 12.0,
+                motion_fast_ms: 120,
+                motion_ms: 180,
             },
             (ThemePreset::Tactile, true) => Self {
                 preset,
@@ -281,6 +326,15 @@ impl BrandPalette {
                 radial_text: [242, 239, 233, 255],
                 radial_muted: [168, 160, 149, 255],
                 halo: [222, 120, 56, 255],
+                surface_1: 0x22201d,
+                surface_2: 0x292621,
+                surface_3: 0x312d28,
+                sidebar_mica_alpha: 0.74,
+                titlebar_mica_alpha: 0.62,
+                card_highlight: [255, 255, 255, 20],
+                overlay_radius: 10.0,
+                motion_fast_ms: 130,
+                motion_ms: 190,
             },
             (ThemePreset::Tactile, false) => Self {
                 preset,
@@ -294,11 +348,11 @@ impl BrandPalette {
                 hover: 0xe0d9cb,
                 fg: 0x1d1a17,
                 muted: 0x5b544a,
-                accent: 0xc85a17,
-                accent_hover: 0xb14f13,
-                accent_active: 0x994410,
+                accent: 0xbc5315,
+                accent_hover: 0xa94a12,
+                accent_active: 0x933f0e,
                 accent_fg: 0xffffff,
-                ok: 0x16a34a,
+                ok: 0x0f7a37,
                 nav_active_bg: 0xf5e0cf,
                 nav_active_fg: 0x9a3f0f,
                 switch_off: 0xc7bfb1,
@@ -307,12 +361,21 @@ impl BrandPalette {
                 logo_fg: 0xfaf7f1,
                 radial_base: [250, 248, 243, 244],
                 radial_border: [28, 25, 23, 38],
-                radial_active: [200, 90, 23, 248],
+                radial_active: [188, 83, 21, 248],
                 radial_tile_active: [235, 201, 177, 255],
                 radial_center: [239, 234, 224, 250],
                 radial_text: [29, 26, 23, 255],
                 radial_muted: [98, 91, 81, 255],
-                halo: [200, 90, 23, 255],
+                halo: [188, 83, 21, 255],
+                surface_1: 0xfffdf8,
+                surface_2: 0xfcfbf7,
+                surface_3: 0xf7f3ec,
+                sidebar_mica_alpha: 0.82,
+                titlebar_mica_alpha: 0.70,
+                card_highlight: [255, 255, 255, 0],
+                overlay_radius: 10.0,
+                motion_fast_ms: 130,
+                motion_ms: 190,
             },
             (ThemePreset::Fluent, true) => Self {
                 preset,
@@ -345,6 +408,15 @@ impl BrandPalette {
                 radial_text: [243, 244, 247, 255],
                 radial_muted: [164, 169, 182, 255],
                 halo: [131, 170, 255, 255],
+                surface_1: 0x202329,
+                surface_2: 0x262a32,
+                surface_3: 0x2e333d,
+                sidebar_mica_alpha: 0.68,
+                titlebar_mica_alpha: 0.55,
+                card_highlight: [255, 255, 255, 22],
+                overlay_radius: 11.0,
+                motion_fast_ms: 100,
+                motion_ms: 160,
             },
             (ThemePreset::Fluent, false) => Self {
                 preset,
@@ -377,6 +449,15 @@ impl BrandPalette {
                 radial_text: [21, 24, 32, 255],
                 radial_muted: [85, 92, 107, 255],
                 halo: [52, 103, 214, 255],
+                surface_1: 0xffffff,
+                surface_2: 0xffffff,
+                surface_3: 0xf3f6fb,
+                sidebar_mica_alpha: 0.76,
+                titlebar_mica_alpha: 0.64,
+                card_highlight: [255, 255, 255, 0],
+                overlay_radius: 11.0,
+                motion_fast_ms: 100,
+                motion_ms: 160,
             },
         }
     }
@@ -627,6 +708,99 @@ mod tests {
                 assert!(pix.data()[(16 * 32 + 16) * 4 + 3] > 200);
                 // Corner outside rounded rect is transparent
                 assert_eq!(pix.data()[3], 0);
+            }
+        }
+    }
+
+    fn luminance(hex: u32) -> f64 {
+        let [r, g, b] = hex_rgb(hex);
+        let channel = |value: u8| {
+            let v = f64::from(value) / 255.0;
+            if v <= 0.039_28 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+    }
+
+    fn contrast(fg: u32, bg: u32) -> f64 {
+        let (a, b) = (luminance(fg), luminance(bg));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn preset_palettes_meet_wcag_contrast_floors() {
+        for preset in ThemePreset::ALL {
+            for dark in [false, true] {
+                let p = BrandPalette::for_preset(preset, dark);
+                let label = format!("{preset:?} dark={dark}");
+                for (name, ratio) in [
+                    ("fg/bg", contrast(p.fg, p.bg)),
+                    ("fg/sidebar", contrast(p.fg, p.sidebar)),
+                    ("fg/card", contrast(p.fg, p.card)),
+                ] {
+                    assert!(ratio >= 7.0, "{label} {name} {ratio:.2} < 7.0");
+                }
+                for (name, ratio) in [
+                    ("muted/bg", contrast(p.muted, p.bg)),
+                    ("muted/sidebar", contrast(p.muted, p.sidebar)),
+                    ("muted/card", contrast(p.muted, p.card)),
+                    ("nav_active", contrast(p.nav_active_fg, p.nav_active_bg)),
+                    ("accent_fg/accent", contrast(p.accent_fg, p.accent)),
+                    ("accent/bg", contrast(p.accent, p.bg)),
+                    ("ok/bg", contrast(p.ok, p.bg)),
+                ] {
+                    assert!(ratio >= 4.5, "{label} {name} {ratio:.2} < 4.5");
+                }
+                assert!(p.surface_1 != 0 && p.surface_2 != 0 && p.surface_3 != 0);
+                assert!((0.0..=1.0).contains(&p.sidebar_mica_alpha));
+                assert!((0.0..=1.0).contains(&p.titlebar_mica_alpha));
+                assert!(p.sidebar_mica_alpha > p.titlebar_mica_alpha);
+                if dark {
+                    assert!(p.card_highlight[3] > 0 && p.card_highlight[3] <= 32);
+                } else {
+                    assert_eq!(p.card_highlight[3], 0);
+                }
+                assert!(p.overlay_radius >= p.radius);
+                assert!(p.motion_ms > p.motion_fast_ms && p.motion_fast_ms > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn accent_overrides_keep_readable_contrast() {
+        let choices = [
+            AccentColor::Blue,
+            AccentColor::Violet,
+            AccentColor::Purple,
+            AccentColor::Rose,
+            AccentColor::Orange,
+            AccentColor::Green,
+            AccentColor::Cyan,
+            AccentColor::Slate,
+        ];
+        for preset in ThemePreset::ALL {
+            for dark in [false, true] {
+                for choice in choices {
+                    let theme = ThemeConfig {
+                        preset,
+                        accent_color: Some(choice),
+                        ..ThemeConfig::default()
+                    };
+                    let p = BrandPalette::for_theme(&theme, dark);
+                    let ratio = contrast(p.accent_fg, p.accent);
+                    assert!(
+                        ratio >= 4.5,
+                        "{preset:?} {choice:?} dark={dark} accent contrast {ratio:.2}"
+                    );
+                    let nav = contrast(p.nav_active_fg, p.nav_active_bg);
+                    assert!(
+                        nav >= 4.5,
+                        "{preset:?} {choice:?} dark={dark} nav contrast {nav:.2}"
+                    );
+                }
             }
         }
     }

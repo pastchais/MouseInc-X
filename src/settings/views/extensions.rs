@@ -242,32 +242,36 @@ impl Settings {
         let mut header = row().child(heading("编辑扩展")).child(div().flex_1());
         if self.controls.confirm_extension_delete {
             header = header
-                .child(button(cx, "cancel-extension-delete", "取消", |settings| {
-                    settings.controls.confirm_extension_delete = false;
-                    Ok(())
-                }))
-                .child(danger_btn(
-                    cx,
-                    "confirm-extension-delete",
-                    "确认删除扩展",
-                    move |settings| {
-                        settings.draft.extensions.remove(index);
-                        settings.select_extension(
-                            index.min(settings.draft.extensions.len().saturating_sub(1)),
-                        );
+                .child(
+                    button(cx, "cancel-extension-delete", "取消", |settings| {
+                        settings.controls.confirm_extension_delete = false;
                         Ok(())
-                    },
-                ));
+                    })
+                    .accessibility_label(format!("取消删除扩展 {}", current.name)),
+                )
+                .child(
+                    danger_btn(
+                        cx,
+                        "confirm-extension-delete",
+                        "确认删除扩展",
+                        move |settings| {
+                            settings.draft.extensions.remove(index);
+                            settings.select_extension(
+                                index.min(settings.draft.extensions.len().saturating_sub(1)),
+                            );
+                            Ok(())
+                        },
+                    )
+                    .aria_label(format!("确认删除扩展 {}", current.name)),
+                );
         } else {
-            header = header.child(danger_btn(
-                cx,
-                "remove-extension",
-                "删除扩展",
-                |settings| {
+            header = header.child(
+                danger_btn(cx, "remove-extension", "删除扩展", |settings| {
                     settings.controls.confirm_extension_delete = true;
                     Ok(())
-                },
-            ));
+                })
+                .aria_label(format!("删除扩展 {}", current.name)),
+            );
         }
         let edit = card(cx)
             .child(header)

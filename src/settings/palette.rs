@@ -116,6 +116,14 @@ impl Settings {
     }
 
     pub(super) fn jump(&mut self, target: Target, win: &mut Window, cx: &mut Context<Self>) {
+        if let Target::Command(command) = target {
+            if let Some(palette) = self.query.take() {
+                win.focus(palette.previous_focus.as_ref().unwrap_or(&self.focus), cx);
+            }
+            self.run_command(command, cx);
+            cx.notify();
+            return;
+        }
         self.query = None;
         self.go(target.view());
         match target {
@@ -168,9 +176,78 @@ impl Settings {
             Target::CustomExtensions => self.select_extension(0),
             Target::Extension(index) => self.select_extension(index),
             Target::Json => self.json = true,
+            Target::Command(_) => {}
         }
         win.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    fn run_command(&mut self, command: search::Command, cx: &mut Context<Self>) {
+        use search::Command;
+        if self.busy {
+            return;
+        }
+        match command {
+            Command::ToggleModule(id) => self.toggle_module_from_search(id, cx),
+            Command::CoreStart => match self.start_core() {
+                Ok(()) => self.toast("正在启动常驻核心"),
+                Err(error) => self.error = format!("{error:#}"),
+            },
+            Command::CorePause => self.set_core_paused(true),
+            Command::CoreResume => self.set_core_paused(false),
+            Command::Appearance(appearance) => {
+                if self.draft.theme.appearance == appearance {
+                    return;
+                }
+                self.draft.theme.appearance = appearance;
+                self.changed();
+                self.sync_theme(cx);
+            }
+            Command::ThemePreset(preset) => {
+                if self.draft.theme.preset == preset {
+                    return;
+                }
+                self.draft.theme.preset = preset;
+                self.changed();
+                self.sync_theme(cx);
+            }
+            Command::Scenario(name) => {
+                if self.draft.app_profiles.is_empty() {
+                    self.error = "请先添加应用规则".into();
+                    return;
+                }
+                if !self.draft.app_profiles.contains_key(&self.app) {
+                    self.app = self
+                        .draft
+                        .app_profiles
+                        .keys()
+                        .next()
+                        .cloned()
+                        .unwrap_or_default();
+                }
+                let Some(policy) = self.draft.app_profiles.get_mut(&self.app) else {
+                    return;
+                };
+                if policy.scenario.as_deref() == Some(name.as_str()) {
+                    return;
+                }
+                policy.scenario = Some(name);
+                self.changed();
+            }
+        }
+    }
+
+    fn set_core_paused(&mut self, pause: bool) {
+        if !self.status.online {
+            self.error = "请先启动常驻核心".into();
+            return;
+        }
+        self.submit(Job::Pause(pause));
+        self.toast(if pause {
+            "已暂停常驻核心"
+        } else {
+            "已恢复常驻核心"
+        });
     }
 
     fn close_search(&mut self, win: &mut Window, cx: &mut Context<Self>) {
@@ -265,7 +342,13 @@ impl Settings {
 
     pub(super) fn palette(&self, p: &SearchPalette, cx: &Context<Self>) -> Div {
         const ROW_HEIGHT: f32 = 40.;
+        let pal = crate::theme::active_palette()
+            .unwrap_or_else(|| BrandPalette::for_theme(&self.draft.theme, cx.theme().is_dark()));
         let count = p.matches.len();
+        let selected_is_command = p
+            .matches
+            .get(p.selected)
+            .is_some_and(|&i| matches!(p.index.entries[i].target, Target::Command(_)));
         let results = uniform_list(
             "search-results",
             count,
@@ -281,9 +364,11 @@ impl Settings {
                         let hover = cx.theme().accent;
                         let selected = i == p.selected;
                         let toggle = hit.toggle_module();
+                        let is_command = matches!(hit.target, Target::Command(_));
                         let highlights = highlight_ranges(&hit.title, &query, primary);
                         row()
                             .id(("result", i))
+                            .aria_label(hit.title.clone())
                             .h(px(ROW_HEIGHT))
                             .px(px(12.))
                             .gap_3()
@@ -313,7 +398,9 @@ impl Settings {
                                     },
                                 ))
                             })
-                            .when(hit.title != PAGES[view], |d| d.child(note(PAGES[view], cx)))
+                            .when(hit.title != PAGES[view] && !is_command, |d| {
+                                d.child(note(PAGES[view], cx))
+                            })
                             .on_click(cx.listener(move |s, _, w, c| s.jump(target.clone(), w, c)))
                     })
                     .collect::<Vec<_>>()
@@ -326,8 +413,10 @@ impl Settings {
             .w(px(580.))
             .p_4()
             .gap_3()
+            .rounded(px(overlay_radius(cx)))
             .bg(cx.theme().popover)
             .border_color(cx.theme().border)
+            .shadow(overlay_shadow(cx, true))
             .on_mouse_down_out(cx.listener(|s, _, w, c| s.close_search(w, c)))
             .child(
                 row()
@@ -361,8 +450,29 @@ impl Settings {
                     .child(kbd("Tab", cx))
                     .child(note("开关", cx))
                     .child(kbd("Enter", cx))
-                    .child(note("打开", cx)),
+                    .child(note(
+                        if selected_is_command {
+                            "执行"
+                        } else {
+                            "打开"
+                        },
+                        cx,
+                    )),
             );
+        let dialog: AnyElement = if let Some(duration) = overlay_motion(cx, pal.motion_ms) {
+            dialog
+                .with_animation(
+                    "search-palette-in",
+                    Animation::new(duration).with_easing(|t| 1. - (1. - t).powi(3)),
+                    |el, progress| {
+                        el.opacity(0.55 + 0.45 * progress)
+                            .mt(px(8. * (1. - progress)))
+                    },
+                )
+                .into_any_element()
+        } else {
+            dialog.into_any_element()
+        };
         div()
             .absolute()
             .inset_0()

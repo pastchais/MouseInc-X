@@ -251,18 +251,27 @@ impl Settings {
                                         }),
                                     ),
                             )
-                            .child(toggle(cx, format!("hk-on-{i}"), rule.valid, move |s, v| {
-                                s.draft.hotkeys.rules[i].valid = v;
-                            }))
-                            .child(danger_btn(cx, format!("hk-del-{i}"), "删除", move |s| {
-                                s.draft.hotkeys.rules.remove(i);
-                                if s.enhance_item > i {
-                                    s.enhance_item -= 1;
-                                }
-                                s.enhance_action = 0;
-                                s.clear_controls();
-                                Ok(())
-                            })),
+                            .child(toggle(
+                                cx,
+                                format!("hk-on-{i}"),
+                                format!("启用热键规则 {}", i + 1),
+                                rule.valid,
+                                move |s, v| {
+                                    s.draft.hotkeys.rules[i].valid = v;
+                                },
+                            ))
+                            .child(
+                                danger_btn(cx, format!("hk-del-{i}"), "删除", move |s| {
+                                    s.draft.hotkeys.rules.remove(i);
+                                    if s.enhance_item > i {
+                                        s.enhance_item -= 1;
+                                    }
+                                    s.enhance_action = 0;
+                                    s.clear_controls();
+                                    Ok(())
+                                })
+                                .aria_label(format!("删除热键规则 {}", rule.name)),
+                            ),
                     ),
             );
         }
@@ -428,6 +437,7 @@ impl Settings {
                     .child(toggle(
                         cx,
                         "vol-sound",
+                        "音量提示音",
                         volume.preview_sound,
                         |settings, enabled| {
                             settings.draft.wheel_edge.volume.preview_sound = enabled;
@@ -472,6 +482,7 @@ impl Settings {
                 toggle(
                     cx,
                     "vol-mute-sound",
+                    "解除静音时提示",
                     volume.mute_sound,
                     |settings, enabled| {
                         settings.draft.wheel_edge.volume.mute_sound = enabled;
@@ -544,6 +555,7 @@ impl Settings {
                     .child(toggle(
                         cx,
                         "we-app-volume",
+                        "Ctrl + 边缘滚轮调前台应用音量",
                         we.app_volume,
                         |settings, enabled| {
                             settings.wheel_mut().app_volume = enabled;
@@ -557,6 +569,7 @@ impl Settings {
                     .child(toggle(
                         cx,
                         "we-brightness",
+                        "Shift + 边缘滚轮调亮度",
                         we.monitor_brightness,
                         |settings, enabled| {
                             settings.wheel_mut().monitor_brightness = enabled;
@@ -570,6 +583,7 @@ impl Settings {
                     .child(toggle(
                         cx,
                         "we-taskbar",
+                        "任务栏滚轮切换窗口",
                         we.taskbar_switch,
                         |settings, enabled| {
                             settings.wheel_mut().taskbar_switch = enabled;
@@ -718,6 +732,7 @@ impl Settings {
                     .child(row().child(note("启用", cx)).child(toggle(
                         cx,
                         format!("edge-on-{idx}"),
+                        format!("启用{}", edges[idx].0),
                         current.valid,
                         move |settings, enabled| settings.edge_mut(idx).valid = enabled,
                     ))),
@@ -939,6 +954,7 @@ impl Settings {
                     .child(row().child(note("启用", cx)).child(toggle(
                         cx,
                         format!("hc-on-{idx}"),
+                        format!("启用{}", corners[idx].0),
                         current.valid,
                         move |settings, enabled| settings.corner_mut(idx).valid = enabled,
                     ))),
@@ -1016,6 +1032,7 @@ impl Settings {
                             .child(toggle(
                                 cx,
                                 "winenh-drag",
+                                "Alt + 左键任意处拖动窗口",
                                 we.alt_drag,
                                 |settings, enabled| {
                                     settings.draft.window_enhance.alt_drag = enabled
@@ -1029,6 +1046,7 @@ impl Settings {
                             .child(toggle(
                                 cx,
                                 "winenh-resize",
+                                "Alt + 右键任意处调整窗口大小",
                                 we.alt_resize,
                                 |settings, enabled| {
                                     settings.draft.window_enhance.alt_resize = enabled
@@ -1042,6 +1060,7 @@ impl Settings {
                             .child(toggle(
                                 cx,
                                 "winenh-through",
+                                "非激活窗口滚轮穿透",
                                 we.wheel_through,
                                 |settings, enabled| {
                                     settings.draft.window_enhance.wheel_through = enabled
@@ -1055,6 +1074,7 @@ impl Settings {
                             .child(toggle(
                                 cx,
                                 "winenh-nat",
+                                "自然滚动方向（反转滚轮）",
                                 we.wheel_natural,
                                 |settings, enabled| {
                                     settings.draft.window_enhance.wheel_natural = enabled
@@ -1212,19 +1232,22 @@ impl Settings {
         if len > 0 {
             let cur = self.enhance_action.min(len - 1);
             self.enhance_action = cur;
-            bar = bar.child(danger_btn(cx, "eact-del", "删除动作", move |s| {
-                let list = mut_list(s);
-                if cur < list.len() {
-                    list.remove(cur);
-                }
-                if list.is_empty() && s.view == 9 && s.draft.extensions[s.extension].enabled {
-                    s.draft.extensions[s.extension].enabled = false;
-                    s.toast("已移除全部动作，扩展已关闭");
-                }
-                s.enhance_action = cur.saturating_sub(1);
-                s.clear_controls();
-                Ok(())
-            }));
+            bar = bar.child(
+                danger_btn(cx, "eact-del", "删除动作", move |s| {
+                    let list = mut_list(s);
+                    if cur < list.len() {
+                        list.remove(cur);
+                    }
+                    if list.is_empty() && s.view == 9 && s.draft.extensions[s.extension].enabled {
+                        s.draft.extensions[s.extension].enabled = false;
+                        s.toast("已移除全部动作，扩展已关闭");
+                    }
+                    s.enhance_action = cur.saturating_sub(1);
+                    s.clear_controls();
+                    Ok(())
+                })
+                .aria_label(format!("删除动作 {}", cur + 1)),
+            );
             container =
                 container
                     .child(bar)

@@ -6,50 +6,117 @@ use component::{
 };
 use gpui_kit::component::WindowExt as _;
 
-fn sync_dwm_dark_mode(dark: bool, preset: crate::config::ThemePreset) {
-    use crate::config::ThemePreset;
-    use windows::{
-        Win32::{
-            Graphics::Dwm::{
-                DWMSBT_MAINWINDOW, DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-                DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-                DwmSetWindowAttribute,
-            },
-            UI::WindowsAndMessaging::FindWindowW,
-        },
-        core::HSTRING,
+fn window_hwnd(win: &Window) -> Option<windows::Win32::Foundation::HWND> {
+    let handle = HasWindowHandle::window_handle(win).ok()?;
+    let RawWindowHandle::Win32(window) = handle.as_raw() else {
+        return None;
     };
-    if let Ok(hwnd) = unsafe { FindWindowW(None, &HSTRING::from(TITLE)) } {
-        let enabled: i32 = i32::from(dark);
-        let corner = DWMWCP_ROUND;
-        // Mica / Mica Alt 只在系统支持时生效；GPUI 的内容区仍绘制精准表面色，
-        // 因此旧版 Windows 或合成器忽略属性时界面保持完整，不会透出错误底色。
-        let backdrop = if preset == ThemePreset::Fluent {
-            DWMSBT_TABBEDWINDOW
-        } else {
-            DWMSBT_MAINWINDOW
-        };
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&raw const enabled).cast(),
-                size_of::<i32>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&raw const corner).cast(),
-                size_of_val(&corner) as u32,
-            );
-            let _ = DwmSetWindowAttribute(
+    Some(windows::Win32::Foundation::HWND(window.hwnd.get() as *mut _))
+}
+
+fn system_transparency_enabled() -> bool {
+    use windows::{
+        Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+        core::w,
+    };
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+    }
+    .is_ok()
+        && value == 1
+}
+
+// 返回是否启用 DWM Mica；不支持或系统关闭透明效果时调用方回退不透明实底。
+fn sync_dwm_dark_mode(win: &Window, dark: bool, preset: crate::config::ThemePreset) -> bool {
+    use crate::config::ThemePreset;
+    use windows::Win32::Graphics::Dwm::{
+        DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmSetWindowAttribute,
+    };
+    let Some(hwnd) = window_hwnd(win) else {
+        return false;
+    };
+    let enabled: i32 = i32::from(dark);
+    let corner = DWMWCP_ROUND;
+    let backdrop = if preset == ThemePreset::Fluent {
+        DWMSBT_TABBEDWINDOW
+    } else {
+        DWMSBT_MAINWINDOW
+    };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const enabled).cast(),
+            size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            size_of_val(&corner) as u32,
+        );
+    }
+    let mica = system_transparency_enabled()
+        && unsafe {
+            DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_SYSTEMBACKDROP_TYPE,
                 (&raw const backdrop).cast(),
                 size_of_val(&backdrop) as u32,
+            )
+        }
+        .is_ok();
+    if !mica {
+        let none = DWMSBT_NONE;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&raw const none).cast(),
+                size_of_val(&none) as u32,
             );
         }
     }
+    mica
+}
+
+pub(super) fn overlay_radius(cx: &App) -> f32 {
+    crate::theme::active_palette()
+        .map(|pal| pal.overlay_radius)
+        .unwrap_or(f32::from(cx.theme().radius) + 2.)
+}
+
+pub(super) fn overlay_shadow(cx: &App, strong: bool) -> Vec<BoxShadow> {
+    let alpha = match (cx.theme().is_dark(), strong) {
+        (true, true) => 0.55,
+        (true, false) => 0.40,
+        (false, true) => 0.22,
+        (false, false) => 0.14,
+    };
+    let y = if strong { 14. } else { 10. };
+    let blur = if strong { 36. } else { 24. };
+    vec![
+        BoxShadow::new(px(0.), px(y), rgb(0x000000).opacity(alpha).into())
+            .blur_radius(px(blur))
+            .spread_radius(px(-4.)),
+    ]
+}
+
+pub(super) fn overlay_motion(cx: &App, ms: u64) -> Option<Duration> {
+    (crate::theme::system_animations_enabled() && !cx.reduce_motion())
+        .then(|| Duration::from_millis(ms))
 }
 
 fn spawn_core(path: &std::path::Path) -> Result<()> {
@@ -131,13 +198,31 @@ pub fn card(cx: &App) -> Div {
     settings_group(cx).p(px(16.)).gap(px(12.))
 }
 pub fn settings_group(cx: &App) -> Div {
-    col()
+    let surface = crate::theme::active_palette()
+        .map(|pal| color(pal.surface_2))
+        .unwrap_or_else(|| cx.theme().muted);
+    let mut group = col()
         .gap_0()
+        .relative()
         .rounded(px(10.))
         .border_1()
         .border_color(cx.theme().border)
-        .bg(cx.theme().muted)
-        .flex_shrink_0()
+        .bg(surface)
+        .flex_shrink_0();
+    if let Some(pal) = crate::theme::active_palette()
+        && pal.card_highlight[3] > 0
+    {
+        group = group.child(
+            div()
+                .absolute()
+                .top_0()
+                .left(px(10.))
+                .right(px(10.))
+                .h(px(1.))
+                .bg(rgba(u32::from_be_bytes(pal.card_highlight))),
+        );
+    }
+    group
 }
 pub fn settings_row(cx: &App) -> Div {
     row()
@@ -216,14 +301,18 @@ pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(text.into())
 }
 pub fn kbd(text: impl Into<SharedString>, cx: &App) -> Div {
+    let surface = crate::theme::active_palette()
+        .map(|pal| color(pal.surface_3))
+        .unwrap_or_else(|| cx.theme().background);
     div()
         .px_2()
         .py(px(2.))
         .rounded(px(4.))
         .border_1()
         .border_color(cx.theme().border)
-        .bg(cx.theme().background)
+        .bg(surface)
         .font_family(cx.theme().mono_font_family.clone())
+        .font_features(tabular_digits())
         .text_size(px(12.))
         .text_color(cx.theme().muted_foreground)
         .child(text.into())
@@ -281,9 +370,11 @@ pub fn button(
     label: impl Into<SharedString>,
     f: impl Fn(&mut Settings) -> Result<()> + 'static,
 ) -> Button {
+    let label = label.into();
     Button::new(id.into())
         .compact()
-        .label(label.into())
+        .label(label.clone())
+        .accessibility_label(label)
         .on_click(cx.listener(move |s, _, _, cx| {
             if s.busy {
                 return;
@@ -305,11 +396,13 @@ pub fn button(
 pub fn toggle(
     cx: &Context<Settings>,
     id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
     on: bool,
     f: impl Fn(&mut Settings, bool) + 'static,
 ) -> Switch {
     Switch::new(id.into())
         .checked(on)
+        .accessibility_label(label.into())
         .on_change(cx.listener(move |s, on, _, cx| {
             f(s, *on);
             s.changed();
@@ -344,8 +437,10 @@ pub fn segment_item(
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let r = (f32::from(cx.theme().radius) - 2.0).max(4.0);
+    let label = label.into();
     div()
         .id(id.into())
+        .aria_label(label.clone())
         .h(px(28.))
         .px(px(12.))
         .flex()
@@ -361,7 +456,7 @@ pub fn segment_item(
         .when(!active, move |d| {
             d.hover(move |s| s.bg(hover_bg).text_color(fg))
         })
-        .child(label.into())
+        .child(label)
 }
 
 pub fn segment(
@@ -405,8 +500,10 @@ pub fn pill_chip(
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let r = (f32::from(cx.theme().radius) - 1.0).max(4.0);
+    let label = label.into();
     div()
         .id(id.into())
+        .aria_label(label.clone())
         .h(px(28.))
         .px(px(10.))
         .flex()
@@ -423,7 +520,7 @@ pub fn pill_chip(
         .when(!active, move |d| {
             d.hover(move |s| s.bg(hover_bg).text_color(fg))
         })
-        .child(label.into())
+        .child(label)
         .on_click(cx.listener(move |s, _, _, cx| {
             if s.busy {
                 return;
@@ -452,8 +549,10 @@ pub fn link_btn(
     let hover_bg = cx.theme().accent;
     let primary = cx.theme().primary;
     let r = (f32::from(cx.theme().radius) - 2.0).max(4.0);
+    let label = label.into();
     div()
         .id(id.into())
+        .aria_label(label.clone())
         .h(px(28.))
         .px(px(5.))
         .flex()
@@ -464,7 +563,7 @@ pub fn link_btn(
         .text_size(px(14.))
         .text_color(primary)
         .hover(move |s| s.bg(hover_bg))
-        .child(label.into())
+        .child(label)
         .on_click(cx.listener(move |s, _, _, cx| {
             if s.busy {
                 return;
@@ -492,8 +591,10 @@ pub fn tag_remove(
     let bg = cx.theme().background;
     let fg = cx.theme().foreground;
     let r = (f32::from(cx.theme().radius) - 2.0).max(4.0);
+    let label = label.into();
     div()
         .id(id.into())
+        .aria_label(label.clone())
         .h(px(28.))
         .px(px(10.))
         .flex()
@@ -511,7 +612,7 @@ pub fn tag_remove(
                 .border_color(danger.opacity(0.5))
                 .text_color(danger)
         })
-        .child(label.into())
+        .child(label)
         .on_click(cx.listener(move |s, _, _, cx| {
             if s.busy {
                 return;
@@ -537,8 +638,10 @@ pub fn danger_btn(
     let danger_bg = cx.theme().danger.opacity(0.12);
     let muted = cx.theme().muted_foreground;
     let r = (f32::from(cx.theme().radius) - 2.0).max(4.0);
+    let label = label.into();
     div()
         .id(id.into())
+        .aria_label(label.clone())
         .h(px(28.))
         .px(px(10.))
         .flex()
@@ -555,7 +658,7 @@ pub fn danger_btn(
                 .border_color(danger.opacity(0.4))
                 .text_color(danger)
         })
-        .child(label.into())
+        .child(label)
         .on_click(cx.listener(move |s, _, _, cx| {
             if s.busy {
                 return;
@@ -678,6 +781,27 @@ pub fn nav_svg(view: usize) -> &'static [u8] {
         5 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9z"/></svg>"#,
         7 => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="11" rx="2"/><path d="M12 4v4"/><circle cx="9" cy="13.5" r="1"/><circle cx="15" cy="13.5" r="1"/></svg>"#,
         _ => br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="11" cy="18" r="2"/></svg>"#,
+    }
+}
+
+fn select_accessible_label(key: &str) -> String {
+    match key {
+        "action" => "动作类型".into(),
+        "volume-op" => "音量操作".into(),
+        "window" => "窗口操作".into(),
+        "module" => "目标模块".into(),
+        "internal" => "内置指令".into(),
+        "rule-scenario" => "触发场景".into(),
+        "rule-profile" => "应用场景预设".into(),
+        "gesture-sign" => "手势轨迹".into(),
+        "gesture-scope" => "手势作用域".into(),
+        "profile" => "圆盘方案".into(),
+        "dynamic" => "圆盘内容".into(),
+        "scheme-source" => "应用".into(),
+        "tray-pin" | "tray-pin-1" | "tray-pin-2" => "托盘置顶".into(),
+        "tray-pin-first" => "托盘置顶 1".into(),
+        "tray-pin-second" => "托盘置顶 2".into(),
+        other => format!("选择 {other}"),
     }
 }
 
@@ -812,7 +936,7 @@ impl Settings {
             .detach();
             field
         });
-        Select::new(state)
+        Select::new(state).accessibility_label(select_accessible_label(key))
     }
     pub fn new_name(
         &mut self,
@@ -859,6 +983,7 @@ impl Settings {
         let hover_bg = rgb(pal.hover);
         let mut item = row()
             .id(SharedString::from(format!("nav-{label}")))
+            .aria_label(label)
             .relative()
             .flex_shrink_0()
             .gap(px(10.))
@@ -901,6 +1026,11 @@ impl Settings {
             item = item.pr(px(4.)).child(
                 row()
                     .id("toggle-extensions-nav")
+                    .aria_label(if self.extensions_nav_open {
+                        "收起扩展"
+                    } else {
+                        "展开扩展"
+                    })
                     .size(px(30.))
                     .justify_center()
                     .rounded(px(5.))
@@ -958,9 +1088,11 @@ impl Settings {
                     CoreAction::Resume => ("恢复", icon!("M6 4l13 8-13 8z")),
                     CoreAction::Start => ("启动", icon!("M6 4l13 8-13 8z")),
                 };
+                let accessible = SharedString::from(format!("{label}常驻核心"));
                 status.child(
                     row()
                         .id("core-status")
+                        .aria_label(accessible)
                         .gap(px(4.))
                         .px(px(5.))
                         .h(px(32.))
@@ -972,7 +1104,7 @@ impl Settings {
                         .child(label)
                         .on_click(cx.listener(move |settings, _, _, cx| {
                             match action {
-                                CoreAction::Start => match spawn_core(&settings.path) {
+                                CoreAction::Start => match settings.start_core() {
                                     Ok(()) => settings.toast("正在启动常驻核心"),
                                     Err(error) => settings.error = format!("{error:#}"),
                                 },
@@ -1009,15 +1141,37 @@ impl Settings {
             .child(div().flex_1());
         if let Some(id) = module {
             let enabled = self.draft.modules[&id];
+            let hover_bg = cx.theme().accent;
             header = header
                 .when(!enabled && self.draft.needs_listener(id), |line| {
-                    line.child(note("仅按应用", cx))
+                    line.child(
+                        div()
+                            .id("only-app-badge")
+                            .aria_label("仅按应用，前往应用规则")
+                            .h(px(24.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover_bg))
+                            .child(note("仅按应用", cx))
+                            .on_click(cx.listener(|settings, _, window, cx| {
+                                settings.jump(search::Target::Page(3), window, cx);
+                            })),
+                    )
                 })
                 .child(module_switch(cx, id, enabled));
         } else if self.view == 0 {
             header = header.child(note(self.overview_count(), cx));
         }
         header
+    }
+
+    pub(super) fn start_core(&mut self) -> Result<()> {
+        spawn_core(&self.path)
     }
 
     fn apply_recorded_hotkey(&mut self, target: HotkeyTarget, chord: String) {
@@ -1048,6 +1202,8 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = BrandPalette::for_theme(&self.draft.theme, cx.theme().is_dark());
+        crate::theme::set_active_palette(pal);
+        self.release_transient_images(w, cx);
         if !search::page_available(&self.draft, self.view, None) {
             self.go(0);
         }
@@ -1065,23 +1221,40 @@ impl Render for Settings {
         let title_mode = (pal.dark, pal.preset);
         if self.title_dark != Some(title_mode) {
             self.title_dark = Some(title_mode);
-            sync_dwm_dark_mode(pal.dark, pal.preset);
+            self.mica = sync_dwm_dark_mode(w, pal.dark, pal.preset);
+        }
+        let appearance = if !self.mica {
+            WindowBackgroundAppearance::Opaque
+        } else if pal.preset == crate::config::ThemePreset::Fluent {
+            WindowBackgroundAppearance::MicaAltBackdrop
+        } else {
+            WindowBackgroundAppearance::MicaBackdrop
+        };
+        if self.appearance != Some(appearance) {
+            self.appearance = Some(appearance);
+            w.set_background_appearance(appearance);
         }
 
-        let titlebar = TitleBar::new().child(
-            row()
-                .flex_1()
-                .items_center()
-                .gap_2()
-                .pr_2()
-                .child(logo_badge(pal, 18.))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child("MouseInc-X"),
-                ),
-        );
+        let titlebar = TitleBar::new()
+            .bg(if self.mica {
+                rgb(pal.sidebar).opacity(pal.titlebar_mica_alpha)
+            } else {
+                rgb(pal.sidebar)
+            })
+            .child(
+                row()
+                    .flex_1()
+                    .items_center()
+                    .gap_2()
+                    .pr_2()
+                    .child(logo_badge(pal, 18.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("MouseInc-X"),
+                    ),
+            );
 
         let frame = div()
             .relative()
@@ -1090,11 +1263,12 @@ impl Render for Settings {
             .flex_col()
             .font(Font {
                 family: cx.theme().font_family.clone(),
+                features: tabular_digits(),
                 fallbacks: Some(self.font_fallbacks.clone()),
                 ..Default::default()
             })
             .text_size(px(14.))
-            .bg(cx.theme().background)
+            .when(!self.mica, |root| root.bg(cx.theme().background))
             .text_color(cx.theme().foreground)
             .track_focus(&self.focus)
             .child(titlebar);
@@ -1115,6 +1289,7 @@ impl Render for Settings {
         }
         let search_trigger = div()
             .id("search-trigger")
+            .aria_label("搜索设置")
             .flex()
             .items_center()
             .justify_between()
@@ -1198,7 +1373,11 @@ impl Render for Settings {
             .gap_0()
             .w(px(196.))
             .flex_shrink_0()
-            .bg(cx.theme().sidebar)
+            .bg(if self.mica {
+                rgb(pal.sidebar).opacity(pal.sidebar_mica_alpha)
+            } else {
+                rgb(pal.sidebar)
+            })
             .border_r_1()
             .border_color(cx.theme().border)
             .child(
@@ -1261,18 +1440,23 @@ impl Render for Settings {
         } else {
             self.view
         };
-        let mut main = col().gap_0().flex_1().min_h_0().child(
-            div()
-                .id(("body", scroll_id))
-                .track_scroll(&self.page_scroll)
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(px(margin))
-                .pt(px(if self.view == search::ABOUT { 38. } else { 30. }))
-                .pb(px(32.))
-                .child(page),
-        );
+        let mut main = col()
+            .gap_0()
+            .flex_1()
+            .min_h_0()
+            .bg(rgb(pal.surface_1))
+            .child(
+                div()
+                    .id(("body", scroll_id))
+                    .track_scroll(&self.page_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(margin))
+                    .pt(px(if self.view == search::ABOUT { 38. } else { 30. }))
+                    .pb(px(76.))
+                    .child(page),
+            );
         let invalid = self.input_error();
         let error = invalid
             .clone()
@@ -1324,6 +1508,7 @@ impl Render for Settings {
                 banner = banner.child(
                     div()
                         .id("error-dismiss")
+                        .aria_label("关闭错误提示")
                         .flex_shrink_0()
                         .px(px(8.))
                         .py(px(2.))
@@ -1372,10 +1557,13 @@ impl Render for Settings {
                 .overflow_hidden()
                 .px(px(14.))
                 .py(px(9.))
-                .rounded(cx.theme().radius)
+                .rounded(px(overlay_radius(cx)))
                 .bg(cx.theme().popover)
                 .border_1()
                 .border_color(cx.theme().border)
+                .shadow(overlay_shadow(cx, false))
+                .id("toast")
+                .aria_label(message.clone())
                 .opacity(opacity)
                 .child(
                     row()
@@ -1393,6 +1581,7 @@ impl Render for Settings {
                             d.child(
                                 div()
                                     .id("toast-undo")
+                                    .aria_label("撤销上一步修改")
                                     .flex_shrink_0()
                                     .px(px(8.))
                                     .py(px(2.))

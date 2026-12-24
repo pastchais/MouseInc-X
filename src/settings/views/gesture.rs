@@ -124,6 +124,7 @@ impl Settings {
                 .child(toggle(
                     cx,
                     format!("trigger-enabled-{index}"),
+                    format!("启用触发键 {}", index + 1),
                     binding.enabled,
                     move |s, value| {
                         s.draft.gesture.triggers[index].enabled = value;
@@ -419,7 +420,39 @@ impl Settings {
         let close = Button::new("gif-modal-close")
             .compact()
             .label("关闭")
+            .accessibility_label("关闭手势预览")
             .on_click(cx.listener(|s, _, win, cx| s.close_gesture_gif(win, cx)));
+        let pal = BrandPalette::for_theme(&self.draft.theme, cx.theme().is_dark());
+        let modal = card(cx)
+            .w(px(420.))
+            .gap_2()
+            .rounded(px(overlay_radius(cx)))
+            .shadow(overlay_shadow(cx, true))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+            )
+            .child(
+                row()
+                    .justify_between()
+                    .child(heading(title).min_w_0().truncate())
+                    .child(close),
+            )
+            .child(panel);
+        let modal: AnyElement = if let Some(duration) = overlay_motion(cx, pal.motion_fast_ms) {
+            modal
+                .with_animation(
+                    "gif-modal-in",
+                    Animation::new(duration).with_easing(|t| 1. - (1. - t).powi(3)),
+                    |el, progress| {
+                        el.opacity(0.6 + 0.4 * progress)
+                            .mt(px(8. * (1. - progress)))
+                    },
+                )
+                .into_any_element()
+        } else {
+            modal.into_any_element()
+        };
         div()
             .absolute()
             .inset_0()
@@ -433,22 +466,7 @@ impl Settings {
                 MouseButton::Left,
                 cx.listener(|s, _: &MouseDownEvent, win, cx| s.close_gesture_gif(win, cx)),
             )
-            .child(
-                card(cx)
-                    .w(px(420.))
-                    .gap_2()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
-                    )
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(heading(title).min_w_0().truncate())
-                            .child(close),
-                    )
-                    .child(panel),
-            )
+            .child(modal)
     }
     fn template_points(&self, sign: &str) -> &[[f32; 2]] {
         self.draft
@@ -612,6 +630,7 @@ impl Settings {
                         .child(toggle(
                             cx,
                             format!("ignore-global-{gidx}"),
+                            "忽略全局规则",
                             group.ignore_global,
                             move |s, v| s.draft.gesture.app_groups[gidx].ignore_global = v,
                         )),
@@ -643,25 +662,34 @@ impl Settings {
                     },
                 ));
             }
-            gbox = gbox.child(apps.child(div().flex_1()).child(danger_btn(
-                cx,
-                "delete-gesture-group",
-                format!("删除组及 {} 条规则", group.rules.len()),
-                move |s| {
-                    let name = &s.draft.gesture.app_groups[gidx].name;
-                    ensure!(
-                        !s.draft
-                            .gesture
-                            .triggers
-                            .iter()
-                            .any(|trigger| trigger.group.as_ref() == Some(name)),
-                        "请先在触发键设置中解除「{name}」的绑定"
-                    );
-                    s.draft.gesture.app_groups.remove(gidx);
-                    s.choose_scope(0);
-                    Ok(())
-                },
-            )));
+            gbox = gbox.child(
+                apps.child(div().flex_1()).child(
+                    danger_btn(
+                        cx,
+                        "delete-gesture-group",
+                        format!("删除组及 {} 条规则", group.rules.len()),
+                        move |s| {
+                            let name = &s.draft.gesture.app_groups[gidx].name;
+                            ensure!(
+                                !s.draft
+                                    .gesture
+                                    .triggers
+                                    .iter()
+                                    .any(|trigger| trigger.group.as_ref() == Some(name)),
+                                "请先在触发键设置中解除「{name}」的绑定"
+                            );
+                            s.draft.gesture.app_groups.remove(gidx);
+                            s.choose_scope(0);
+                            Ok(())
+                        },
+                    )
+                    .aria_label(format!(
+                        "删除组 {} 及 {} 条规则",
+                        group.name,
+                        group.rules.len()
+                    )),
+                ),
+            );
             groups = groups.child(gbox.w_full());
         }
         groups
@@ -833,6 +861,7 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut right = col().gap_2();
+        let rule_label = rule.name.clone();
         if selected_scope > 0 {
             let apps = &self.draft.gesture.app_groups[selected_scope - 1].match_apps;
             if apps.len() > 1 {
@@ -883,18 +912,16 @@ impl Settings {
             row()
                 .child(div().flex_1().min_w_0().child(name))
                 .child(self.gesture_switch(selected_scope, rule_idx, cx))
-                .child(danger_btn(
-                    cx,
-                    "gesture-delete-rule",
-                    "删除规则",
-                    move |state| {
+                .child(
+                    danger_btn(cx, "gesture-delete-rule", "删除规则", move |state| {
                         let rules = edit::rules_mut(&mut state.draft.gesture, selected_scope);
                         rules.remove(rule_idx);
                         let next = (!rules.is_empty()).then(|| rule_idx.min(rules.len() - 1));
                         state.choose_rule(next);
                         Ok(())
-                    },
-                )),
+                    })
+                    .aria_label(format!("删除手势规则 {rule_label}")),
+                ),
         );
         let mut binding = row()
             .child(note("绑定手势", cx))
@@ -914,7 +941,7 @@ impl Settings {
                 .rounded_md()
                 .border_1()
                 .border_color(cx.theme().border)
-                .child(gesture_canvas::trace_preview(points, false, cx))
+                .child(gesture_canvas::trace_preview_animated(points, false, cx))
                 .child(div().absolute().top(px(8.)).right(px(8.)).child(button(
                     cx,
                     "gesture-redraw",
@@ -1009,16 +1036,19 @@ impl Settings {
         if act_len > 0 {
             let cur_ai = self.gesture_action.min(act_len - 1);
             self.gesture_action = cur_ai;
-            act_bar = act_bar.child(danger_btn(cx, "gact-del", "删除动作", move |s| {
-                let rule = &mut edit::rules_mut(&mut s.draft.gesture, selected_scope)[rule_idx];
-                rule.actions.remove(cur_ai);
-                if rule.actions.is_empty() {
-                    rule.valid = false;
-                }
-                s.gesture_action = cur_ai.saturating_sub(1);
-                s.clear_controls();
-                Ok(())
-            }));
+            act_bar = act_bar.child(
+                danger_btn(cx, "gact-del", "删除动作", move |s| {
+                    let rule = &mut edit::rules_mut(&mut s.draft.gesture, selected_scope)[rule_idx];
+                    rule.actions.remove(cur_ai);
+                    if rule.actions.is_empty() {
+                        rule.valid = false;
+                    }
+                    s.gesture_action = cur_ai.saturating_sub(1);
+                    s.clear_controls();
+                    Ok(())
+                })
+                .aria_label(format!("删除规则动作 {}", cur_ai + 1)),
+            );
             right = right.child(act_bar).child(self.action_editor(
                 rule.actions[cur_ai].clone(),
                 win,
@@ -1066,6 +1096,7 @@ impl Settings {
                 .child(toggle(
                     cx,
                     "g-trace",
+                    "显示轨迹",
                     self.draft.gesture.draw_trace,
                     |state, enabled| {
                         state.draft.gesture.draw_trace = enabled;
@@ -1571,30 +1602,46 @@ impl Settings {
                         .gap_4()
                         .child(
                             row()
-                                .child(toggle(cx, "g-res", g.draw_result, |s, v| {
-                                    s.draft.gesture.draw_result = v
-                                }))
+                                .child(toggle(
+                                    cx,
+                                    "g-res",
+                                    "显示识别提示",
+                                    g.draw_result,
+                                    |s, v| s.draft.gesture.draw_result = v,
+                                ))
                                 .child("显示识别提示"),
                         )
                         .child(
                             row()
-                                .child(toggle(cx, "g-arrow", g.trace_arrow, |s, v| {
-                                    s.draft.gesture.trace_arrow = v
-                                }))
+                                .child(toggle(
+                                    cx,
+                                    "g-arrow",
+                                    "轨迹箭头",
+                                    g.trace_arrow,
+                                    |s, v| s.draft.gesture.trace_arrow = v,
+                                ))
                                 .child("轨迹箭头"),
                         )
                         .child(
                             row()
-                                .child(toggle(cx, "g-rand", g.random_color, |s, v| {
-                                    s.draft.gesture.random_color = v
-                                }))
+                                .child(toggle(
+                                    cx,
+                                    "g-rand",
+                                    "随机颜色",
+                                    g.random_color,
+                                    |s, v| s.draft.gesture.random_color = v,
+                                ))
                                 .child("随机颜色"),
                         )
                         .child(
                             row()
-                                .child(toggle(cx, "g-wheel", g.wheel_switch, |s, v| {
-                                    s.draft.gesture.wheel_switch = v
-                                }))
+                                .child(toggle(
+                                    cx,
+                                    "g-wheel",
+                                    "右键滚轮切换",
+                                    g.wheel_switch,
+                                    |s, v| s.draft.gesture.wheel_switch = v,
+                                ))
                                 .child("右键滚轮切换"),
                         ),
                 )
