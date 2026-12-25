@@ -69,9 +69,18 @@ fn extract_models() -> Result<ModelDirectory> {
     ));
     let moved_existing = cached.exists();
     if moved_existing && let Err(error) = fs::rename(&cached, &backup) {
+        if model_cache_valid(&cached) {
+            return Ok(ModelDirectory(cached));
+        }
         return Err(error).context("移动损坏的桌宠缓存失败");
     }
     if let Err(error) = fs::rename(staging.path(), &cached) {
+        if model_cache_valid(&cached) {
+            if moved_existing {
+                let _ = fs::remove_dir_all(&backup);
+            }
+            return Ok(ModelDirectory(cached));
+        }
         if moved_existing {
             fs::rename(&backup, &cached).context("恢复桌宠缓存失败")?;
         }
@@ -79,7 +88,7 @@ fn extract_models() -> Result<ModelDirectory> {
     }
     let _ = staging.keep();
     if moved_existing {
-        fs::remove_dir_all(backup).context("清理旧桌宠缓存失败")?;
+        let _ = fs::remove_dir_all(&backup);
     }
     Ok(ModelDirectory(cached))
 }

@@ -143,15 +143,11 @@ impl History {
         if before == after {
             return Ok(());
         }
-        let base = match &self.anchor {
-            Some(anchor) => anchor.clone(),
-            None => snapshot_config(before)?,
-        };
         let before_value = snapshot_config(before)?;
         let after_value = snapshot_config(after)?;
-        let before_patch = diff_value(&base, &before_value);
-        let after_patch = diff_value(&base, &after_value);
-        self.anchor = Some(base);
+        let base = self.anchor.get_or_insert_with(|| before_value.clone());
+        let before_patch = diff_value(base, &before_value);
+        let after_patch = diff_value(base, &after_value);
         self.redo.clear();
         if let Some(last) = self.undo.last_mut()
             && let (Some(now), Some(previous)) = (at, last.at)

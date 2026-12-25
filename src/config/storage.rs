@@ -1371,6 +1371,7 @@ mod tests {
             drop(lock);
             writer_done_sender.send(committed).unwrap();
         });
+        ready_receiver.recv_timeout(Duration::from_secs(5))?;
         let (done_sender, done_receiver) = mpsc::channel();
         let worker_target = target_root.clone();
         let worker = thread::spawn(move || {
@@ -1385,7 +1386,6 @@ mod tests {
             );
             done_sender.send(result).unwrap();
         });
-        ready_receiver.recv_timeout(Duration::from_secs(5))?;
         let premature = done_receiver.recv_timeout(Duration::from_millis(200));
         release_sender.send(())?;
         let committed = writer_done_receiver.recv_timeout(Duration::from_secs(5))?;
