@@ -257,11 +257,17 @@ mod tests {
             &Config::default(),
         )?;
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !output.exists() && Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut text = String::new();
+        while Instant::now() < deadline {
+            if let Ok(content) = fs::read_to_string(&output) {
+                text = content;
+                if text.contains('\n') {
+                    break;
+                }
+            }
             thread::sleep(Duration::from_millis(10));
         }
-        let text = fs::read_to_string(output)?;
         assert_eq!(text.trim_end(), "expected-value");
         Ok(())
     }
