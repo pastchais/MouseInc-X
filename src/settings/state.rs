@@ -50,14 +50,8 @@ enum Patch {
 }
 
 fn snapshot_config(cfg: &Config) -> Result<Value> {
-    let mut value = serde_json::to_value(cfg)?;
-    // 与 config::merge 保持同一规范化布局，避免缺省省略字段导致补丁与合并语义分叉。
-    value["pet"] = serde_json::to_value(&cfg.pet)?;
-    value["pet_library"] = serde_json::to_value(&cfg.pet_library)?;
-    value["scenarios"] = serde_json::to_value(&cfg.scenarios)?;
-    value["displays"] = serde_json::to_value(&cfg.displays)?;
-    value["window_layouts"] = serde_json::to_value(&cfg.window_layouts)?;
-    value["layout_displays"] = serde_json::to_value(&cfg.layout_displays)?;
+    let mut value = config::normalized_snapshot(cfg)?;
+    value["panel_hotkey"] = Value::String(cfg.panel_hotkey.clone());
     value["panel_hotkey"] = Value::String(cfg.panel_hotkey.clone());
     Ok(value)
 }

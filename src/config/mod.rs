@@ -7,6 +7,8 @@ mod merge;
 mod migrate;
 mod pet_library;
 pub use merge::merge_changes;
+#[cfg(feature = "settings-ui")]
+pub(crate) use merge::normalized_snapshot;
 #[cfg(any(feature = "settings-ui", test))]
 pub use merge::resolve_changes;
 #[cfg(feature = "settings-ui")]
@@ -193,10 +195,8 @@ impl Config {
                 && (!self.live_echo.keyboard || self.demo_shortcuts.is_empty()))
     }
 
-    pub fn needs_listener(&self, id: ModuleId) -> bool {
-        id.is_builtin()
-            && !self.listener_blocked_by_recording(id)
-            && self.installed(id)
+    pub(crate) fn configured(&self, id: ModuleId) -> bool {
+        self.installed(id)
             && (self.modules[&id]
                 || self.app_profiles.values().any(|policy| {
                     policy
@@ -206,6 +206,9 @@ impl Config {
                         .or_else(|| self.scenario_switch(policy, id))
                         == Some(true)
                 }))
+    }
+    pub fn needs_listener(&self, id: ModuleId) -> bool {
+        id.is_builtin() && !self.listener_blocked_by_recording(id) && self.configured(id)
     }
     pub fn enabled_for(&self, id: ModuleId, name: &str) -> bool {
         self.module_policy(id, name).effective

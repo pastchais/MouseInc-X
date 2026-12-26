@@ -81,7 +81,7 @@ fn module_enabled(cfg: &Config, id: ModuleId) -> bool {
     if id == ModuleId::BongoCat {
         return cfg.installed(id) && cfg.modules[&id];
     }
-    cfg.needs_listener(id)
+    cfg.configured(id)
 }
 
 fn module_exception(
@@ -94,8 +94,7 @@ fn module_exception(
         return None;
     }
     if status.compatibility_error.is_some() {
-        return (cfg.needs_listener(id) || cfg.modules.get(&id).copied().unwrap_or(false))
-            .then_some(("核心不匹配", true));
+        return module_enabled(cfg, id).then_some(("核心不匹配", true));
     }
     if id == ModuleId::BongoCat && cfg.modules[&id] && status.online {
         if !status.supports_pet {
@@ -116,7 +115,7 @@ fn module_exception(
         }
         return Some((status.pause_label().unwrap_or("启动中"), false));
     }
-    let app_only = !cfg.modules[&id] && cfg.needs_listener(id);
+    let app_only = !cfg.modules[&id] && module_enabled(cfg, id);
     if app_only {
         return Some(("仅按应用", false));
     }
@@ -856,6 +855,37 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn configured_modules_include_recording_suspended_and_app_only_entries() -> anyhow::Result<()> {
+        let mut cfg = Config::default();
+        let clipboard = ModuleId::ClipboardTools;
+        let bay = ModuleId::SuperDrag;
+        cfg.set_installed(bay, true)?;
+        cfg.set_enabled(bay, false)?;
+        cfg.app_profiles
+            .entry("editor.exe".into())
+            .or_default()
+            .modules
+            .insert(bay, true);
+        cfg.set_enabled(clipboard, true)?;
+        let enabled = |cfg: &Config| {
+            ModuleId::AVAILABLE
+                .into_iter()
+                .filter(|&id| module_enabled(cfg, id))
+                .collect::<Vec<_>>()
+        };
+        let before = enabled(&cfg);
+        assert!(before.contains(&bay) && before.contains(&clipboard));
+        cfg.recording_privacy = Some(Default::default());
+        assert_eq!(enabled(&cfg), before);
+        assert!(!cfg.needs_listener(clipboard) && !cfg.needs_listener(bay));
+        assert_eq!(
+            module_exception(&cfg, &Status::default(), false, bay),
+            Some(("仅按应用", false))
+        );
+        Ok(())
+    }
 
     #[::core::prelude::v1::test]
     fn privacy_suspension_is_not_reported_as_a_broken_module() -> anyhow::Result<()> {

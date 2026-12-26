@@ -346,6 +346,7 @@ impl Settings {
         }
         self.pending_global_pack = None;
         if self.gesture_tab == 0 {
+            self.controls.repair_template = None;
             // 模板和试画属于所有应用，切组时只替换组内表单，方便用同一笔对比。
             self.gesture_scope = Some(scope);
             self.controls.inputs.remove("新的应用组名称");

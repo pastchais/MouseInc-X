@@ -17,6 +17,22 @@ pub fn resolve_changes(
     merge_config(base, edited, current, Some(prefer_local))
 }
 
+pub(crate) fn normalized_snapshot(config: &Config) -> Result<Value> {
+    let mut value = serde_json::to_value(config)?;
+    if value.get("pet").is_none() {
+        value["pet"] = serde_json::to_value(&config.pet)?;
+    }
+    if value.get("pet_library").is_none() {
+        value["pet_library"] = serde_json::to_value(&config.pet_library)?;
+    }
+    for key in ["scenarios", "displays", "window_layouts", "layout_displays"] {
+        if value.get(key).is_none() {
+            value[key] = Value::Object(Default::default());
+        }
+    }
+    Ok(value)
+}
+
 fn merge_config(
     base: &Config,
     edited: &Config,
@@ -29,21 +45,11 @@ fn merge_config(
     if base == current {
         return Ok(edited.clone());
     }
-    let snapshot = |config: &Config| -> Result<Value> {
-        let mut value = serde_json::to_value(config)?;
-        value["pet"] = serde_json::to_value(&config.pet)?;
-        value["pet_library"] = serde_json::to_value(&config.pet_library)?;
-        value["scenarios"] = serde_json::to_value(&config.scenarios)?;
-        value["displays"] = serde_json::to_value(&config.displays)?;
-        value["window_layouts"] = serde_json::to_value(&config.window_layouts)?;
-        value["layout_displays"] = serde_json::to_value(&config.layout_displays)?;
-        Ok(value)
-    };
     let merged = merge(
         "",
-        Some(&snapshot(base)?),
-        Some(&snapshot(edited)?),
-        Some(&snapshot(current)?),
+        Some(&normalized_snapshot(base)?),
+        Some(&normalized_snapshot(edited)?),
+        Some(&normalized_snapshot(current)?),
         preference,
     )?;
     Ok(serde_json::from_value(
@@ -64,8 +70,9 @@ fn merge(
     if current == base {
         return Ok(edited.cloned());
     }
-    if let (Some(Value::Object(old)), Some(Value::Object(local)), Some(Value::Object(remote))) =
-        (base, edited, current)
+    if !path.starts_with("layout_displays.")
+        && let (Some(Value::Object(old)), Some(Value::Object(local)), Some(Value::Object(remote))) =
+            (base, edited, current)
     {
         let mut result = remote.clone();
         for key in old.keys().chain(local.keys()).collect::<BTreeSet<_>>() {
@@ -249,6 +256,40 @@ fn merge_gestures(
 mod tests {
     use super::*;
     use crate::config::{ThemeAppearance, load, save, save_changes};
+
+    #[test]
+    fn display_combinations_merge_per_layout_but_never_per_monitor() -> Result<()> {
+        let mut base = Config::default();
+        let name = "写作.区";
+        base.layout_displays
+            .insert(name.into(), BTreeMap::from([("A".into(), "1".into())]));
+        let mut local = base.clone();
+        local
+            .layout_displays
+            .get_mut(name)
+            .unwrap()
+            .insert("B".into(), "2".into());
+        let mut remote = base.clone();
+        remote
+            .layout_displays
+            .insert("阅读".into(), base.layout_displays[name].clone());
+        let merged = merge_changes(&base, &local, &remote)?;
+        assert_eq!(merged.layout_displays[name], local.layout_displays[name]);
+        assert!(merged.layout_displays.contains_key("阅读"));
+        remote
+            .layout_displays
+            .get_mut(name)
+            .unwrap()
+            .insert("C".into(), "3".into());
+        assert!(merge_changes(&base, &local, &remote).is_err());
+        for prefer_local in [true, false] {
+            let merged = resolve_changes(&base, &local, &remote, prefer_local)?;
+            let expected = if prefer_local { &local } else { &remote };
+            assert_eq!(merged.layout_displays[name], expected.layout_displays[name]);
+            assert!(merged.layout_displays.contains_key("阅读"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn stale_edits_keep_other_fields_and_reject_same_field_conflicts() -> Result<()> {

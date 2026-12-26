@@ -35,14 +35,21 @@ pub(super) fn back_ready(gesture: &config::GestureConfig) -> bool {
     })
 }
 
+fn is_back_action(actions: &[Action]) -> bool {
+    matches!(actions, [Action::SendKeys { keys }]
+    if crate::actions::hotkey_parse::parse(keys)
+        .is_ok_and(|chord| {
+            (chord.key == 166 && chord.modifiers == 0)
+                || (chord.key == 37 && chord.modifiers == 1)
+        }))
+}
+
 fn prepare_back(gesture: &mut config::GestureConfig) -> Result<()> {
     use crate::gesture::edit;
     if let Some(index) = edit::binding_index(&gesture.global_rules, "LEFT") {
         let rule = &gesture.global_rules[index];
         ensure!(
-            rule.valid
-                && matches!(rule.actions.as_slice(), [Action::SendKeys { keys }]
-            if crate::presentation::Operation::binding(keys) == crate::presentation::Operation::Back),
+            rule.valid && is_back_action(&rule.actions),
             "左划已自定义或停用，请在鼠标手势中选择后退动作"
         );
     } else {
@@ -159,7 +166,8 @@ impl Setup {
                 } else {
                     ensure!(
                         edge.up_actions == defaults.up_actions
-                            && edge.down_actions == defaults.down_actions,
+                            && edge.down_actions == defaults.down_actions
+                            && edge.press_actions == defaults.press_actions,
                         "左边缘已有自定义操作，未覆盖。请在边缘滚轮中选择音量调节"
                     );
                     edge.valid = true;
@@ -313,9 +321,6 @@ impl Settings {
             .select(&self.draft, pack, suite)?;
         self.reset_editor(next);
         if let Some(kind) = pack.practice() {
-            if pack == Pack::Back && !back_ready(&self.draft.gesture) {
-                bail!("先启用无修饰键的鼠标右键，选择「按应用切换」");
-            }
             self.start_practice(kind)?;
         }
         Ok(())

@@ -96,11 +96,18 @@ fn gesture(desktop: &mut Desktop, cfg: &Config, scope: usize) -> Result<()> {
             .context("练习的应用组已删除")?
             .name
     };
-    let prompt = if scope == 0 && super::super::setup::back_ready(settings)
-        && resolver::get_rule(&rules, "LEFT").is_some_and(|rule| matches!(
-            rule.rule.actions.as_slice(), [Action::SendKeys { keys }]
-                if crate::presentation::Operation::binding(keys) == crate::presentation::Operation::Back
-        )) {
+    let prompt = if scope == 0
+        && super::super::setup::back_ready(settings)
+        && resolver::get_rule(&rules, "LEFT").is_some_and(|rule| {
+            matches!(
+                    rule.rule.actions.as_slice(), [Action::SendKeys { keys }]
+                    if crate::actions::hotkey_parse::parse(keys)
+                    .is_ok_and(|chord| {
+                        (chord.key == 166 && chord.modifiers == 0)
+                            || (chord.key == 37 && chord.modifiers == 1)
+                    })
+            )
+        }) {
         format!("{scope_name} · 按住{button_text}画手势，右键左划试后退")
     } else {
         format!("{scope_name} · 按住{button_text}画手势")

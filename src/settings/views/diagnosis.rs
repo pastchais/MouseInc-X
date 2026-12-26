@@ -188,11 +188,22 @@ impl Settings {
             ));
         }
         let target = app.clone();
+        let existing = app_rules::profile_name(&self.draft, app).is_some();
         actions = actions.child(link_btn(
             cx,
             "probe-policy",
-            "应用规则",
-            move |settings| settings.correct_policy(&target),
+            if existing {
+                "应用规则"
+            } else {
+                "添加应用规则"
+            },
+            move |settings| {
+                ensure!(
+                    !existing || app_rules::profile_name(&settings.draft, &target).is_some(),
+                    "应用规则已删除"
+                );
+                settings.correct_policy(&target)
+            },
         ));
         let state = if !self.status.online {
             "核心离线"
