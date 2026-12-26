@@ -8,7 +8,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+        Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetLongPathNameW},
         System::Com::{
             CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ,
         },
@@ -120,12 +120,26 @@ impl Shortcut {
         Ok(())
     }
 
+    fn matches_program(&self, target: &Path) -> Result<bool> {
+        if storage::paths_equal(target, &self.program) {
+            return Ok(true);
+        }
+        let current = HSTRING::from(self.program.as_os_str());
+        let mut expanded = vec![0; 32768];
+        let length = unsafe { GetLongPathNameW(&current, Some(&mut expanded)) } as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error()).context("无法展开当前程序路径");
+        }
+        ensure!(length < expanded.len(), "当前程序路径过长");
+        let program = PathBuf::from(OsString::from_wide(&expanded[..length]));
+        Ok(storage::paths_equal(target, &program))
+    }
+
     fn status(&self, file: &Path) -> Result<Status> {
         Ok(match Self::load(file)? {
             None => Status::Off,
             Some(entry)
-                if storage::paths_equal(&entry.program, &self.program)
-                    && entry.arguments == self.arguments =>
+                if entry.arguments == self.arguments && self.matches_program(&entry.program)? =>
             {
                 Status::On
             }
@@ -181,6 +195,7 @@ pub(super) fn set(config: &Path, expected: &Status, enable: bool) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
     use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 
     #[test]
@@ -197,13 +212,20 @@ mod tests {
         let file = directory.path().join(NAME);
         let program = directory.path().join("带 空格的应用.exe");
         fs::write(&program, b"test")?;
+        let mut short = vec![0; 32768];
+        let input = HSTRING::from(program.as_os_str());
+        let length = unsafe { GetShortPathNameW(&input, Some(&mut short)) } as usize;
+        assert!((1..short.len()).contains(&length));
         let original = Shortcut {
-            program,
+            program: OsString::from_wide(&short[..length]).into(),
             arguments: String::new(),
         };
         assert_eq!(original.status(&file)?, Status::Off);
         original.change(&file, &Status::Off, true)?;
         assert_eq!(original.status(&file)?, Status::On);
+        let saved = Shortcut::load(&file)?.unwrap();
+        assert_eq!(saved.program.canonicalize()?, program.canonicalize()?);
+        assert_eq!(saved.arguments, original.arguments);
         assert!(original.change(&file, &Status::Off, false).is_err());
         let replacement = Shortcut {
             program: directory.path().join("新版本.exe"),
@@ -211,10 +233,14 @@ mod tests {
         };
         fs::write(&replacement.program, b"new")?;
         let different = replacement.status(&file)?;
-        assert_eq!(different, Status::Different(original.program.clone()));
+        assert_eq!(different, Status::Different(saved.program));
         replacement.change(&file, &different, true)?;
-        assert_eq!(Shortcut::load(&file)?, Some(replacement));
         let entry = Shortcut::load(&file)?.unwrap();
+        assert_eq!(
+            entry.program.canonicalize()?,
+            replacement.program.canonicalize()?
+        );
+        assert_eq!(entry.arguments, replacement.arguments);
         entry.change(&file, &Status::On, false)?;
         assert!(!file.exists());
         fs::write(&file, b"unowned")?;
