@@ -64,6 +64,7 @@ impl Icons {
         match item {
             RadialItem::Action {
                 action: Action::LaunchOrSwitch { path, .. },
+                disabled: false,
                 ..
             }
             | RadialItem::Window { path, .. }

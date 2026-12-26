@@ -29,9 +29,13 @@ pub struct Config {
     #[serde(default)]
     pub window_enhance: WindowEnhanceConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub window_layouts: BTreeMap<String, Vec<WindowSlot>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub displays: BTreeMap<String, DisplayOverrides>,
     #[serde(default)]
     pub clipboard: ClipboardConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_privacy: Option<RecordingPrivacy>,
     #[serde(default)]
     pub demo_shortcuts: BTreeSet<crate::presentation::Shortcut>,
     #[serde(default)]
@@ -567,6 +571,8 @@ pub enum RadialItem {
     Action {
         label: String,
         action: Action,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        disabled: bool,
     },
     SubMenu {
         label: String,
@@ -1314,6 +1320,25 @@ impl Default for WindowEnhanceConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowSlot {
+    pub program: String,
+    pub class_name: String,
+    pub monitor: String,
+    pub work: [i32; 2],
+    pub offset: [i32; 2],
+    pub size: [i32; 2],
+    pub maximized: bool,
+    pub choose_window: bool,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RecordingPrivacy {
+    pub restore: BTreeMap<ModuleId, bool>,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClipboardConfig {
@@ -1343,6 +1368,7 @@ pub fn item(label: &str, action: Action) -> RadialItem {
     RadialItem::Action {
         label: label.into(),
         action,
+        disabled: false,
     }
 }
 fn page(name: &str, items: Vec<RadialItem>) -> Page {
@@ -1510,7 +1536,9 @@ impl Default for Config {
             wheel_edge: WheelEdgeConfig::default(),
             hot_corner: HotCornerConfig::default(),
             window_enhance: WindowEnhanceConfig::default(),
+            window_layouts: BTreeMap::new(),
             clipboard: ClipboardConfig::default(),
+            recording_privacy: None,
             demo_shortcuts: BTreeSet::new(),
             live_echo: Default::default(),
             drag_tools: Default::default(),

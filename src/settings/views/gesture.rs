@@ -61,6 +61,61 @@ pub(super) fn thumbnail(points: &[[f32; 2]], cx: &App) -> Div {
     tile.child(gesture_canvas::trace_preview(points, true, cx))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GestureRow {
+    Rule(usize),
+    InheritedHeading(usize),
+    Inherited(usize),
+    Empty,
+    TemplateHeading,
+    Template(usize),
+}
+
+fn gesture_rows(
+    gesture: &config::GestureConfig,
+    scope: usize,
+    effective: &BTreeMap<String, resolver::ResolvedRule>,
+    filter: &str,
+) -> Vec<GestureRow> {
+    let matches = |rule: &GestureRule| {
+        filter.is_empty()
+            || rule.sign.to_lowercase().contains(filter)
+            || rule.name.to_lowercase().contains(filter)
+    };
+    let rules = edit::rules(gesture, scope);
+    let mut rows = Vec::with_capacity(rules.len() + gesture.templates.len() + 2);
+    for (index, rule) in rules.iter().enumerate() {
+        if matches(rule) {
+            rows.push(GestureRow::Rule(index));
+        }
+    }
+    if scope > 0 {
+        let header = rows.len();
+        rows.push(GestureRow::InheritedHeading(0));
+        for resolved in effective.values() {
+            if resolved.scope == 0 && matches(&resolved.rule) {
+                rows.push(GestureRow::Inherited(resolved.index));
+            }
+        }
+        let count = rows.len() - header - 1;
+        if count > 0 {
+            rows[header] = GestureRow::InheritedHeading(count);
+        } else {
+            rows.pop();
+        }
+    }
+    if rows.is_empty() {
+        rows.push(GestureRow::Empty);
+    }
+    rows.push(GestureRow::TemplateHeading);
+    for (index, template) in gesture.templates.iter().enumerate() {
+        if filter.is_empty() || template.sign.to_lowercase().contains(filter) {
+            rows.push(GestureRow::Template(index));
+        }
+    }
+    rows
+}
+
 impl Settings {
     fn trigger_editor(&self, scope: usize, cx: &Context<Self>) -> Div {
         let gesture = &self.draft.gesture;
@@ -862,7 +917,9 @@ impl Settings {
     ) -> Div {
         let mut right = col().gap_2();
         let rule_label = rule.name.clone();
-        if selected_scope > 0 {
+        if selected_scope == 0 && self.trial_app.is_some() {
+            right = right.child(note("全局修改将影响所有继承此规则的应用", cx));
+        } else if selected_scope > 0 {
             let apps = &self.draft.gesture.app_groups[selected_scope - 1].match_apps;
             if apps.len() > 1 {
                 right = right.child(note(format!("共享组修改将影响 {}", apps.join("、")), cx));
@@ -1061,13 +1118,255 @@ impl Settings {
         right
     }
 
+    fn gesture_rule_row(
+        &self,
+        selected_scope: usize,
+        index: usize,
+        effective: &BTreeMap<String, resolver::ResolvedRule>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let Some(rule) = edit::rules(&self.draft.gesture, selected_scope).get(index) else {
+            return div().into_any_element();
+        };
+        let selected = self.gesture_rule == Some(index);
+        let resolved = resolver::get_rule(effective, &rule.sign);
+        let conflict = rule.valid && resolved.is_some_and(|r| !r.same_scope_conflicts.is_empty());
+        let overridden_note = if selected_scope > 0 && rule.valid {
+            resolved
+                .filter(|resolved| resolved.index == index && !resolved.overridden.is_empty())
+                .map(|r| format!("覆写 {}", r.overridden.join("、")))
+        } else {
+            None
+        };
+        let has_unsupported = rule
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::LegacyUnsupported { .. }));
+        let summary = match rule.actions.as_slice() {
+            [Action::SendKeys { keys }] => keys.clone(),
+            [action] => Self::action_summary(action),
+            [] => "无动作".into(),
+            actions => format!("{} 个动作", actions.len()),
+        };
+        let mut labels = col().gap_0().flex_1().child(
+            row()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .when(selected, |label| {
+                            label
+                                .text_color(cx.theme().sidebar_accent_foreground)
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .child(if rule.name.is_empty() {
+                            rule.sign.clone()
+                        } else {
+                            rule.name.clone()
+                        }),
+                )
+                .when(summary != rule.name, |line| {
+                    line.child(note(summary, cx).max_w(relative(0.46)).truncate())
+                }),
+        );
+        let wheel = edit::wheel_index(&rule.sign);
+        if wheel.is_none() && self.template_points(&rule.sign).is_empty() {
+            labels = labels.child(note("缺少模板", cx).text_color(cx.theme().danger));
+        }
+        if let Some(overridden) = overridden_note {
+            labels = labels.child(note(overridden, cx));
+        }
+        if conflict {
+            labels = labels.child(note("重复绑定，首条生效", cx).text_color(cx.theme().danger));
+        }
+        if has_unsupported {
+            labels = labels.child(note("旧版待适配", cx).text_color(cx.theme().danger));
+        }
+        let hover_bg = cx.theme().accent;
+        let sign = rule.sign.clone();
+        let name = rule.name.clone();
+        let entry = row()
+            .id(("grule-row", index))
+            .px_2()
+            .py_1()
+            .min_h(px(42.))
+            .min_w_0()
+            .rounded_md()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .when(!rule.valid, |entry| {
+                entry.text_color(cx.theme().muted_foreground)
+            })
+            .when(selected, |entry| entry.bg(cx.theme().sidebar_accent))
+            .when(!selected, move |entry| {
+                entry.hover(move |entry| entry.bg(hover_bg))
+            })
+            .on_hover(cx.listener(move |state, on, _, cx| {
+                if *on
+                    && state.gesture_tab == 0
+                    && !state.recording_preview
+                    && !state.gesture_drawing
+                {
+                    state.preview_rule(&sign, &name);
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |state, _, _, cx| {
+                if state.gesture_tab != 1 || state.gesture_rule != Some(index) {
+                    state.choose_rule(Some(index));
+                    cx.notify();
+                }
+            }));
+        let entry = if let Some(direction) = wheel {
+            let label = if direction == 0 { "轮↑" } else { "轮↓" };
+            entry.child(
+                row()
+                    .w(px(34.))
+                    .justify_center()
+                    .text_color(cx.theme().primary)
+                    .child(label),
+            )
+        } else {
+            entry.child(self.gif_thumb(
+                format!("rule-{selected_scope}-{index}"),
+                &rule.sign,
+                &rule.name,
+                self.template_points(&rule.sign),
+                cx,
+            ))
+        };
+        entry.child(labels).into_any_element()
+    }
+
+    fn gesture_list_row(
+        &self,
+        selected_scope: usize,
+        item: GestureRow,
+        effective: &BTreeMap<String, resolver::ResolvedRule>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let scope_rules = edit::rules(&self.draft.gesture, selected_scope);
+        match item {
+            GestureRow::Rule(index) => self.gesture_rule_row(selected_scope, index, effective, cx),
+            GestureRow::Empty => note("暂无规则", cx).into_any_element(),
+            GestureRow::InheritedHeading(count) => div()
+                .flex_shrink_0()
+                .pt_2()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(note(format!("继承自全局的有效规则（{count} 条）"), cx))
+                .into_any_element(),
+            GestureRow::Inherited(index) => {
+                let Some(rule) = self.draft.gesture.global_rules.get(index) else {
+                    return div().into_any_element();
+                };
+                let sign = &rule.sign;
+                let inherited_sign = sign.clone();
+                let bound = edit::binding_index(scope_rules, sign).is_some();
+                row()
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .justify_between()
+                    .child(self.preview_row(sign, &rule.name, cx))
+                    .child(button(
+                        cx,
+                        format!("local-{sign}"),
+                        if bound {
+                            "编辑本组"
+                        } else {
+                            "在本组覆盖"
+                        },
+                        move |s| s.bind_gesture(selected_scope, Some(&inherited_sign)),
+                    ))
+                    .into_any_element()
+            }
+            GestureRow::TemplateHeading => row()
+                .justify_between()
+                .pt_2()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .flex_shrink_0()
+                .child(heading("手势模板"))
+                .child(button(cx, "new-gesture-template", "新增模板", |s| {
+                    s.trial_app = None;
+                    s.choose_template(None);
+                    Ok(())
+                }))
+                .into_any_element(),
+            GestureRow::Template(index) => {
+                let Some(template) = self.draft.gesture.templates.get(index) else {
+                    return div().into_any_element();
+                };
+                let sign = template.sign.clone();
+                let local = scope_rules
+                    .iter()
+                    .any(|r| r.sign.eq_ignore_ascii_case(&sign));
+                let hover_bg = cx.theme().accent;
+                row()
+                    .flex_shrink_0()
+                    .justify_between()
+                    .child(
+                        row()
+                            .id(("gesture-template", index))
+                            .flex_1()
+                            .min_w_0()
+                            .p_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(hover_bg))
+                            .when(self.gesture_template == Some(index), |d| {
+                                d.bg(cx.theme().sidebar_accent)
+                            })
+                            .child(self.gif_thumb(
+                                format!("tpl-{index}"),
+                                &template.sign,
+                                "",
+                                &template.points,
+                                cx,
+                            ))
+                            .child(div().min_w_0().truncate().child(template.sign.clone()))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.trial_app = None;
+                                s.choose_template(Some(index));
+                                cx.notify();
+                            })),
+                    )
+                    .child(link_btn(
+                        cx,
+                        format!("bind-template-{index}"),
+                        if local {
+                            "编辑规则"
+                        } else {
+                            "绑定动作"
+                        },
+                        move |s| s.bind_gesture(selected_scope, Some(&sign)),
+                    ))
+                    .into_any_element()
+            }
+        }
+    }
+
     pub fn gesture(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
+        if let Some((app, rule)) = &self.gesture_choice {
+            return card(cx)
+                .child(heading(format!(
+                    "{app} · {} · {}",
+                    rule.rule.name, rule.rule.sign
+                )))
+                .child(self.app_rule_actions(app, rule, cx))
+                .child(link_btn(cx, "cancel-rule-choice", "返回试画", |state| {
+                    state.gesture_choice = None;
+                    Ok(())
+                }));
+        }
         let selected_scope = self
             .gesture_scope
             .unwrap_or(0)
             .min(self.draft.gesture.app_groups.len());
         self.gesture_scope = Some(selected_scope);
-        let effective = resolver::resolve_scope(&self.draft, selected_scope);
+        let effective = std::rc::Rc::new(resolver::resolve_scope(&self.draft, selected_scope));
         let rule_count = edit::rules(&self.draft.gesture, selected_scope).len();
         self.gesture_template = self
             .gesture_template
@@ -1234,284 +1533,78 @@ impl Settings {
 
         let scope_rules = edit::rules(&self.draft.gesture, selected_scope);
 
-        let mut rows = Vec::new();
-        let mut selected_row = 0;
-        for (index, rule) in scope_rules.iter().enumerate() {
-            if !filter.is_empty()
-                && !rule.sign.to_lowercase().contains(&filter)
-                && !rule.name.to_lowercase().contains(&filter)
-            {
-                continue;
-            }
-            let selected = self.gesture_rule == Some(index);
-            if selected {
-                selected_row = rows.len();
-            }
-            let resolved = resolver::get_rule(&effective, &rule.sign);
-            let conflict =
-                rule.valid && resolved.is_some_and(|r| !r.same_scope_conflicts.is_empty());
-            let overridden_note = if selected_scope > 0 && rule.valid {
-                resolved
-                    .filter(|resolved| resolved.index == index && !resolved.overridden.is_empty())
-                    .map(|r| format!("覆写 {}", r.overridden.join("、")))
-            } else {
-                None
-            };
-            let has_unsupported = rule
-                .actions
-                .iter()
-                .any(|a| matches!(a, Action::LegacyUnsupported { .. }));
-            let summary = match rule.actions.as_slice() {
-                [Action::SendKeys { keys }] => keys.clone(),
-                [action] => Self::action_summary(action),
-                [] => "无动作".into(),
-                actions => format!("{} 个动作", actions.len()),
-            };
-            let mut labels = col().gap_0().flex_1().child(
-                row()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .when(selected, |label| {
-                                label
-                                    .text_color(cx.theme().sidebar_accent_foreground)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .child(if rule.name.is_empty() {
-                                rule.sign.clone()
-                            } else {
-                                rule.name.clone()
-                            }),
-                    )
-                    .when(summary != rule.name, |line| {
-                        line.child(note(summary, cx).max_w(relative(0.46)).truncate())
-                    }),
-            );
-            let wheel = edit::wheel_index(&rule.sign);
-            if wheel.is_none() && self.template_points(&rule.sign).is_empty() {
-                labels = labels.child(note("缺少模板", cx).text_color(cx.theme().danger));
-            }
-            if let Some(overridden) = overridden_note {
-                labels = labels.child(note(overridden, cx));
-            }
-            if conflict {
-                labels = labels.child(note("重复绑定，首条生效", cx).text_color(cx.theme().danger));
-            }
-            if has_unsupported {
-                labels = labels.child(note("旧版待适配", cx).text_color(cx.theme().danger));
-            }
-            let hover_bg = cx.theme().accent;
-            let sign = rule.sign.clone();
-            let name = rule.name.clone();
-            let entry = row()
-                .id(("grule-row", index))
-                .px_2()
-                .py_1()
-                .min_h(px(42.))
-                .min_w_0()
-                .rounded_md()
-                .flex_shrink_0()
-                .cursor_pointer()
-                .when(!rule.valid, |entry| {
-                    entry.text_color(cx.theme().muted_foreground)
-                })
-                .when(selected, |entry| entry.bg(cx.theme().sidebar_accent))
-                .when(!selected, move |entry| {
-                    entry.hover(move |entry| entry.bg(hover_bg))
-                })
-                .on_hover(cx.listener(move |state, on, _, cx| {
-                    if *on
-                        && state.gesture_tab == 0
-                        && !state.recording_preview
-                        && !state.gesture_drawing
-                    {
-                        state.preview_rule(&sign, &name);
-                        cx.notify();
-                    }
-                }))
-                .on_click(cx.listener(move |state, _, _, cx| {
-                    if state.gesture_tab != 1 || state.gesture_rule != Some(index) {
-                        state.choose_rule(Some(index));
-                        cx.notify();
-                    }
-                }));
-            let entry = if let Some(direction) = wheel {
-                let label = if direction == 0 { "轮↑" } else { "轮↓" };
-                entry.child(
-                    row()
-                        .w(px(34.))
-                        .justify_center()
-                        .text_color(cx.theme().primary)
-                        .child(label),
-                )
-            } else {
-                entry.child(self.gif_thumb(
-                    format!("rule-{selected_scope}-{index}"),
-                    &rule.sign,
-                    &rule.name,
-                    self.template_points(&rule.sign),
-                    cx,
-                ))
-            };
-            rows.push(entry.child(labels).into_any_element());
-        }
-
-        if selected_scope > 0 {
-            let inherited: Vec<_> = effective
-                .iter()
-                .filter(|(sign, r)| {
-                    r.scope == 0
-                        && (filter.is_empty()
-                            || sign.to_lowercase().contains(&filter)
-                            || r.rule.name.to_lowercase().contains(&filter))
-                })
-                .collect();
-            if !inherited.is_empty() {
-                rows.push(
-                    div()
-                        .flex_shrink_0()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .child(note(
-                            format!("继承自全局的有效规则（{} 条）", inherited.len()),
-                            cx,
-                        ))
-                        .into_any_element(),
-                );
-                for (sign, resolved) in inherited {
-                    let inherited_sign = sign.clone();
-                    let bound = edit::binding_index(scope_rules, sign).is_some();
-                    rows.push(
-                        row()
-                            .flex_shrink_0()
-                            .min_w_0()
-                            .justify_between()
-                            .child(self.preview_row(sign, &resolved.rule.name, cx))
-                            .child(button(
-                                cx,
-                                format!("local-{sign}"),
-                                if bound {
-                                    "编辑本组"
-                                } else {
-                                    "在本组覆盖"
-                                },
-                                move |s| s.bind_gesture(selected_scope, Some(&inherited_sign)),
-                            ))
-                            .into_any_element(),
-                    );
-                }
-            }
-        }
-
-        if scope_rules.is_empty() && effective.is_empty() {
-            rows.push(note("暂无规则", cx).into_any_element());
-        }
-        if self.gesture_tab == 0 {
-            selected_row = rows.len();
-        }
-        rows.push(
-            row()
-                .justify_between()
-                .pt_2()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .flex_shrink_0()
-                .child(heading("手势模板"))
-                .child(button(cx, "new-gesture-template", "新增模板", |s| {
-                    s.trial_app = None;
-                    s.choose_template(None);
-                    Ok(())
-                }))
-                .into_any_element(),
-        );
-        for (index, template) in self.draft.gesture.templates.iter().enumerate() {
-            if !template.sign.to_lowercase().contains(&filter) {
-                continue;
-            }
-            if self.gesture_template == Some(index) {
-                selected_row = rows.len();
-            }
-            let sign = template.sign.clone();
-            let local = scope_rules
-                .iter()
-                .any(|r| r.sign.eq_ignore_ascii_case(&sign));
-            let hover_bg = cx.theme().accent;
-            rows.push(
-                row()
-                    .flex_shrink_0()
-                    .justify_between()
-                    .child(
-                        row()
-                            .id(("gesture-template", index))
-                            .flex_1()
-                            .min_w_0()
-                            .p_2()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .hover(move |d| d.bg(hover_bg))
-                            .when(self.gesture_template == Some(index), |d| {
-                                d.bg(cx.theme().sidebar_accent)
-                            })
-                            .child(self.gif_thumb(
-                                format!("tpl-{index}"),
-                                &template.sign,
-                                "",
-                                &template.points,
-                                cx,
-                            ))
-                            .child(div().min_w_0().truncate().child(template.sign.clone()))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.trial_app = None;
-                                s.choose_template(Some(index));
-                                cx.notify();
-                            })),
-                    )
-                    .child(link_btn(
-                        cx,
-                        format!("bind-template-{index}"),
-                        if local {
-                            "编辑规则"
-                        } else {
-                            "绑定动作"
-                        },
-                        move |s| s.bind_gesture(selected_scope, Some(&sign)),
-                    ))
-                    .into_any_element(),
-            );
-        }
+        let rows = gesture_rows(&self.draft.gesture, selected_scope, &effective, &filter);
+        let selected = match (self.gesture_template, self.gesture_rule) {
+            (Some(index), _) => Some(GestureRow::Template(index)),
+            _ if self.gesture_tab == 0 && filter.is_empty() => Some(GestureRow::TemplateHeading),
+            (_, Some(index)) => Some(GestureRow::Rule(index)),
+            _ => None,
+        };
+        let selected_row = selected
+            .and_then(|selected| rows.iter().position(|row| *row == selected))
+            .unwrap_or(0);
+        let viewport_width = win.viewport_size().width;
         let scroll = win
             .use_keyed_state(("gesture-list", selected_scope), cx, |_, _| {
-                (ScrollHandle::new(), None)
+                (
+                    ListState::new(0, ListAlignment::Top, px(90.)),
+                    None,
+                    String::new(),
+                    px(0.),
+                )
             })
-            .update(cx, |(scroll, previous), _| {
-                if previous.replace(selected_row) != Some(selected_row) {
-                    if (scroll.top_item()..=scroll.bottom_item()).contains(&selected_row) {
-                        scroll.scroll_to_item(selected_row);
+            .update(cx, |(scroll, previous, last_filter, last_width), _| {
+                let reset = scroll.item_count() != rows.len() || *last_filter != filter;
+                if reset {
+                    scroll.reset_with_uniform_height(rows.len(), px(46.));
+                    *last_filter = filter;
+                }
+                if *last_width != viewport_width {
+                    *last_width = viewport_width;
+                    let state = scroll.clone();
+                    win.on_next_frame(move |window, _| {
+                        state.with_uniform_item_height(px(46.));
+                        window.refresh();
+                    });
+                }
+                if previous.replace(selected_row) != Some(selected_row) || reset {
+                    if !reset && scroll.bounds_for_item(selected_row).is_some() {
+                        scroll.scroll_to_reveal_item(selected_row);
                     } else {
-                        scroll.scroll_to_top_of_item(selected_row.saturating_sub(1));
+                        scroll.scroll_to(ListOffset {
+                            item_ix: selected_row.saturating_sub(1),
+                            offset_in_item: px(0.),
+                        });
                     }
                 }
                 scroll.clone()
             });
-        let rows = col()
-            .absolute()
-            .inset_0()
-            .gap(px(2.))
-            .pr_2()
-            .id(("gesture-rows", selected_scope))
-            .track_scroll(&scroll)
-            .overflow_y_scroll()
-            .children(rows);
+        let rules = effective.clone();
+        let contents = gpui_kit::list(
+            scroll.clone(),
+            cx.processor(move |settings, index: usize, _, cx| {
+                let Some(item) = rows.get(index) else {
+                    return div().into_any_element();
+                };
+                div()
+                    .w_full()
+                    .pr_2()
+                    .pb(px(2.))
+                    .child(settings.gesture_list_row(selected_scope, *item, &rules, cx))
+                    .into_any_element()
+            }),
+        )
+        .size_full();
         let list = list.child(
             div()
                 .relative()
                 .flex_1()
                 .min_h(px(394.).min(win.viewport_size().height - px(280.)))
-                .child(ScrollBounce::new("gesture-scroll", &scroll, rows))
+                .child(div().absolute().inset_0().child(ScrollBounce::new(
+                    "gesture-scroll",
+                    &scroll,
+                    contents,
+                )))
                 .child(Scrollbar::vertical(&scroll).mode(ScrollbarMode::Always)),
         );
         let mut right = col()
@@ -1736,4 +1829,50 @@ impl Settings {
         }
         root
     }
+}
+
+#[::core::prelude::v1::test]
+fn filtered_gestures_keep_original_indices_and_inherited_rules() {
+    let mut config = Config::default();
+    let inherited = config
+        .gesture
+        .global_rules
+        .iter()
+        .position(|rule| rule.sign == "LEFT")
+        .unwrap();
+    let template = config
+        .gesture
+        .templates
+        .iter()
+        .position(|item| item.sign == "LEFT")
+        .unwrap();
+    config.gesture.app_groups.push(GestureAppGroup {
+        name: "示例".into(),
+        match_apps: vec!["editor.exe".into()],
+        ignore_global: false,
+        rules: (0..1000)
+            .map(|index| GestureRule {
+                sign: format!("CUSTOM-{index}"),
+                name: format!("窗口 {index}"),
+                valid: false,
+                actions: Vec::new(),
+            })
+            .collect(),
+    });
+    let effective = resolver::resolve_scope(&config, 1);
+    let by_name = gesture_rows(&config.gesture, 1, &effective, "窗口 999");
+    assert_eq!(
+        by_name,
+        [GestureRow::Rule(999), GestureRow::TemplateHeading]
+    );
+    let by_sign = gesture_rows(&config.gesture, 1, &effective, "left");
+    assert!(by_sign.contains(&GestureRow::Inherited(inherited)));
+    assert!(by_sign.contains(&GestureRow::Template(template)));
+    assert!(matches!(by_sign.first(), Some(GestureRow::InheritedHeading(count)) if *count > 0));
+    let all = gesture_rows(&config.gesture, 1, &effective, "");
+    assert_eq!(all[999], GestureRow::Rule(999));
+    assert_eq!(
+        all.len(),
+        1002 + effective.len() + config.gesture.templates.len()
+    );
 }

@@ -49,35 +49,38 @@ fn push_scope_rules(
     rules: &[GestureRule],
 ) {
     for (index, rule) in rules.iter().enumerate().filter(|(_, rule)| rule.valid) {
-        let existing_key = if out.contains_key(&rule.sign) {
-            Some(rule.sign.clone())
-        } else {
-            out.keys()
-                .find(|key| key.eq_ignore_ascii_case(&rule.sign))
-                .cloned()
-        };
-        match existing_key.and_then(|key| out.get_mut(&key)) {
-            None => {
-                out.insert(
-                    rule.sign.clone(),
-                    ResolvedRule {
-                        rule: rule.clone(),
-                        source: source.into(),
-                        scope,
-                        index,
-                        overridden: vec![],
-                        same_scope_conflicts: vec![],
-                    },
-                );
+        use std::collections::btree_map::Entry;
+        match out.entry(rule.sign.to_ascii_uppercase()) {
+            Entry::Vacant(slot) => {
+                slot.insert(ResolvedRule {
+                    rule: rule.clone(),
+                    source: source.into(),
+                    scope,
+                    index,
+                    overridden: vec![],
+                    same_scope_conflicts: vec![],
+                });
             }
-            Some(entry) if entry.scope == scope => {
-                entry.same_scope_conflicts.push(rule.name.clone());
-            }
-            Some(entry) => {
-                entry.overridden.push(format!("{source} · {}", rule.name));
+            Entry::Occupied(mut slot) => {
+                let entry = slot.get_mut();
+                if entry.scope == scope {
+                    entry.same_scope_conflicts.push(rule.name.clone());
+                } else {
+                    entry.overridden.push(format!("{source} · {}", rule.name));
+                }
             }
         }
     }
+}
+
+fn original_signs(rules: BTreeMap<String, ResolvedRule>) -> BTreeMap<String, ResolvedRule> {
+    if rules.iter().all(|(key, rule)| key == &rule.rule.sign) {
+        return rules;
+    }
+    rules
+        .into_values()
+        .map(|rule| (rule.rule.sign.clone(), rule))
+        .collect()
 }
 
 pub fn blocked_reason(config: &Config, process: &str) -> Option<&'static str> {
@@ -89,6 +92,7 @@ pub fn blocked_reason(config: &Config, process: &str) -> Option<&'static str> {
         crate::config::ModulePolicySource::NotAdded => Some("模块未添加"),
         crate::config::ModulePolicySource::UnknownProcess => Some("无法识别前台应用"),
         crate::config::ModulePolicySource::ExclusionList => Some("已排除"),
+        crate::config::ModulePolicySource::RecordingPrivacy => Some("录屏保护中"),
         crate::config::ModulePolicySource::ApplicationRule => Some("应用规则已禁用"),
         crate::config::ModulePolicySource::Scenario => Some("自动场景已关闭手势"),
         crate::config::ModulePolicySource::GlobalDefault => Some("全局开关已关闭"),
@@ -99,13 +103,11 @@ pub fn blocked_reason(config: &Config, process: &str) -> Option<&'static str> {
 /// Resolve effective gesture rules for a runtime foreground process name.
 /// Passing `None` resolves global rules directly.
 pub fn resolve(config: &Config, process: Option<&str>) -> BTreeMap<String, ResolvedRule> {
-    let mut out = BTreeMap::new();
     let Some(name) = process.filter(|s| !s.is_empty()) else {
-        push_scope_rules(&mut out, 0, "全局", &config.gesture.global_rules);
-        return out;
+        return resolve_scope(config, 0);
     };
     if blocked_reason(config, name).is_some() {
-        return out;
+        return BTreeMap::new();
     }
     configured(config, name)
 }
@@ -127,7 +129,7 @@ pub fn configured(config: &Config, name: &str) -> BTreeMap<String, ResolvedRule>
     if include_global {
         push_scope_rules(&mut out, 0, "全局", &config.gesture.global_rules);
     }
-    out
+    original_signs(out)
 }
 
 /// Resolve effective gesture rules for a UI scope (`0` = global, `1..` = 1-based app_group index).
@@ -136,7 +138,7 @@ pub fn resolve_scope(config: &Config, scope: usize) -> BTreeMap<String, Resolved
     let mut out = BTreeMap::new();
     if scope == 0 {
         push_scope_rules(&mut out, 0, "全局", &config.gesture.global_rules);
-        return out;
+        return original_signs(out);
     }
     let Some(group) = config.gesture.app_groups.get(scope - 1) else {
         return out;
@@ -145,7 +147,7 @@ pub fn resolve_scope(config: &Config, scope: usize) -> BTreeMap<String, Resolved
     if !group.ignore_global {
         push_scope_rules(&mut out, 0, "全局", &config.gesture.global_rules);
     }
-    out
+    original_signs(out)
 }
 
 #[cfg(test)]
@@ -288,6 +290,7 @@ mod tests {
                 actions: vec![],
             }],
         });
+        assert!(resolve(&c, None).contains_key("up"));
         let resolved = resolve(&c, Some("chrome.exe"));
         assert_eq!(resolved.len(), 1);
         assert_eq!(get_rule(&resolved, "up").unwrap().rule.name, "浏览器向上");

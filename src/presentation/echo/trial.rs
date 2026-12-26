@@ -42,7 +42,7 @@ impl Trial {
         let Some(vk) = key_code(&stroke.key) else {
             return changed;
         };
-        let filter = Filter::new(cfg.live_echo.scope, &cfg.demo_shortcuts);
+        let filter = Filter::for_config(cfg);
         self.keys.event(vk, down, repeat, false, Some(filter), now) || changed
     }
 

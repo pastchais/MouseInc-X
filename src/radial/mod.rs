@@ -553,10 +553,12 @@ impl Radial {
             return Ok(None);
         };
         let pages = match item {
-            RadialItem::Action { action, .. } => {
-                let ctx = s.ctx.clone();
+            RadialItem::Action {
+                action, disabled, ..
+            } => {
+                let choice = (!disabled).then(|| (s.ctx.clone(), action));
                 self.close()?;
-                return Ok(Some((ctx, action)));
+                return Ok(choice);
             }
             RadialItem::Window { hwnd, .. } => {
                 let ctx = s.ctx.clone();

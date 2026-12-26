@@ -234,6 +234,13 @@ fn label(key: &str) -> &str {
         "app_volume" => "Ctrl 调节前台应用音量",
         "monitor_brightness" => "Shift 调节显示器亮度",
         "taskbar_switch" => "任务栏滚轮切换窗口",
+        "window_layouts" => "窗口布局快照",
+        "program" => "程序路径",
+        "class_name" => "窗口类",
+        "work" => "屏幕工作区",
+        "offset" => "相对位置",
+        "maximized" => "最大化",
+        "choose_window" => "手动匹配窗口",
         "snap" => "拖动窗口吸附",
         "columns" => "分屏列宽",
         "rows" => "分屏行高",
@@ -268,6 +275,7 @@ fn label(key: &str) -> &str {
         "Free" => "自由位置",
         "extensions" => "动作扩展",
         "enabled" => "启用",
+        "disabled" => "停用",
         "actions" => "动作",
         "pointer" => "指针",
         "gesture" => "鼠标手势",
@@ -283,6 +291,8 @@ fn label(key: &str) -> &str {
         "Code" => "VS Code",
         "Window" => "窗口布局",
         "Media" => "媒体控制",
+        "recording_privacy" => "录屏隐私保护",
+        "restore" => "结束录屏时还原",
         "demo_shortcuts" => "自定义快捷键",
         "live_echo" => "键鼠回显",
         "keyboard" => "键盘键帽",
@@ -395,6 +405,11 @@ fn label(key: &str) -> &str {
         "templates" => "手势模板",
         "global_rules" => "全局规则",
         "app_groups" => "应用组",
+        "match_apps" => "匹配应用",
+        "ignore_global" => "忽略全局规则",
+        "sign" => "手势标识",
+        "points" => "轨迹坐标",
+        "valid" => "规则",
         "trace_width" => "轨迹线宽",
         "trace_color" => "轨迹颜色",
         "fail_color" => "失败颜色",
@@ -714,7 +729,9 @@ fn visit(out: &mut Vec<DiffEntry>, path: &str, key: &str, a: &Value, b: &Value) 
                     "键帽停留时间"
                 } else if matches!(key, "profiles" | "app_profiles") {
                     k.as_str()
-                } else if key == "extensions" && k == "name" {
+                } else if matches!(key, "extensions" | "rules" | "global_rules" | "app_groups")
+                    && k == "name"
+                {
                     "名称"
                 } else if path == "键鼠回显" && k == "actions" {
                     "手势与动作名称"

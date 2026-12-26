@@ -178,8 +178,7 @@ struct WheelSettings {
 struct EdgeHookState {
     hwnd: HWND,
     enabled: bool,
-    global_enabled: bool,
-    app_policies: Vec<(String, bool)>,
+    app_policies: crate::config::ListenerPolicy,
     global: WheelSettings,
     displays: BTreeMap<String, WheelSettings>,
     swallow_mbutton_up: bool,
@@ -238,14 +237,7 @@ impl WheelSettings {
 
 impl EdgeHookState {
     fn allowed(&self, process: &str) -> bool {
-        if let Some((_, on)) = self
-            .app_policies
-            .iter()
-            .find(|(app, _)| app.eq_ignore_ascii_case(process))
-        {
-            return *on;
-        }
-        self.global_enabled
+        self.app_policies.allowed(process)
     }
 
     fn settings(&self, id: &str) -> &WheelSettings {
@@ -265,7 +257,6 @@ pub fn sync(enabled: bool, cfg: &Config) {
     STATE.with(|c| {
         let mut s = c.borrow_mut();
         s.enabled = enabled;
-        s.global_enabled = cfg.modules[&ModuleId::WheelEdge];
         s.global = WheelSettings::from_config(&cfg.wheel_edge);
         s.displays = cfg
             .displays
@@ -275,7 +266,11 @@ pub fn sync(enabled: bool, cfg: &Config) {
                 Some((id.clone(), WheelSettings::from_config(options)))
             })
             .collect();
-        s.app_policies = cfg.application_policies(ModuleId::WheelEdge);
+        s.app_policies = if enabled {
+            cfg.listener_policy(ModuleId::WheelEdge)
+        } else {
+            Default::default()
+        };
         s.wheel = WheelDelta::default();
         s.events.clear();
         s.worker = None;
@@ -574,8 +569,7 @@ mod tests {
             .insert(ModuleId::WheelEdge, true);
         cfg.wheel_edge.excluded_apps.push("blocked.exe".into());
         let state = EdgeHookState {
-            global_enabled: cfg.modules[&ModuleId::WheelEdge],
-            app_policies: cfg.application_policies(ModuleId::WheelEdge),
+            app_policies: cfg.listener_policy(ModuleId::WheelEdge),
             ..Default::default()
         };
         for process in ["editor.exe", "blocked.exe", "other.exe"] {

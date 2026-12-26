@@ -6,7 +6,7 @@ use component::{
 };
 use gpui_kit::component::WindowExt as _;
 
-fn window_hwnd(win: &Window) -> Option<windows::Win32::Foundation::HWND> {
+pub(super) fn window_hwnd(win: &Window) -> Option<windows::Win32::Foundation::HWND> {
     let handle = HasWindowHandle::window_handle(win).ok()?;
     let RawWindowHandle::Win32(window) = handle.as_raw() else {
         return None;
@@ -364,6 +364,29 @@ pub fn practice_button(cx: &Context<Settings>, kind: practice::Kind) -> Button {
         s.start_practice(kind)
     })
 }
+impl Settings {
+    pub(super) fn run_control(
+        &mut self,
+        edit: impl FnOnce(&mut Settings) -> Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.error.clear();
+        self.finish_slider();
+        if let Err(error) = edit(self) {
+            self.error = format!("{error:#}");
+        } else {
+            if self.draft != self.undo_baseline {
+                self.changed();
+            }
+            self.sync_theme(cx);
+        }
+        cx.notify();
+    }
+}
+
 pub fn button(
     cx: &Context<Settings>,
     id: impl Into<SharedString>,
@@ -376,21 +399,7 @@ pub fn button(
         .label(label.clone())
         .accessibility_label(label)
         .on_click(cx.listener(move |s, _, _, cx| {
-            if s.busy {
-                return;
-            }
-            let previous = s.draft.clone();
-            s.error.clear();
-            if let Err(e) = f(s) {
-                s.error = format!("{e:#}")
-            } else if previous != s.draft {
-                s.changed();
-                if s.draft.theme != s.last_theme {
-                    s.last_theme = s.draft.theme.clone();
-                    apply_theme(&s.last_theme, cx);
-                }
-            }
-            cx.notify();
+            s.run_control(&f, cx);
         }))
 }
 pub fn toggle(
@@ -467,21 +476,7 @@ pub fn segment(
     f: impl Fn(&mut Settings) -> Result<()> + 'static,
 ) -> Stateful<Div> {
     segment_item(id, label, active, cx).on_click(cx.listener(move |s, _, _, cx| {
-        if s.busy {
-            return;
-        }
-        let previous = s.draft.clone();
-        s.error.clear();
-        if let Err(e) = f(s) {
-            s.error = format!("{e:#}")
-        } else if previous != s.draft {
-            s.changed();
-            if s.draft.theme != s.last_theme {
-                s.last_theme = s.draft.theme.clone();
-                apply_theme(&s.last_theme, cx);
-            }
-        }
-        cx.notify();
+        s.run_control(&f, cx);
     }))
 }
 
@@ -522,21 +517,7 @@ pub fn pill_chip(
         })
         .child(label)
         .on_click(cx.listener(move |s, _, _, cx| {
-            if s.busy {
-                return;
-            }
-            let previous = s.draft.clone();
-            s.error.clear();
-            if let Err(e) = f(s) {
-                s.error = format!("{e:#}")
-            } else if previous != s.draft {
-                s.changed();
-                if s.draft.theme != s.last_theme {
-                    s.last_theme = s.draft.theme.clone();
-                    apply_theme(&s.last_theme, cx);
-                }
-            }
-            cx.notify();
+            s.run_control(&f, cx);
         }))
 }
 
@@ -565,17 +546,7 @@ pub fn link_btn(
         .hover(move |s| s.bg(hover_bg))
         .child(label)
         .on_click(cx.listener(move |s, _, _, cx| {
-            if s.busy {
-                return;
-            }
-            let previous = s.draft.clone();
-            s.error.clear();
-            if let Err(e) = f(s) {
-                s.error = format!("{e:#}")
-            } else if previous != s.draft {
-                s.changed();
-            }
-            cx.notify();
+            s.run_control(&f, cx);
         }))
 }
 
@@ -614,17 +585,7 @@ pub fn tag_remove(
         })
         .child(label)
         .on_click(cx.listener(move |s, _, _, cx| {
-            if s.busy {
-                return;
-            }
-            let previous = s.draft.clone();
-            s.error.clear();
-            if let Err(e) = f(s) {
-                s.error = format!("{e:#}")
-            } else if previous != s.draft {
-                s.changed();
-            }
-            cx.notify();
+            s.run_control(&f, cx);
         }))
 }
 
@@ -633,6 +594,16 @@ pub fn danger_btn(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     f: impl Fn(&mut Settings) -> Result<()> + 'static,
+) -> Stateful<Div> {
+    danger_item(cx, id, label).on_click(cx.listener(move |s, _, _, cx| {
+        s.run_control(&f, cx);
+    }))
+}
+
+pub(super) fn danger_item(
+    cx: &Context<Settings>,
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
 ) -> Stateful<Div> {
     let danger = cx.theme().danger;
     let danger_bg = cx.theme().danger.opacity(0.12);
@@ -659,19 +630,6 @@ pub fn danger_btn(
                 .text_color(danger)
         })
         .child(label)
-        .on_click(cx.listener(move |s, _, _, cx| {
-            if s.busy {
-                return;
-            }
-            let previous = s.draft.clone();
-            s.error.clear();
-            if let Err(e) = f(s) {
-                s.error = format!("{e:#}")
-            } else if previous != s.draft {
-                s.changed();
-            }
-            cx.notify();
-        }))
 }
 
 /// Crisp vector Logo A (six-segment radial arcs + piercing cursor arrow) painted directly on GPUI canvas.
@@ -924,9 +882,9 @@ impl Settings {
                 &field,
                 move |s, _, SelectEvent::Confirm(value): &SelectEvent<Vec<String>>, cx| {
                     if let Some(i) = values.iter().position(|v| Some(v) == value.as_ref()) {
-                        let before = s.draft.clone();
+                        s.finish_slider();
                         edit(s, i);
-                        if before != s.draft {
+                        if s.undo_baseline != s.draft {
                             s.changed()
                         };
                         cx.notify();
@@ -1042,7 +1000,12 @@ impl Settings {
                         cx.notify();
                     })),
             );
-        } else if target == search::Target::Page(search::ABOUT) && self.update_available {
+        } else if target == search::Target::Page(search::ABOUT)
+            && self
+                .maintenance
+                .check
+                .should_notify(&self.maintenance.options)
+        {
             item = item.child(note("有更新", cx).text_color(cx.theme().primary));
         }
         item.on_click(cx.listener(move |settings, _, window, cx| {
@@ -1063,6 +1026,8 @@ impl Settings {
     fn core_status(&self, pal: &BrandPalette, cx: &Context<Self>) -> Div {
         let (dot, label, action) = if self.status.compatibility_error.is_some() {
             (pal.muted, "核心不匹配", None)
+        } else if self.starting_core.is_some() {
+            (pal.muted, "启动中", None)
         } else if !self.status.online {
             (pal.muted, "未启动", Some(CoreAction::Start))
         } else if let Some(label) = self.status.pause_label() {
@@ -1071,8 +1036,10 @@ impl Settings {
             (pal.ok, "运行中", Some(CoreAction::Pause))
         };
         let hover_bg = rgb(pal.hover);
+        let was_open = self.pause_menu;
         row()
-            .mx(px(9.))
+            .gap_0()
+            .mx(px(5.))
             .mt(px(10.))
             .pt(px(10.))
             .pb(px(2.))
@@ -1081,12 +1048,19 @@ impl Settings {
             .text_size(px(13.))
             .min_h(px(46.))
             .child(div().ml(px(5.)).size(px(8.)).rounded_full().bg(rgb(dot)))
-            .child(div().flex_1().child(label))
+            .child(div().ml(px(5.)).min_w_0().flex_1().truncate().child(label))
             .when_some(action, |status, action| {
                 let (label, icon) = match action {
                     CoreAction::Pause => ("暂停", icon!("M8 5v14M16 5v14")),
                     CoreAction::Resume => ("恢复", icon!("M6 4l13 8-13 8z")),
-                    CoreAction::Start => ("启动", icon!("M6 4l13 8-13 8z")),
+                    CoreAction::Start => (
+                        if self.core_issue.is_some() {
+                            "重试"
+                        } else {
+                            "启动"
+                        },
+                        icon!("M6 4l13 8-13 8z"),
+                    ),
                 };
                 let accessible = SharedString::from(format!("{label}常驻核心"));
                 status.child(
@@ -1103,11 +1077,9 @@ impl Settings {
                         .child(Icon::empty().data(icon).size(px(15.)))
                         .child(label)
                         .on_click(cx.listener(move |settings, _, _, cx| {
+                            settings.pause_menu = false;
                             match action {
-                                CoreAction::Start => match settings.start_core() {
-                                    Ok(()) => settings.toast("正在启动常驻核心"),
-                                    Err(error) => settings.error = format!("{error:#}"),
-                                },
+                                CoreAction::Start => settings.start_core(),
                                 CoreAction::Resume => settings.submit(Job::Pause(false)),
                                 CoreAction::Pause => settings.submit(Job::Pause(true)),
                             }
@@ -1115,6 +1087,95 @@ impl Settings {
                         })),
                 )
             })
+            .when(
+                self.status.ready() && self.status.temporary.is_some(),
+                |status| {
+                    status.child(
+                        div()
+                            .id("pause-options")
+                            .aria_label("限时暂停与应用暂停")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(22.))
+                            .h(px(32.))
+                            .flex_shrink_0()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover_bg))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(Icon::empty().data(icon!("M6 9l6 6 6-6")).size(px(15.)))
+                            .on_click(cx.listener(move |settings, _, _, cx| {
+                                settings.pause_menu = !was_open;
+                                if settings.pause_menu {
+                                    settings.pause_target =
+                                        match settings.foreground_watch.pause_target() {
+                                            Ok(target) => target,
+                                            Err(error) => {
+                                                settings.error =
+                                                    format!("获取当前程序失败：{error:#}");
+                                                None
+                                            }
+                                        };
+                                }
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
+    }
+
+    fn pause_options(&self, status: &ipc::TemporaryStatus, cx: &Context<Self>) -> Div {
+        use ipc::TemporaryPause;
+        let option = |label: String, request: TemporaryPause| {
+            link_btn(cx, format!("pause-{request:?}"), label, move |settings| {
+                settings.pause_menu = false;
+                settings.submit(Job::TemporaryPause(request));
+                Ok(())
+            })
+            .justify_start()
+            .truncate()
+            .text_color(cx.theme().foreground)
+        };
+        let mut menu = card(cx)
+            .absolute()
+            .left(px(14.))
+            .bottom(px(64.))
+            .w(px(268.))
+            .gap_1()
+            .p_2()
+            .bg(cx.theme().popover)
+            .shadow(overlay_shadow(cx, true))
+            .on_mouse_down_out(cx.listener(|settings, _, _, cx| {
+                settings.pause_menu = false;
+                cx.notify();
+            }));
+        if let Some(minutes) = status.minutes {
+            menu = menu.child(option(
+                format!("取消定时 · 剩余 {minutes} 分钟"),
+                TemporaryPause::CancelTimer,
+            ));
+        }
+        for minutes in [5, 15, 60] {
+            menu = menu.child(option(
+                format!("暂停 {minutes} 分钟"),
+                TemporaryPause::Minutes(minutes),
+            ));
+        }
+        if let Some(process) = &status.process {
+            menu = menu.child(option(
+                format!("取消应用暂停 · {process}"),
+                TemporaryPause::CancelProcess,
+            ));
+        } else if let Some((stamp, name)) = &self.pause_target {
+            menu = menu.child(option(
+                format!("暂停 {name} 至退出"),
+                TemporaryPause::UntilExit(*stamp),
+            ));
+        } else {
+            menu = menu.child(note("未找到可暂停的前台程序", cx).px_1());
+        }
+        menu
     }
 
     fn page_heading(&self, cx: &Context<Self>) -> Div {
@@ -1170,8 +1231,15 @@ impl Settings {
         header
     }
 
-    pub(super) fn start_core(&mut self) -> Result<()> {
-        spawn_core(&self.path)
+    pub(super) fn start_core(&mut self) {
+        if self.status.online || self.starting_core.is_some() {
+            return;
+        }
+        self.core_issue = None;
+        match spawn_core(&self.path) {
+            Ok(()) => self.watch_core_start(),
+            Err(error) => self.core_issue = Some(format!("常驻核心启动失败：{error:#}")),
+        }
     }
 
     fn apply_recorded_hotkey(&mut self, target: HotkeyTarget, chord: String) {
@@ -1463,6 +1531,7 @@ impl Render for Settings {
             .or_else(|| self.save_error.clone())
             .or_else(|| (!self.error.is_empty()).then(|| self.error.clone()))
             .or(self.status.compatibility_error.clone())
+            .or_else(|| self.core_issue.clone())
             .or(self.status.hotkey_error.clone());
         if let Some(error) = error {
             let danger = cx.theme().danger;
@@ -1504,6 +1573,11 @@ impl Render for Settings {
                     ));
             } else if self.save_error.is_some() && valid {
                 banner = banner.child(button(cx, "retry-save", "重试保存", Self::save_draft));
+            } else if self.status.compatibility_error.is_some() && valid && self.error.is_empty() {
+                banner = banner.child(button(cx, "check-connection", "重新检测", |settings| {
+                    settings.submit(Job::Poll(None));
+                    Ok(())
+                }));
             } else if valid && !self.error.is_empty() {
                 banner = banner.child(
                     div()
@@ -1612,6 +1686,12 @@ impl Render for Settings {
                 if s.echo_preview.focused(w) {
                     return;
                 }
+                if s.pause_menu && e.keystroke.key == "escape" {
+                    s.pause_menu = false;
+                    c.stop_propagation();
+                    c.notify();
+                    return;
+                }
                 if s.gesture_gif.is_some() && e.keystroke.key == "escape" {
                     s.close_gesture_gif(w, c);
                     c.stop_propagation();
@@ -1669,6 +1749,10 @@ impl Render for Settings {
                 }
             }))
             .child(div().flex_1().min_h_0().flex().child(nav).child(main))
+            .when_some(
+                self.status.temporary.as_ref().filter(|_| self.pause_menu),
+                |frame, status| frame.child(self.pause_options(status, cx)),
+            )
             .when_some(self.query.as_ref(), |d, q| d.child(self.palette(q, cx)))
             .when_some(gif_modal, |d, m| d.child(m))
             .when_some(toast_el, |d, t| d.child(t))

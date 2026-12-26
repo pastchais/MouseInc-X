@@ -105,20 +105,22 @@ impl Settings {
         self.apply_batch(plan.draft, label)
     }
 
-    fn manage_pack(&mut self, pack: Pack, enabled: Option<bool>) -> Result<()> {
+    fn toggle_pack(&mut self, pack: Pack, enabled: bool) -> Result<()> {
         let mut next = self.draft.clone();
-        let count = schemes::manage(&mut next, &self.app, pack, enabled)?;
-        if enabled.is_none()
-            && !super::profiles::confirm_batch(
-                &format!("移除「{}」手势包", pack.label()),
-                &self.draft,
-                &next,
-                "",
-            )?
-        {
-            return Ok(());
-        }
+        let count = schemes::manage(&mut next, &self.app, pack, Some(enabled))?;
         self.apply_batch(next, format!("已更新 {count} 条规则"))
+    }
+
+    fn remove_pack(&mut self, pack: Pack, dialog: Dialog<'_, '_>) -> Result<()> {
+        let mut next = self.draft.clone();
+        let count = schemes::manage(&mut next, &self.app, pack, None)?;
+        self.confirm_batch(
+            dialog,
+            &format!("移除「{}」手势包", pack.label()),
+            next,
+            "",
+            move |settings, next| settings.apply_batch(next, format!("已更新 {count} 条规则")),
+        )
     }
 
     pub(super) fn installed_packs(&self, cx: &Context<Self>) -> Div {
@@ -144,13 +146,14 @@ impl Settings {
                     cx,
                     format!("pack-toggle-{i}"),
                     if on { "停用整包" } else { "启用整包" },
-                    move |s| s.manage_pack(pack, Some(!on)),
+                    move |s| s.toggle_pack(pack, !on),
                 ))
                 .child(
-                    danger_btn(cx, format!("pack-remove-{i}"), "移除", move |s| {
-                        s.manage_pack(pack, None)
-                    })
-                    .aria_label(format!("移除方案 {}", pack.label())),
+                    danger_item(cx, format!("pack-remove-{i}"), "移除")
+                        .aria_label(format!("移除方案 {}", pack.label()))
+                        .on_click(dialog_click(cx, move |settings, dialog| {
+                            settings.remove_pack(pack, dialog)
+                        })),
                 );
             let mut details = col().gap_1();
             for entry in rules {

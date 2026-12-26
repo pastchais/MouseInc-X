@@ -9,20 +9,14 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     fs::File,
     io::{Read, Write},
-    os::windows::ffi::OsStringExt,
     path::Path as FilePath,
 };
-use windows::{
-    Win32::UI::{
-        Controls::Dialogs::*,
-        Input::KeyboardAndMouse::GetActiveWindow,
-        WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW},
-    },
-    core::{HSTRING, PWSTR, w},
-};
+use windows::core::w;
+
+mod share_merge;
+pub(in crate::settings) use share_merge::ImportPlan;
 
 type Switches = BTreeMap<ModuleId, bool>;
 const SCENARIO: &str = "场景名称";
@@ -38,29 +32,91 @@ fn installed_switches(cfg: &Config) -> Switches {
         .collect()
 }
 
-fn apply_scenario(cfg: &mut Config, switches: &Switches, app: Option<&str>) -> Result<()> {
-    let mut next = cfg.clone();
-    let available = switches.iter().filter(|(id, _)| {
-        cfg.installed(**id)
-            && if app.is_some() {
+fn scenario_switches_for<'a>(
+    cfg: &'a Config,
+    switches: &'a Switches,
+    app: Option<&str>,
+) -> impl Iterator<Item = (ModuleId, bool)> + 'a {
+    let scoped = app.is_some();
+    switches.iter().filter_map(move |(&id, &on)| {
+        (cfg.installed(id)
+            && if scoped {
                 id.is_builtin()
             } else {
                 id.supports_scenario()
+            })
+        .then_some((id, on))
+    })
+}
+
+fn scenario_preview(cfg: &Config, name: &str, switches: &Switches, app: Option<&str>) -> String {
+    let mut enabled = Vec::new();
+    let mut disabled = Vec::new();
+    let mut excluded = Vec::new();
+    let mut changes = Vec::new();
+    for (id, on) in scenario_switches_for(cfg, switches, app) {
+        if let Some(process) = app {
+            let policy = cfg.module_policy(id, process);
+            if on && policy.excluded {
+                excluded.push(id.label());
             }
-    });
+            if policy.application_override == Some(on) {
+                continue;
+            }
+        } else if cfg.modules[&id] == on {
+            continue;
+        }
+        if on {
+            enabled.push(id.label());
+        } else {
+            disabled.push(id.label());
+        }
+    }
+    for (action, labels) in [("开启", enabled), ("关闭", disabled)] {
+        if !labels.is_empty() {
+            let force = if app.is_some() { "强制" } else { "" };
+            changes.push(format!("{force}{action} {}", labels.join("、")));
+        }
+    }
+    if app.is_none()
+        && let Some(preset) = cfg.pet_library.scenarios.get(name)
+        && cfg.pet_library.presets.get(preset) != Some(&cfg.pet)
+    {
+        changes.push(format!("切换桌宠预设「{preset}」"));
+    }
+    if app.is_none() && name == "录屏" && cfg.recording_privacy.is_none() {
+        changes.push("开启录屏隐私保护".to_owned());
+    }
+    if changes.is_empty() {
+        changes.push("无变化".to_owned());
+    }
+    if !excluded.is_empty() {
+        changes.push(format!("仍被排除：{}", excluded.join("、")));
+    }
+    let scope = app.unwrap_or("全局默认");
+    format!("{scope} · {}", changes.join("；"))
+}
+
+fn prepare_scenario(cfg: &Config, switches: &Switches, app: Option<&str>) -> Result<Config> {
+    let mut next = cfg.clone();
+    let available = scenario_switches_for(cfg, switches, app);
     if let Some(name) = app {
         let policy = next
             .app_profiles
             .get_mut(name)
             .context("请先在应用规则中选择程序")?;
-        policy.modules.extend(available.map(|(&id, &on)| (id, on)));
+        policy.modules.extend(available);
     } else {
-        for (&id, &enabled) in available {
+        for (id, enabled) in available {
             next.set_enabled(id, enabled)?;
         }
     }
     config::validate(&next)?;
-    *cfg = next;
+    Ok(next)
+}
+
+fn apply_scenario(cfg: &mut Config, switches: &Switches, app: Option<&str>) -> Result<()> {
+    *cfg = prepare_scenario(cfg, switches, app)?;
     Ok(())
 }
 
@@ -102,9 +158,34 @@ fn save_scenario(cfg: &mut Config, name: &str, preset: Option<&str>) -> Result<(
     Ok(())
 }
 
+fn end_recording(cfg: &mut Config) {
+    if let Some(privacy) = cfg.recording_privacy.take() {
+        for (id, enabled) in privacy.restore {
+            if cfg.installed(id) {
+                cfg.modules.insert(id, enabled);
+            }
+        }
+    }
+}
+
 fn apply_global_scenario(cfg: &mut Config, name: &str, switches: &Switches) -> Result<()> {
-    let mut next = cfg.clone();
-    apply_scenario(&mut next, switches, None)?;
+    let mut base = cfg.clone();
+    if name == "录屏"
+        || base
+            .recording_privacy
+            .as_ref()
+            .is_some_and(|privacy| !privacy.restore.is_empty())
+    {
+        end_recording(&mut base);
+    }
+    let mut next = prepare_scenario(&base, switches, None)?;
+    if name == "录屏" {
+        let restore = scenario_switches_for(&base, switches, None)
+            .filter(|(id, value)| base.modules[id] != *value)
+            .map(|(id, _)| (id, base.modules[&id]))
+            .collect();
+        next.recording_privacy = Some(config::RecordingPrivacy { restore });
+    }
     if let Some(preset) = cfg.pet_library.scenarios.get(name) {
         next.select_pet_preset(preset)?;
     }
@@ -127,6 +208,13 @@ impl Settings {
     pub(crate) fn apply_named_scenario(cfg: &mut Config, name: &str) -> Result<()> {
         let switches = scenario_switches(cfg, name)?;
         apply_global_scenario(cfg, name, &switches)
+    }
+
+    pub(in crate::settings) fn scenario_command_preview(&self, name: &str) -> String {
+        match scenario_switches(&self.draft, name) {
+            Ok(switches) => scenario_preview(&self.draft, name, &switches, None),
+            Err(error) => error.to_string(),
+        }
     }
 
     pub(crate) fn run_scenario_command(&mut self, name: &str) -> Result<()> {
@@ -161,6 +249,44 @@ impl Settings {
                 false,
                 cx,
             ));
+            if name == "录屏" {
+                let protected = self.draft.recording_privacy.is_some();
+                let mut privacy = row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child("录屏隐私保护")
+                    .child(div().flex_1());
+                if protected && self.draft.installed(ModuleId::LiveEcho) {
+                    privacy = privacy.child(link_btn(
+                        cx,
+                        "recording-allowed",
+                        format!("允许的快捷键 · {}", self.draft.demo_shortcuts.len()),
+                        |s| {
+                            s.go(search::PRESENTATION);
+                            s.echo_advanced = true;
+                            Ok(())
+                        },
+                    ));
+                }
+                let privacy = privacy.child(toggle(
+                    cx,
+                    "recording-privacy",
+                    "录屏隐私保护",
+                    protected,
+                    |s, on| {
+                        if on {
+                            s.draft.recording_privacy = Some(config::RecordingPrivacy::default());
+                        } else {
+                            end_recording(&mut s.draft);
+                        }
+                    },
+                ));
+                panel = panel.child(self.anchor_setting(
+                    search::Setting::RecordingPrivacy,
+                    privacy,
+                    cx,
+                ));
+            }
         }
         for (name, switches) in &self.draft.scenarios {
             panel = panel.child(self.scenario_row(name, switches.clone(), true, cx));
@@ -230,23 +356,55 @@ impl Settings {
         if let Some(preset) = preset {
             summary.push_str(&format!(" · 桌宠预设「{preset}」"));
         }
-        let active = preset
-            .is_none_or(|name| self.draft.pet_library.presets.get(name) == Some(&self.draft.pet))
+        let active = (name != "录屏" || self.draft.recording_privacy.is_some())
+            && preset.is_none_or(|name| {
+                self.draft.pet_library.presets.get(name) == Some(&self.draft.pet)
+            })
             && switches
                 .iter()
                 .all(|(id, on)| self.draft.modules.get(id) == Some(on));
         let title = name.to_owned();
-        let mut line = row().child(
+        let expanded = self.controls.scenario_preview.as_deref() == Some(name);
+        let has_target = self.draft.app_profiles.contains_key(&self.app)
+            && switches
+                .keys()
+                .any(|id| id.is_builtin() && self.draft.installed(*id));
+        let mut details = col().gap_1();
+        let mut line = row().flex_wrap().child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(132.))
                 .child(title.clone())
                 .child(note(summary, cx)),
         );
         if !switches.is_empty() {
-            if self.draft.app_profiles.contains_key(&self.app)
-                && switches.keys().any(|id| id.is_builtin())
-            {
+            if expanded {
+                details = details.child(div().child(scenario_preview(
+                    &self.draft,
+                    name,
+                    &switches,
+                    None,
+                )));
+                if has_target {
+                    details = details.child(div().child(scenario_preview(
+                        &self.draft,
+                        name,
+                        &switches,
+                        Some(&self.app),
+                    )));
+                }
+            }
+            let preview = title.clone();
+            line = line.child(link_btn(
+                cx,
+                format!("scenario-preview-{custom}-{name}"),
+                if expanded { "收起" } else { "预览" },
+                move |settings| {
+                    settings.controls.scenario_preview = (!expanded).then(|| preview.clone());
+                    Ok(())
+                },
+            ));
+            if has_target {
                 let target = self.app.clone();
                 let values = switches.clone();
                 line = line.child(button(
@@ -295,7 +453,15 @@ impl Settings {
                 },
             ));
         }
-        line
+        col().gap_1().child(line).when(expanded, |panel| {
+            panel.child(
+                details
+                    .p_3()
+                    .text_size(px(13.))
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().sidebar),
+            )
+        })
     }
 }
 
@@ -399,7 +565,7 @@ impl Category {
         Ok(data)
     }
 
-    fn import(self, cfg: &Config, data: &[u8]) -> Result<(Config, usize)> {
+    fn import(self, cfg: &Config, data: &[u8]) -> Result<ImportPlan> {
         ensure!(data.len() <= SHARE_BYTES, "分享文件超过 4 MiB");
         let mut value: serde_json::Value =
             serde_json::from_slice(data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data))
@@ -412,11 +578,35 @@ impl Category {
             cfg.require_installed(module)?;
         }
         let mut next = cfg.clone();
-        let mut commands = 0;
         match (self, package.content) {
             (Self::Gestures, Shared::Gestures { gesture, packs }) => {
                 next.gesture = *gesture;
                 next.gesture_packs = packs;
+            }
+            (Self::Radial, Shared::Radial(radial)) => next.radial = radial,
+            (Self::Keycaps, Shared::Keycaps(style)) => {
+                next.live_echo = EchoConfig {
+                    position: style.position,
+                    style: style.style,
+                    font: style.font,
+                    accent: style.accent,
+                    hold_ms: style.hold_ms,
+                    size: style.size,
+                    opacity: style.opacity,
+                    reduce_motion: style.reduce_motion,
+                    ..next.live_echo
+                };
+            }
+            (Self::Extensions, Shared::Extensions(extensions)) => next.extensions = extensions,
+            _ => bail!("文件类别不符，请选择「{}」分享文件", self.name()),
+        }
+        ImportPlan::new(self, cfg, next)
+    }
+
+    fn protect_import(self, cfg: &Config, next: &mut Config) -> Result<usize> {
+        let mut commands = 0;
+        match self {
+            Self::Gestures => {
                 for rule in next
                     .gesture
                     .global_rules
@@ -443,14 +633,11 @@ impl Category {
                     }
                 }
             }
-            (Self::Radial, Shared::Radial(radial)) => {
-                commands = radial_commands(&radial.pages)
-                    + radial
-                        .profiles
-                        .values()
-                        .map(|pages| radial_commands(pages))
-                        .sum::<usize>();
-                next.radial = radial;
+            Self::Radial => {
+                commands = suspend_external_actions(&mut next.radial.pages);
+                for pages in next.radial.profiles.values_mut() {
+                    commands += suspend_external_actions(pages);
+                }
                 // 应用绑定属于本机，保留分享文件缺少且仍有引用的页面。
                 for profile in cfg
                     .app_profiles
@@ -465,37 +652,23 @@ impl Category {
                     }
                 }
             }
-            (Self::Keycaps, Shared::Keycaps(style)) => {
-                next.live_echo = EchoConfig {
-                    position: style.position,
-                    style: style.style,
-                    font: style.font,
-                    accent: style.accent,
-                    hold_ms: style.hold_ms,
-                    size: style.size,
-                    opacity: style.opacity,
-                    reduce_motion: style.reduce_motion,
-                    ..next.live_echo
-                };
-            }
-            (Self::Extensions, Shared::Extensions(mut extensions)) => {
-                for ext in &mut extensions {
+            Self::Extensions => {
+                for ext in &mut next.extensions {
                     let count = command_count(&ext.actions);
                     commands += count;
                     if count > 0 {
                         ext.enabled = false;
                     }
                 }
-                next.extensions = extensions;
             }
-            _ => bail!("文件类别不符，请选择「{}」分享文件", self.name()),
+            Self::Keycaps => {}
         }
-        config::validate(&next).context("导入内容与当前配置不兼容")?;
-        Ok((next, commands))
+        config::validate(next).context("导入内容与当前配置不兼容")?;
+        Ok(commands)
     }
 }
 
-fn command_count(actions: &[Action]) -> usize {
+pub(super) fn command_count(actions: &[Action]) -> usize {
     actions
         .iter()
         .map(|action| match action {
@@ -507,6 +680,24 @@ fn command_count(actions: &[Action]) -> usize {
             _ => 0,
         })
         .sum()
+}
+
+fn suspend_external_actions(pages: &mut [Page]) -> usize {
+    let mut commands = 0;
+    for item in pages.iter_mut().flat_map(|page| &mut page.items) {
+        match item {
+            RadialItem::Action {
+                action, disabled, ..
+            } => {
+                let count = command_count(std::slice::from_ref(action));
+                *disabled |= count > 0;
+                commands += count;
+            }
+            RadialItem::SubMenu { pages, .. } => commands += suspend_external_actions(pages),
+            _ => {}
+        }
+    }
+    commands
 }
 
 fn radial_commands(pages: &[Page]) -> usize {
@@ -521,49 +712,8 @@ fn radial_commands(pages: &[Page]) -> usize {
         .sum()
 }
 
-fn choose_package(category: Category, save: bool) -> Result<Option<PathBuf>> {
-    let mut path = vec![0u16; 32_768];
-    if save {
-        let name: Vec<_> = format!("MouseInc-X-{}.json", category.name())
-            .encode_utf16()
-            .collect();
-        path[..name.len()].copy_from_slice(&name);
-    }
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: unsafe { GetActiveWindow() },
-        lpstrFilter: w!("MouseInc-X 功能包 (*.json)\0*.json\0\0"),
-        lpstrDefExt: w!("json"),
-        lpstrFile: PWSTR(path.as_mut_ptr()),
-        nMaxFile: path.len() as u32,
-        Flags: OFN_NOCHANGEDIR
-            | OFN_DONTADDTORECENT
-            | OFN_EXPLORER
-            | OFN_PATHMUSTEXIST
-            | if save {
-                OFN_OVERWRITEPROMPT
-            } else {
-                OFN_FILEMUSTEXIST
-            },
-        ..Default::default()
-    };
-    let accepted = unsafe {
-        if save {
-            GetSaveFileNameW(&mut dialog)
-        } else {
-            GetOpenFileNameW(&mut dialog)
-        }
-    };
-    if !accepted.as_bool() {
-        let error = unsafe { CommDlgExtendedError() };
-        ensure!(error.0 == 0, "打开文件选择框失败，错误码 {}", error.0);
-        return Ok(None);
-    }
-    let end = path
-        .iter()
-        .position(|&unit| unit == 0)
-        .context("文件路径过长")?;
-    Ok(Some(PathBuf::from(OsString::from_wide(&path[..end]))))
+fn choose_package(owner: isize, name: Option<&str>) -> Result<Option<PathBuf>> {
+    dialogs::choose_file(owner, w!("MouseInc-X 功能包 (*.json)\0*.json\0\0"), name)
 }
 
 fn write_package(path: &FilePath, config_path: &FilePath, data: &[u8]) -> Result<()> {
@@ -604,84 +754,87 @@ fn read_package(path: &FilePath) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-pub(super) fn confirm_batch(
-    title: &str,
-    before: &Config,
-    after: &Config,
-    notice: &str,
-) -> Result<bool> {
-    let changes = config::diff::compute_diff(before, after);
-    ensure!(!changes.is_empty(), "配置没有变化");
-    let mut summary = format!("{title}将影响 {} 项设置。\n", changes.len());
-    for entry in changes.iter().take(6) {
-        let line = format!("{}　{} → {}", entry.field, entry.before, entry.after);
-        summary.push('\n');
-        summary.extend(line.chars().filter(|ch| !ch.is_control()).take(68));
-        if line.chars().count() > 68 {
-            summary.push('…');
-        }
-    }
-    if changes.len() > 6 {
-        summary.push_str(&format!("\n另有 {} 项变更", changes.len() - 6));
-    }
-    if !notice.is_empty() {
-        summary.push_str("\n\n");
-        summary.push_str(notice);
-    }
-    let message = HSTRING::from(format!("{summary}\n\n确认应用这些变更？"));
-    let answer = unsafe {
-        MessageBoxW(
-            Some(GetActiveWindow()),
-            &message,
-            w!("确认批量变更"),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-        )
-    };
-    ensure!(answer.0 != 0, "显示批量变更确认框失败");
-    Ok(answer == IDYES)
-}
-
 impl Settings {
-    fn export_package(&mut self, category: Category) -> Result<()> {
+    pub(super) fn confirm_batch(
+        &mut self,
+        dialog: Dialog<'_, '_>,
+        title: &str,
+        next: Config,
+        notice: &str,
+        accept: impl FnOnce(&mut Settings, Config) -> Result<()> + 'static,
+    ) -> Result<()> {
+        let changes = config::diff::compute_diff(&self.draft, &next);
+        ensure!(!changes.is_empty(), "配置没有变化");
+        let mut summary = format!("{title}将影响 {} 项设置。\n", changes.len());
+        for entry in changes.iter().take(6) {
+            let line = format!("{}　{} → {}", entry.field, entry.before, entry.after);
+            summary.push('\n');
+            summary.extend(line.chars().filter(|ch| !ch.is_control()).take(68));
+            if line.chars().count() > 68 {
+                summary.push('…');
+            }
+        }
+        if changes.len() > 6 {
+            summary.push_str(&format!("\n另有 {} 项变更", changes.len() - 6));
+        }
+        if !notice.is_empty() {
+            summary.push_str("\n\n");
+            summary.push_str(notice);
+        }
+        self.show_dialog(
+            dialog,
+            move |owner| {
+                dialogs::confirm(
+                    owner,
+                    "确认批量变更",
+                    &format!("{summary}\n\n确认应用这些变更？"),
+                )
+            },
+            move |settings, ()| accept(settings, next),
+        )
+    }
+
+    fn export_package(&mut self, category: Category, dialog: Dialog<'_, '_>) -> Result<()> {
         self.validation()?;
         let data = category.export(&self.draft)?;
-        let Some(path) = choose_package(category, true)? else {
-            return Ok(());
-        };
-        write_package(&path, &self.path, &data)
-            .with_context(|| format!("无法写入 {}", path.display()))?;
-        self.toast(format!("已导出「{}」", category.name()));
-        Ok(())
+        let config_path = self.path.clone();
+        self.show_dialog(
+            dialog,
+            move |owner| {
+                let name = format!("MouseInc-X-{}.json", category.name());
+                let Some(path) = choose_package(owner, Some(&name))? else {
+                    return Ok(None);
+                };
+                write_package(&path, &config_path, &data)
+                    .with_context(|| format!("无法写入 {}", path.display()))?;
+                Ok(Some(()))
+            },
+            move |settings, ()| {
+                settings.toast(format!("已导出「{}」", category.name()));
+                Ok(())
+            },
+        )
     }
 
-    fn import_package(&mut self, category: Category) -> Result<()> {
+    fn import_package(&mut self, category: Category, dialog: Dialog<'_, '_>) -> Result<()> {
         ensure!(self.numbers.is_empty(), "请先修正草稿中的无效数值");
-        let Some(path) = choose_package(category, false)? else {
-            return Ok(());
-        };
-        let data = read_package(&path).with_context(|| format!("无法读取 {}", path.display()))?;
-        let (next, commands) = category.import(&self.draft, &data)?;
-        let mut notice = String::new();
-        if commands > 0 {
-            let behavior = if category == Category::Radial {
-                "选择对应扇区时会执行这些动作。"
-            } else {
-                "含这些动作的规则或扩展将默认停用。"
-            };
-            notice = format!(
-                "含 {commands} 项外部操作，可启动程序、打开链接、执行命令或发送窗口消息。{behavior}仅导入可信来源的功能包。"
-            );
-        }
-        if !confirm_batch(
-            &format!("导入「{}」", category.name()),
-            &self.draft,
-            &next,
-            &notice,
-        )? {
-            return Ok(());
-        }
-        self.replace_batch(next, format!("已导入「{}」", category.name()));
-        Ok(())
+        let draft = self.draft.clone();
+        self.show_dialog(
+            dialog,
+            move |owner| {
+                let Some(path) = choose_package(owner, None)? else {
+                    return Ok(None);
+                };
+                let data =
+                    read_package(&path).with_context(|| format!("无法读取 {}", path.display()))?;
+                Ok(Some(Box::new(category.import(&draft, &data)?)))
+            },
+            |settings, plan| {
+                settings.import_plan = Some(plan);
+                settings.page_scroll.set_offset(Point::default());
+                Ok(())
+            },
+        )
     }
 
     pub(super) fn share_panel(&self, cx: &Context<Self>) -> Div {
@@ -696,17 +849,17 @@ impl Settings {
             panel = panel.child(
                 row()
                     .child(div().flex_1().child(category.name()))
-                    .child(button(
+                    .child(dialog_button(
                         cx,
                         format!("export-{category:?}"),
                         "导出",
-                        move |s| s.export_package(category),
+                        move |s, dialog| s.export_package(category, dialog),
                     ))
-                    .child(button(
+                    .child(dialog_button(
                         cx,
                         format!("import-{category:?}"),
                         "导入",
-                        move |s| s.import_package(category),
+                        move |s, dialog| s.import_package(category, dialog),
                     )),
             );
         }
@@ -729,8 +882,9 @@ fn share_import_disables_only_emptied_extensions() -> Result<()> {
             ]}
         ]}
     });
-    let (next, _) =
-        Category::Extensions.import(&Config::default(), &serde_json::to_vec(&package)?)?;
+    let next = Category::Extensions
+        .import(&Config::default(), &serde_json::to_vec(&package)?)?
+        .replacement;
     assert!(!next.extensions[0].enabled);
     assert!(next.extensions[0].actions.is_empty());
     assert!(next.extensions[1].enabled);

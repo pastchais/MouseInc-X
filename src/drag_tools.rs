@@ -771,7 +771,9 @@ impl DragTools {
             // 先注销 OLE 投放区，再销毁浮层窗口；暂停或进入练习时保留暂存条目。
             self.target = None;
             self.bay = None;
-            if !super_drag_installed {
+            if !super_drag_installed
+                && (cfg.recording_privacy.is_none() || !cfg.installed(ModuleId::SuperDrag))
+            {
                 self.stage.clear();
             }
         }
@@ -1157,8 +1159,12 @@ impl DragTools {
             return Ok(());
         };
         bay.close_search();
-        let items = bay.targets(&self.stage, id);
+        let (items, missing) = bay.drag_targets(&self.stage, id);
         if items.is_empty() {
+            if let Some(id) = missing {
+                bay.reveal_missing(&self.stage, id);
+                bay.refresh(&self.stage, cfg)?;
+            }
             return Ok(());
         }
         let ids: Vec<u64> = items.iter().map(|item| item.id).collect();
@@ -1184,6 +1190,7 @@ impl DragTools {
                 outcome.effect,
                 &ids,
                 outcome.delivered_mask,
+                missing,
                 cfg,
             )?;
         }
@@ -1365,6 +1372,26 @@ impl Drop for DragTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_privacy_suspends_bay_and_selection_without_clearing_stage() -> Result<()> {
+        let mut cfg = Config::default();
+        cfg.set_installed(ModuleId::SuperDrag, true)?;
+        cfg.set_installed(ModuleId::SelectionBar, true)?;
+        cfg.set_enabled(ModuleId::SuperDrag, true)?;
+        cfg.set_enabled(ModuleId::SelectionBar, true)?;
+        let mut tools = DragTools::new(HWND::default());
+        tools.stage.push(stage::ItemKind::Text("保留内容".into()));
+        cfg.recording_privacy = Some(Default::default());
+        tools.sync(&cfg, false)?;
+        assert!(tools.bay.is_none() && tools.worker.is_none() && tools.bar.is_none());
+        assert_eq!(tools.stage.len(), 1);
+        assert!(!mouse_move_needed());
+        cfg.recording_privacy = None;
+        tools.sync(&cfg, true)?;
+        assert_eq!(tools.stage.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn abort_discards_pending_drag_and_button_state() {

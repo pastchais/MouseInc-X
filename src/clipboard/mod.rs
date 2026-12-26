@@ -38,6 +38,14 @@ impl ClipboardHistory {
         Ok(())
     }
 
+    pub fn suspend(&mut self) -> Result<()> {
+        if self.listening {
+            unsafe { RemoveClipboardFormatListener(self.hwnd)? };
+            self.listening = false;
+        }
+        Ok(())
+    }
+
     pub fn disable(&mut self) {
         if self.listening {
             unsafe {
@@ -56,7 +64,10 @@ impl ClipboardHistory {
         self.entries.clear();
     }
 
-    pub fn items(&self) -> Vec<String> {
+    pub fn items(&self, cfg: &Config) -> Vec<String> {
+        if cfg.recording_privacy.is_some() {
+            return Vec::new();
+        }
         self.entries.iter().cloned().collect()
     }
 
@@ -78,6 +89,7 @@ impl ClipboardHistory {
 
     pub fn on_update(&mut self, cfg: &Config) {
         if !self.listening
+            || cfg.recording_privacy.is_some()
             || selection::is_internal_op()
             || selection::is_internal_sequence(selection::current_sequence())
         {
@@ -170,7 +182,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recording_privacy_hides_without_erasing_clipboard() -> Result<()> {
+        let mut history = ClipboardHistory::new(HWND::default());
+        let mut config = Config::default();
+        history.push_text("保留".into(), 10, 100);
+        history.suspend()?;
+        config.recording_privacy = Some(Default::default());
+        history.on_update(&config);
+        assert!(history.items(&config).is_empty());
+        assert!(
+            crate::actions::dynamic(
+                crate::config::DynamicMenuKind::ClipboardHistory,
+                &config,
+                &["隐藏".into()],
+                true
+            )
+            .is_err()
+        );
+        config.recording_privacy = None;
+        assert_eq!(history.items(&config), ["保留"]);
+        Ok(())
+    }
+
+    #[test]
     fn dedup_evict_filter_and_paginate() {
+        let cfg = Config::default();
         let mut hist = ClipboardHistory::new(HWND::default());
         assert!(!hist.push_text("   \n\t ".into(), 8, 100));
         assert!(!hist.push_text("x".repeat(101), 8, 100));
@@ -178,16 +214,16 @@ mod tests {
             assert!(hist.push_text(format!("条目 {i}"), 7, 100));
         }
         // Entry 1 evicted, Entry 8 at top
-        assert_eq!(hist.items().len(), 7);
-        assert_eq!(hist.items()[0], "条目 8");
-        assert_eq!(hist.items()[6], "条目 2");
+        assert_eq!(hist.items(&cfg).len(), 7);
+        assert_eq!(hist.items(&cfg)[0], "条目 8");
+        assert_eq!(hist.items(&cfg)[6], "条目 2");
 
         // Re-copying Entry 3 promotes it to front without duplicating
         assert!(hist.push_text("条目 3".into(), 7, 100));
-        assert_eq!(hist.items().len(), 7);
-        assert_eq!(hist.items()[0], "条目 3");
+        assert_eq!(hist.items(&cfg).len(), 7);
+        assert_eq!(hist.items(&cfg)[0], "条目 3");
 
-        let pages = to_radial_pages(&hist.items(), true);
+        let pages = to_radial_pages(&hist.items(&cfg), true);
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].items.len(), 6);
         assert_eq!(pages[1].items.len(), 1);

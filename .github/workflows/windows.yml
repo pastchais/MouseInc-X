@@ -55,11 +55,12 @@ jobs:
       - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
       - run: cargo build --locked --release
       - run: cargo run --locked --release -- --selftest
-      - run: ./.github/package.ps1
+      - id: bundle
+        run: ./.github/package.ps1 -Portable
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: MouseInc-X-windows-x86_64
-          path: dist/*
+          path: ${{ steps.bundle.outputs.asset_dir }}
           if-no-files-found: error
 
   release:
@@ -73,12 +74,15 @@ jobs:
         with:
           name: MouseInc-X-windows-x86_64
       - name: Verify assets and publish
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           exe="MouseInc-X-${GITHUB_REF_NAME}-windows-x86_64.exe"
+          zip="${exe%.exe}-portable.zip"
           test -s latest-manifest.json
-          sha256sum --check "$exe.sha256"
-          gh release create "$GITHUB_REF_NAME" "$exe" "$exe.sha256" latest-manifest.json \
+          sha256sum --check "$exe.sha256" "$zip.sha256"
+          unzip -p "$zip" MouseInc-X.exe | cmp - "$exe"
+          gh release create "$GITHUB_REF_NAME" "$zip" "$zip.sha256" "$exe" "$exe.sha256" latest-manifest.json \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "MouseInc-X $GITHUB_REF_NAME" --notes-file release-notes.md

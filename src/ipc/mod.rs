@@ -44,6 +44,21 @@ pub struct Message<T> {
     pub request_id: u64,
     pub body: T,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum TemporaryPause {
+    Minutes(u8),
+    UntilExit(crate::modules::context::ProcessStamp),
+    CancelTimer,
+    CancelProcess,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct TemporaryStatus {
+    pub minutes: Option<u8>,
+    pub process: Option<String>,
+    pub in_process: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Ping,
@@ -64,6 +79,7 @@ pub enum Request {
     RelocateConfig(std::path::PathBuf),
     SetModule(ModuleId, bool),
     SetPaused(bool),
+    TemporaryPause(TemporaryPause),
     SetPractice(bool),
     TriggerPointerPreview,
     #[cfg(feature = "settings-ui")]
@@ -88,6 +104,10 @@ pub enum Reply {
         #[serde(default)]
         supports_pet: bool,
         #[serde(default)]
+        supports_recording_privacy: bool,
+        #[serde(default)]
+        supports_window_layouts: bool,
+        #[serde(default)]
         supports_changes: bool,
         #[serde(default)]
         config_revision: u64,
@@ -98,6 +118,8 @@ pub enum Reply {
         manual_paused: bool,
         #[serde(default)]
         fullscreen_paused: bool,
+        #[serde(default)]
+        temporary: Option<TemporaryStatus>,
         preview_active: bool,
         config_path: String,
         #[serde(deserialize_with = "read_running_modules")]
@@ -216,9 +238,11 @@ mod tests {
 
     #[test]
     fn pipe_roundtrip_disconnect_restores_saved_config() -> Result<()> {
+        let _core_lock = crate::app::core_test_lock();
         let dir = std::env::temp_dir().join(format!("mx-pipe-{}", std::process::id()));
         let path = dir.join("MouseInc-X.json");
         let mut saved = Config::default();
+        saved.fullscreen_pause.enabled = false;
         saved.modules.insert(ModuleId::RadialMenu, false);
         saved.modules.insert(ModuleId::PointerLocator, false);
         config::save(&path, &saved)?;
@@ -313,16 +337,45 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(matches!(observer.request(Request::GetConfig)?,Reply::Config(c) if *c==saved));
+        let Reply::Status {
+            paused,
+            manual_paused,
+            fullscreen_paused,
+            preview_active,
+            supports_custom_colors,
+            ..
+        } = observer.request(Request::GetStatus)?
+        else {
+            anyhow::bail!("预期断连恢复状态响应");
+        };
+        ensure!(
+            !paused && supports_custom_colors,
+            "设置中心断连后核心状态异常：paused={paused}, manual_paused={manual_paused}, fullscreen_paused={fullscreen_paused}, preview_active={preview_active}, supports_custom_colors={supports_custom_colors}"
+        );
+        let mut timer_client = connect()?;
+        assert!(matches!(
+            timer_client.request(Request::TemporaryPause(TemporaryPause::Minutes(5)))?,
+            Reply::Ok
+        ));
+        drop(timer_client);
         assert!(matches!(
             observer.request(Request::GetStatus)?,
             Reply::Status {
-                paused: false,
-                supports_custom_colors: true,
+                paused: true,
+                manual_paused: false,
+                temporary: Some(TemporaryStatus {
+                    minutes: Some(5),
+                    ..
+                }),
                 ..
             }
         ));
         assert!(matches!(
             observer.request(Request::SetPaused(true))?,
+            Reply::Ok
+        ));
+        assert!(matches!(
+            observer.request(Request::TemporaryPause(TemporaryPause::CancelTimer))?,
             Reply::Ok
         ));
         assert!(matches!(
@@ -399,6 +452,7 @@ mod tests {
 
     #[test]
     fn pipe_roundtrip_matches_request_ids_across_read_only_calls() -> Result<()> {
+        let _core_lock = crate::app::core_test_lock();
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("MouseInc-X.json");
         let saved = Config::default();

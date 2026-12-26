@@ -69,6 +69,17 @@ fn classify_packet(flags: u16, now: u64, last: Option<u64>) -> Packet {
     Packet::Sample
 }
 
+#[derive(PartialEq)]
+struct RenderedFrame {
+    cursor: HCURSOR,
+    position: POINT,
+    monitor: RECT,
+    dpi: u32,
+    style: Style,
+    accent: [u8; 4],
+    effect: detector::PointerEffect,
+}
+
 pub struct Pointer {
     hwnd: HWND,
     window: Option<Overlay>,
@@ -79,8 +90,8 @@ pub struct Pointer {
     previewing: bool,
     last_sample: Option<u64>,
     last_frame: Option<u64>,
-    foreground: HWND,
-    name: String,
+    rendered: Option<RenderedFrame>,
+    foreground: Option<(HWND, crate::config::ModulePolicy)>,
 }
 impl Pointer {
     pub fn new(hwnd: HWND) -> Result<Self> {
@@ -94,14 +105,15 @@ impl Pointer {
             previewing: false,
             last_sample: None,
             last_frame: None,
-            foreground: HWND::default(),
-            name: String::new(),
+            rendered: None,
+            foreground: None,
         })
     }
     pub fn enable(&mut self, on: bool) -> Result<()> {
         if !on {
             self.interrupt();
             self.cache = Default::default();
+            self.foreground = None;
             self.window = None;
         }
         raw_input(self.hwnd, on)
@@ -113,7 +125,8 @@ impl Pointer {
     fn stop_effect(&mut self) {
         self.previewing = false;
         self.detector.interrupt();
-        self.last_frame = None;
+        let visible = self.last_frame.take().is_some() || self.timer;
+        self.rendered = None;
         self.spotlight_buf = None;
         if self.timer {
             unsafe {
@@ -121,20 +134,27 @@ impl Pointer {
             }
             self.timer = false;
         }
-        if let Some(window) = &self.window {
+        if visible && let Some(window) = &self.window {
             window.hide();
         }
+    }
+    pub(crate) fn invalidate_policy(&mut self) {
+        self.foreground = None;
     }
     fn allowed(&mut self, cfg: &Config) -> bool {
         if crate::drag_tools::is_dragging() || [1, 2, 4, 5, 6].into_iter().any(down) {
             return false;
         }
         let fg = unsafe { GetForegroundWindow() };
-        if fg != self.foreground {
-            self.foreground = fg;
-            self.name = context::process_name(fg);
-        }
-        let policy = cfg.module_policy(ModuleId::PointerLocator, &self.name);
+        let policy = match self.foreground {
+            Some((window, policy)) if window == fg => policy,
+            _ => {
+                let policy =
+                    cfg.module_policy(ModuleId::PointerLocator, &context::process_name(fg));
+                self.foreground = Some((fg, policy));
+                policy
+            }
+        };
         if policy.excluded {
             return false;
         }
@@ -197,6 +217,7 @@ impl Pointer {
             "指针定时器"
         );
         self.timer = true;
+        self.rendered = None;
         self.last_frame = None;
         self.frame(now, cfg)
     }
@@ -225,27 +246,47 @@ impl Pointer {
             self.interrupt();
             return Ok(());
         };
+        self.last_frame = Some(now);
+        let pal = crate::theme::BrandPalette::resolve(&cfg.theme);
+        let mut frame = RenderedFrame {
+            cursor: cursor.hCursor,
+            position: cursor.ptScreenPos,
+            monitor,
+            dpi,
+            style: cfg.pointer.style,
+            accent: pal.pointer_halo(&cfg.pointer),
+            effect,
+        };
+        if matches!(frame.style, Style::Spotlight | Style::MagnifyCursor) {
+            frame.effect.ripple = 0.;
+        }
+        if self.rendered.as_ref() == Some(&frame)
+            && let Some(window) = &self.window
+        {
+            return window.raise_topmost();
+        }
         let Ok(image) = self.cache.get(cursor.hCursor, dpi) else {
             self.interrupt();
             return Ok(());
         };
-        self.last_frame = Some(now);
-        let pal = crate::theme::BrandPalette::resolve(&cfg.theme);
         if self.window.is_none() {
             self.window = Some(Overlay::new(true)?);
         }
+        self.rendered = None;
         overlay::draw_buffered(
             self.window.as_ref().unwrap(),
             image,
             cursor.ptScreenPos,
             effect.scale,
             dpi,
-            cfg.pointer.style,
-            pal.pointer_halo(&cfg.pointer),
+            frame.style,
+            frame.accent,
             effect,
             monitor,
             &mut self.spotlight_buf,
-        )
+        )?;
+        self.rendered = Some(frame);
+        Ok(())
     }
 }
 
@@ -255,7 +296,7 @@ mod tests {
 
     #[test]
     fn high_rate_motion_limits_probes_without_skipping_buttons_or_wheels() {
-        for rate in [1000_u64, 4000, 8000] {
+        for rate in [125_u64, 1000, 4000, 8000] {
             let mut last = None;
             let mut probes = 0;
             for sample in 0..rate {
@@ -268,7 +309,7 @@ mod tests {
                     assert_eq!(classify_packet(1 << button, now, last), Packet::Interrupt);
                 }
             }
-            assert_eq!(probes, 1000 / SAMPLE_INTERVAL_MS);
+            assert_eq!(probes, rate.min(1000 / SAMPLE_INTERVAL_MS));
             assert_eq!(classify_packet(0, 999, None), Packet::Sample);
         }
     }

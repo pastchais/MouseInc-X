@@ -3,10 +3,17 @@ use crate::ipc::{Reply, Request, client::Client};
 use std::{
     env,
     os::windows::fs::{MetadataExt, OpenOptionsExt},
+    os::windows::io::AsRawHandle,
     thread,
     time::{Duration, SystemTime},
 };
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows::Win32::{
+    Foundation::HANDLE,
+    Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_DELETE_ON_CLOSE, FILE_ID_INFO,
+        FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
+    },
+};
 
 const HELPER: &str = ".mx-helper.exe";
 const BACKUPS: &str = "MouseInc-X.backups";
@@ -28,28 +35,127 @@ fn plain_directory(path: &Path) -> bool {
     })
 }
 
-fn backup_date(path: &Path) -> Option<SystemTime> {
-    let program = path.symlink_metadata().ok()?;
-    let sum = sibling(path, ".sha256").symlink_metadata().ok()?;
-    if !program.is_file() || !sum.is_file() || sum.len() != 64 {
-        return None;
+#[derive(Clone, PartialEq)]
+struct FileFingerprint {
+    id: Option<FILE_ID_INFO>,
+    modified: SystemTime,
+    change_time: Option<i64>,
+    size: u64,
+}
+
+impl FileFingerprint {
+    fn inspect(path: &Path) -> Option<Self> {
+        let path_metadata = path.symlink_metadata().ok()?;
+        if !path_metadata.is_file() {
+            return None;
+        }
+        let file = fs::File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file()
+            || metadata.modified().ok()? != path_metadata.modified().ok()?
+            || metadata.len() != path_metadata.len()
+        {
+            return None;
+        }
+        let handle = HANDLE(file.as_raw_handle());
+        let mut basic = FILE_BASIC_INFO::default();
+        let mut id = FILE_ID_INFO::default();
+        let change_time = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileBasicInfo,
+                (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        }
+        .ok()
+        .map(|()| basic.ChangeTime)
+        .filter(|&time| time != 0);
+        let id = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileIdInfo,
+                (&mut id as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        }
+        .ok()
+        .map(|()| id);
+        Some(Self {
+            id,
+            modified: metadata.modified().ok()?,
+            change_time,
+            size: metadata.len(),
+        })
     }
-    program.modified().ok()
+}
+
+#[derive(Clone, PartialEq)]
+struct BackupFile {
+    path: PathBuf,
+    program: FileFingerprint,
+    checksum: FileFingerprint,
+}
+
+impl BackupFile {
+    fn inspect(path: &Path) -> Option<Self> {
+        let program = FileFingerprint::inspect(path)?;
+        let checksum = FileFingerprint::inspect(&sibling(path, ".sha256"))?;
+        (checksum.size == 64).then(|| Self {
+            path: path.to_owned(),
+            program,
+            checksum,
+        })
+    }
+
+    fn matches_checksum(&self) -> bool {
+        static DIGESTS: Mutex<Vec<(BackupFile, String)>> = Mutex::new(Vec::new());
+        if !(1..=MAX_EXE).contains(&self.program.size) {
+            return false;
+        }
+        let Ok(expected) = fs::read_to_string(sibling(&self.path, ".sha256")) else {
+            return false;
+        };
+        if self.program.id.is_none()
+            || self.program.change_time.is_none()
+            || self.checksum.id.is_none()
+            || self.checksum.change_time.is_none()
+        {
+            return digest(&self.path).is_ok_and(|hash| hash == expected);
+        }
+        let mut digests = DIGESTS.lock().unwrap();
+        if let Some((_, hash)) = digests.iter().find(|(file, _)| file == self) {
+            return *hash == expected;
+        }
+        let Ok(hash) = digest(&self.path) else {
+            return false;
+        };
+        let matches = hash == expected;
+        if digests.len() == 2 {
+            digests.remove(0);
+        }
+        digests.push((self.clone(), hash));
+        matches
+    }
+}
+
+fn backup_candidates(exe: &Path) -> impl Iterator<Item = BackupFile> {
+    let current = backup_path(exe);
+    let current = current
+        .parent()
+        .filter(|dir| plain_directory(dir))
+        .and_then(|_| BackupFile::inspect(&current));
+    let legacy = BackupFile::inspect(&sibling(exe, ".previous"));
+    let mut candidates = [legacy, current];
+    candidates
+        .sort_by_key(|file| std::cmp::Reverse(file.as_ref().map(|file| file.program.modified)));
+    candidates.into_iter().flatten()
 }
 
 fn find_backup(exe: &Path) -> Option<PathBuf> {
-    let current = backup_path(exe);
-    let legacy = sibling(exe, ".previous");
-    let current_date = current
-        .parent()
-        .filter(|dir| plain_directory(dir))
-        .and_then(|_| backup_date(&current));
-    let legacy_date = backup_date(&legacy);
-    if legacy_date.is_some() && legacy_date >= current_date {
-        Some(legacy)
-    } else {
-        current_date.map(|_| current)
-    }
+    backup_candidates(exe)
+        .find(BackupFile::matches_checksum)
+        .map(|backup| backup.path)
 }
 
 pub fn backup_available() -> bool {
@@ -99,12 +205,23 @@ fn stage(source: &Path, destination: &Path) -> Result<TempPath> {
     Ok(file.into_temp_path())
 }
 
-fn save_backup(exe: &Path, source: &Path, expected: Option<&str>) -> Result<(PathBuf, String)> {
+fn save_backup(
+    exe: &Path,
+    source: &Path,
+    expected: Option<&str>,
+    modified: Option<SystemTime>,
+) -> Result<(PathBuf, String)> {
     let backup = backup_path(exe);
     let dir = backup.parent().context("缺少备份目录")?;
     fs::create_dir_all(dir).context("无法创建更新备份目录")?;
     ensure!(plain_directory(dir), "更新备份目录必须是普通目录");
     let staged = stage(source, &backup)?;
+    if let Some(modified) = modified {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&*staged)?
+            .set_modified(modified)?;
+    }
     let hash = digest(&staged)?;
     if let Some(expected) = expected {
         ensure!(hash == expected, "旧版备份校验失败，保留原文件");
@@ -112,14 +229,89 @@ fn save_backup(exe: &Path, source: &Path, expected: Option<&str>) -> Result<(Pat
     let mut sum = NamedTempFile::new_in(dir)?;
     io::Write::write_all(&mut sum, hash.as_bytes())?;
     sum.as_file().sync_all()?;
-    staged.persist(&backup)?;
-    sum.persist(sibling(&backup, ".sha256"))?;
+    let _writer = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+        .open(sibling(&backup, ".lock"))
+        .context("无法锁定更新备份")?;
+    let sum_path = sibling(&backup, ".sha256");
+    let previous_sum = if sum_path.try_exists()? {
+        ensure!(
+            sum_path.symlink_metadata()?.is_file(),
+            "备份校验路径不是普通文件"
+        );
+        Some(stage(&sum_path, &sum_path)?)
+    } else {
+        None
+    };
+    sum.persist(&sum_path).context("写入备份校验文件失败")?;
+    if let Err(error) = staged.persist(&backup) {
+        if let Some(original) = previous_sum {
+            if let Err(mut restore) = original.persist(&sum_path) {
+                restore.path.disable_cleanup(true);
+                bail!(
+                    "替换备份程序失败：{error}；恢复校验文件失败：{restore}，原校验文件保留在 {}",
+                    restore.path.display()
+                );
+            }
+        } else {
+            fs::remove_file(&sum_path)
+                .with_context(|| format!("替换备份程序失败：{error}；清理新校验文件失败"))?;
+        }
+        return Err(error).context("替换备份程序失败");
+    }
     Ok((backup, hash))
+}
+
+struct PreviousBackup {
+    backup: Option<TempPath>,
+    checksum: Option<TempPath>,
+    modified: Option<SystemTime>,
+}
+
+impl PreviousBackup {
+    fn preserve(backup: &Path) -> Result<Self> {
+        let Some(previous) = BackupFile::inspect(backup).filter(BackupFile::matches_checksum)
+        else {
+            return Ok(Self {
+                backup: None,
+                checksum: None,
+                modified: None,
+            });
+        };
+        let checksum = sibling(backup, ".sha256");
+        Ok(Self {
+            backup: Some(stage(backup, backup)?),
+            checksum: Some(stage(&checksum, &checksum)?),
+            modified: Some(previous.program.modified),
+        })
+    }
+
+    fn restore(self, exe: &Path) -> Result<()> {
+        let (Some(mut backup), Some(mut checksum), Some(modified)) =
+            (self.backup, self.checksum, self.modified)
+        else {
+            return Ok(());
+        };
+        let expected = fs::read_to_string(&checksum)?;
+        if let Err(error) = save_backup(exe, &backup, Some(&expected), Some(modified)) {
+            let backup_path = backup.display().to_string();
+            let checksum_path = checksum.display().to_string();
+            backup.disable_cleanup(true);
+            checksum.disable_cleanup(true);
+            return Err(error).with_context(|| {
+                format!("上一版本备份恢复失败，备份副本保留在 {backup_path} 和 {checksum_path}")
+            });
+        }
+        Ok(())
+    }
 }
 
 fn migrate_backup(exe: &Path) -> Result<()> {
     let legacy = sibling(exe, ".previous");
-    if backup_date(&legacy).is_none() {
+    if BackupFile::inspect(&legacy).is_none() {
         return Ok(());
     }
     let sum = sibling(&legacy, ".sha256");
@@ -134,9 +326,12 @@ fn migrate_backup(exe: &Path) -> Result<()> {
     }
     let mut hash = String::new();
     file.read_to_string(&mut hash)?;
-    let newest = find_backup(exe).context("未找到完整的更新备份")?;
+    let newest = backup_candidates(exe)
+        .next()
+        .context("未找到完整的更新备份")?
+        .path;
     if newest == legacy {
-        save_backup(exe, &legacy, Some(&hash))?;
+        save_backup(exe, &legacy, Some(&hash), None)?;
     } else {
         verify(&legacy, legacy.metadata()?.len(), &hash)?;
         let current_hash = fs::read_to_string(sibling(&newest, ".sha256"))?;
@@ -208,19 +403,31 @@ fn wait_free(exe: &Path, attempts: usize) -> Result<()> {
 
 fn replace(exe: &Path, next: &Path, hash: &str, start: impl FnOnce() -> Result<()>) -> Result<()> {
     ensure!(digest(next)? == hash, "安装前复核 SHA-256 失败");
-    let (backup, old_hash) = save_backup(exe, exe, None)?;
-    fs::rename(next, exe).context("替换失败，原程序已保留")?;
-    if let Err(err) = start() {
-        wait_free(exe, 50)?;
-        ensure!(
-            digest(&backup)? == old_hash,
-            "备份校验失败，请检查 {}",
-            backup.display()
-        );
-        stage(&backup, exe)?
-            .persist(exe)
-            .with_context(|| format!("恢复失败，旧程序保留在 {}", backup.display()))?;
-        bail!("新版启动失败，已回滚。{err:#}");
+    let previous = PreviousBackup::preserve(&backup_path(exe))?;
+    let (backup, old_hash) = save_backup(exe, exe, None, None)?;
+    let update = (|| -> Result<()> {
+        fs::rename(next, exe).context("替换失败，原程序已保留")?;
+        if let Err(err) = start() {
+            wait_free(exe, 50)?;
+            ensure!(
+                digest(&backup)? == old_hash,
+                "备份校验失败，请检查 {}",
+                backup.display()
+            );
+            stage(&backup, exe)?
+                .persist(exe)
+                .with_context(|| format!("恢复失败，旧程序保留在 {}", backup.display()))?;
+            bail!("新版启动失败，已回滚。{err:#}");
+        }
+        Ok(())
+    })();
+    if let Err(error) = update {
+        if let Err(restore) = previous.restore(exe) {
+            return Err(anyhow::anyhow!(
+                "{error:#}；上一版本备份恢复失败：{restore:#}"
+            ));
+        }
+        return Err(error);
     }
     Ok(())
 }
@@ -362,6 +569,102 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn failed_backup_replacement_preserves_the_pair_and_allows_retry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("portable.exe");
+        fs::write(&exe, b"previous")?;
+        let (backup, hash) = save_backup(&exe, &exe, None, None)?;
+        let sum = sibling(&backup, ".sha256");
+        fs::write(&exe, b"current")?;
+        for blocked in [&sum, &backup] {
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(blocked)?;
+            assert!(save_backup(&exe, &exe, None, None).is_err());
+            drop(lock);
+            assert_eq!(fs::read(&backup)?, b"previous");
+            assert_eq!(fs::read_to_string(&sum)?, hash);
+            assert_eq!(fs::read_dir(dir.path().join(BACKUPS))?.count(), 2);
+        }
+        save_backup(&exe, &exe, None, None)?;
+        assert_eq!(fs::read(&backup)?, b"current");
+        assert_eq!(fs::read_to_string(sum)?, digest(&exe)?);
+        Ok(())
+    }
+
+    #[test]
+    fn mismatched_backup_is_unavailable_until_repaired() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("portable.exe");
+        fs::write(&exe, b"previous")?;
+        let (backup, hash) = save_backup(&exe, &exe, None, None)?;
+        let sum = sibling(&backup, ".sha256");
+        assert_eq!(find_backup(&exe).as_ref(), Some(&backup));
+        let checksum_modified = fs::metadata(&sum)?.modified()?;
+        fs::write(&sum, "0".repeat(64))?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&sum)?
+            .set_modified(checksum_modified)?;
+        assert!(find_backup(&exe).is_none());
+        fs::write(&sum, hash)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&sum)?
+            .set_modified(checksum_modified)?;
+        assert_eq!(find_backup(&exe).as_ref(), Some(&backup));
+        let modified = fs::metadata(&backup)?.modified()?;
+        fs::write(&backup, b"modified")?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&backup)?
+            .set_modified(modified)?;
+        assert!(find_backup(&exe).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_install_preserves_the_previous_rollback_until_success() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("MouseInc-X.exe");
+        let next = sibling(&exe, ".next");
+        fs::write(&exe, b"version a")?;
+        let (backup, previous_hash) = save_backup(&exe, &exe, None, None)?;
+        let previous_modified = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&backup)?
+            .set_modified(previous_modified)?;
+        fs::write(&exe, b"version b")?;
+        let checksum_path = sibling(&backup, ".sha256");
+        assert_eq!(fs::read(&backup)?, b"version a");
+
+        fs::write(&next, b"version c")?;
+        let lock = fs::OpenOptions::new().read(true).share_mode(1).open(&exe)?;
+        assert!(replace(&exe, &next, &digest(&next)?, || Ok(())).is_err());
+        drop(lock);
+        assert_eq!(fs::read(&exe)?, b"version b");
+        assert_eq!(fs::read(&backup)?, b"version a");
+        assert_eq!(fs::read_to_string(&checksum_path)?, previous_hash);
+        assert_eq!(fs::metadata(&backup)?.modified()?, previous_modified);
+
+        fs::write(&next, b"version c")?;
+        assert!(replace(&exe, &next, &digest(&next)?, || bail!("启动失败")).is_err());
+        assert_eq!(fs::read(&exe)?, b"version b");
+        assert_eq!(fs::read(&backup)?, b"version a");
+        assert_eq!(fs::read_to_string(&checksum_path)?, previous_hash);
+        assert_eq!(fs::metadata(&backup)?.modified()?, previous_modified);
+
+        fs::write(&next, b"version c")?;
+        replace(&exe, &next, &digest(&next)?, || Ok(()))?;
+        assert_eq!(fs::read(&exe)?, b"version c");
+        assert_eq!(fs::read(&backup)?, b"version b");
+        assert_eq!(fs::read_to_string(checksum_path)?, digest(&backup)?);
+        Ok(())
+    }
+
     fn legacy_pair(exe: &Path, bytes: &[u8]) -> Result<PathBuf> {
         let previous = sibling(exe, ".previous");
         fs::write(&previous, bytes)?;
@@ -440,7 +743,7 @@ mod tests {
             .open(&legacy)?
             .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(100))?;
         fs::write(&first, b"newer")?;
-        save_backup(&first, &first, None)?;
+        save_backup(&first, &first, None, None)?;
         legacy_pair(&second, b"other")?;
         migrate_backup(&first)?;
         migrate_backup(&second)?;

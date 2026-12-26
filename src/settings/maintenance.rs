@@ -126,6 +126,13 @@ fn format_amount(downloaded: u64, total: u64) -> String {
 }
 
 fn progress_summary(progress: &DownloadProgress) -> String {
+    if progress.total == 0 {
+        return if progress.downloaded == 0 {
+            String::new()
+        } else {
+            format_bytes(progress.downloaded)
+        };
+    }
     let mut text = format!(
         "{} · {}%",
         format_amount(progress.downloaded, progress.total),
@@ -158,6 +165,7 @@ pub(super) enum MaintenanceSection {
 
 #[derive(Default)]
 pub struct Maintenance {
+    pub(super) startup: startup::Status,
     pub options: Options,
     pub logs: LogOptions,
     pub restart: bool,
@@ -168,6 +176,9 @@ pub struct Maintenance {
     downloading: bool,
     error: Option<String>,
     install_error: Option<String>,
+    last_refresh: Option<Instant>,
+    error_expanded: bool,
+    network_expanded: bool,
     bundle: Option<Bundle>,
     progress: Arc<Mutex<DownloadProgress>>,
     progress_snapshot: DownloadProgress,
@@ -190,10 +201,20 @@ impl Maintenance {
         self.downloading
     }
 
+    pub(super) fn active(&self) -> bool {
+        self.working || self.probing
+    }
+
+    pub(super) fn cancel_active(&self) {
+        if self.active() {
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
     pub(super) fn can_restore(&self) -> bool {
         self.options.installed
             && self.package.is_none()
-            && !self.working
+            && !self.active()
             && install::backup_available()
     }
 
@@ -218,6 +239,7 @@ impl Maintenance {
         self.logs = diagnostics::load("logging.json")?;
         self.options = diagnostics::load("updates.json")?;
         self.check = Check::load(&self.options)?;
+        self.last_refresh = Some(Instant::now());
         let result: String = diagnostics::load("install.json")?;
         self.install_error = (!result.is_empty() && result != "程序替换完成").then_some(result);
         self.error = None;
@@ -225,46 +247,76 @@ impl Maintenance {
     }
 
     pub fn reload(&mut self) {
-        if self.working {
+        if self.active() {
             return;
         }
         self.package = None;
         self.probes = None;
         self.section = None;
+        self.network_expanded = false;
         if let Err(e) = self.load() {
             self.error = Some(format!("维护设置读取失败 · {e:#}"));
         }
     }
 
-    pub fn refresh(&mut self) -> bool {
-        if self.working || !self.options.installed {
+    fn apply_check(&mut self, check: Check) {
+        if self.check.release != check.release {
+            self.package = None;
+        }
+        self.check = check;
+        self.error = None;
+        self.error_expanded = false;
+        self.last_refresh = Some(Instant::now());
+    }
+
+    pub(super) fn refresh(&mut self, on_about: bool) -> bool {
+        if self.working
+            || !self.options.installed
+            || (!on_about
+                && (self.options.offline
+                    || self.options.hours == 0
+                    || self
+                        .last_refresh
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(60))))
+        {
             return false;
         }
+        self.last_refresh = Some(Instant::now());
         match Check::load(&self.options) {
-            Ok(check) if check.time != self.check.time => {
-                self.package = None;
-                self.check = check;
-                self.error = None;
+            Ok(check) if check != self.check => {
+                self.apply_check(check);
                 true
             }
             Err(e) => {
-                self.error = Some(format!("{e:#}"));
-                true
+                let message = format!("检查记录读取失败 · {e:#}");
+                let changed = self.error.as_ref() != Some(&message);
+                self.error = Some(message);
+                changed
             }
             _ => false,
         }
     }
 
     fn configure(&mut self, change: impl FnOnce(&mut Options)) -> Result<()> {
-        ensure!(!self.working, "请等待更新任务完成");
+        ensure!(!self.active(), "请等待更新任务完成");
         let mut next = self.options.clone();
         change(&mut next);
+        if next.source != self.options.source || next.beta != self.options.beta {
+            next.muted_release = None;
+        }
         next.save()?;
+        if !next.accepts_release_from(&self.options) {
+            self.package = None;
+        }
         self.options = next;
-        self.package = None;
-        self.error = None;
         self.probes = None;
-        self.check = Check::load(&self.options)?;
+        match Check::load(&self.options) {
+            Ok(check) => self.apply_check(check),
+            Err(error) => {
+                self.apply_check(Check::default());
+                self.error = Some(format!("检查记录读取失败 · {error:#}"));
+            }
+        }
         Ok(())
     }
 
@@ -279,6 +331,18 @@ impl Maintenance {
 }
 
 impl Settings {
+    pub(super) fn change_startup(&mut self, enable: bool) -> Result<()> {
+        let result = startup::set(&self.path, &self.maintenance.startup, enable);
+        self.maintenance.startup = startup::inspect(&self.path);
+        result?;
+        self.toast(if enable {
+            "已添加到 Windows 启动项"
+        } else {
+            "已移除启动项"
+        });
+        Ok(())
+    }
+
     pub fn log_panel(&self, cx: &Context<Self>) -> Div {
         let opt = &self.maintenance.logs;
         let mut panel = col().gap_2().child(
@@ -398,7 +462,7 @@ impl Settings {
     pub fn maintenance_modules(&self, cx: &Context<Self>) -> Div {
         let mut panel = settings_group(cx);
         for (update, label, on) in [
-            (true, "自动更新", self.maintenance.options.installed),
+            (true, "软件更新", self.maintenance.options.installed),
             (false, "日志与诊断", self.maintenance.logs.installed),
         ] {
             let line = settings_row(cx).when(!update, |line| line.border_t_1());
@@ -411,7 +475,7 @@ impl Settings {
                         s.maintenance.configure(|opt| {
                             opt.installed = !on;
                             opt.hours = 0;
-                            opt.offline = true;
+                            opt.offline = on;
                         })
                     } else {
                         s.maintenance.logging(|opt| {
@@ -426,38 +490,53 @@ impl Settings {
         section("本机维护工具", panel)
     }
 
+    fn cancel_update_button(&self, cx: &Context<Self>, label: &'static str) -> Button {
+        let cancelling = self.maintenance.cancel.load(Ordering::SeqCst);
+        button(
+            cx,
+            "cancel-update-request",
+            if cancelling { "正在取消…" } else { label },
+            |settings| {
+                settings.maintenance.cancel_active();
+                Ok(())
+            },
+        )
+        .disabled(cancelling)
+    }
+
     fn probe_button(&self, cx: &Context<Self>) -> Button {
-        let probing = self.maintenance.probing;
+        if self.maintenance.probing {
+            return self.cancel_update_button(cx, "取消检测");
+        }
         Button::new("probe-routes")
             .compact()
-            .label(if probing {
-                "检测中…"
-            } else {
-                "检测线路"
-            })
+            .label("检测线路")
             .disabled(
-                probing
-                    || self.maintenance.working
+                self.maintenance.working
                     || self.maintenance.options.offline
                     || !self.maintenance.options.installed,
             )
             .on_click(cx.listener(|s, _, _, cx| {
                 let state = &mut s.maintenance;
-                if state.probing || state.working || state.options.offline {
+                if state.active() || state.options.offline {
                     return;
                 }
                 let options = state.options.clone();
                 state.probing = true;
                 state.probes = None;
+                state.cancel.store(false, Ordering::SeqCst);
+                let cancel = state.cancel.clone();
                 cx.notify();
                 cx.spawn(async move |this, cx| {
                     let result = cx
-                        .background_spawn(async move { update::probe_routes(&options) })
+                        .background_spawn(async move { update::probe_routes(&options, &cancel) })
                         .await;
                     let _ = this.update(cx, |s, cx| {
                         let state = &mut s.maintenance;
                         state.probing = false;
-                        state.probes = Some(result);
+                        if !state.cancel.load(Ordering::SeqCst) {
+                            state.probes = Some(result);
+                        }
                         cx.notify();
                     });
                 })
@@ -494,27 +573,33 @@ impl Settings {
     }
 
     pub(super) fn update_task(&self, download: bool, cx: &Context<Self>) -> Button {
+        let state = &self.maintenance;
+        if !download && state.working && !state.downloading {
+            return self.cancel_update_button(cx, "取消检查");
+        }
         Button::new(if download { "download" } else { "check" })
             .compact()
-            .disabled(self.maintenance.working || self.maintenance.options.offline)
-            .label(if download {
+            .disabled(state.active() || state.options.offline || state.package.is_some())
+            .label(if download && state.error.is_some() {
+                "重试下载"
+            } else if download {
                 "下载并校验"
-            } else if self.maintenance.working && !self.maintenance.downloading {
-                "正在检查…"
+            } else if state.check.error.is_some() {
+                "重新检查"
             } else {
                 "检查更新"
             })
             .on_click(cx.listener(move |s, _, _, cx| {
                 let state = &mut s.maintenance;
-                if state.working || state.options.offline {
+                if state.active() || state.options.offline || state.package.is_some() {
                     return;
                 }
                 let options = state.options.clone();
                 let release = state.check.release.clone();
                 state.working = true;
                 state.error = None;
-                state.package = None;
-                state.cancel.store(false, Ordering::Relaxed);
+                state.error_expanded = false;
+                state.cancel.store(false, Ordering::SeqCst);
                 if state.section == Some(MaintenanceSection::Rollback) {
                     state.section = None;
                 }
@@ -526,6 +611,7 @@ impl Settings {
                 }
                 let progress = state.progress.clone();
                 let cancel = state.cancel.clone();
+                s.wake_maintenance();
                 cx.notify();
                 cx.spawn(async move |this, cx| {
                     let result = cx
@@ -536,7 +622,7 @@ impl Settings {
                                 update::download_with_progress(&options, &release, progress, cancel)
                                     .map(|p| (None, Some(p)))
                             } else {
-                                update::check(&options).map(|c| (Some(c), None))
+                                update::check(&options, &cancel).map(|c| (Some(c), None))
                             }
                         })
                         .await;
@@ -547,7 +633,7 @@ impl Settings {
                         match result {
                             Ok((check, package)) => {
                                 if let Some(check) = check {
-                                    state.check = check;
+                                    state.apply_check(check);
                                 }
                                 if let Some(package) = package {
                                     state.package = Some(package);
@@ -558,15 +644,19 @@ impl Settings {
                                 }
                             }
                             Err(e) => {
-                                if state.cancel.load(Ordering::Relaxed) {
-                                    s.toast("已取消下载");
+                                if state.cancel.load(Ordering::SeqCst) {
+                                    s.toast(if download {
+                                        "已取消下载"
+                                    } else {
+                                        "已取消检查"
+                                    });
                                 } else {
                                     diagnostics::record(diagnostics::Event::UpdateFailed);
                                     state.error = Some(format!("{e:#}"));
                                 }
                             }
                         }
-                        s.update_available = super::state::update_release_available(&s.maintenance);
+                        s.wake_maintenance();
                         cx.notify();
                     });
                 })
@@ -577,7 +667,7 @@ impl Settings {
     pub(super) fn confirm_update(&mut self, restore: bool) -> Result<()> {
         ensure!(!self.dirty() && !self.preview, "请等待当前更改保存完成");
         let state = &mut self.maintenance;
-        ensure!(!state.working, "请等待后台任务完成");
+        ensure!(!state.active(), "请等待后台任务完成");
         let package = if restore {
             ensure!(
                 !self.draft.has_custom_colors(),
@@ -608,10 +698,64 @@ impl Settings {
         if !state.working
             && let Some(error) = state.update_error()
         {
-            panel = panel.child(div().text_color(danger).child(error.to_owned()));
+            let long = error.chars().take(69).count() > 68 || error.contains(['\n', '\r']);
+            if long {
+                let label = if state.check.error.is_some() {
+                    "检查更新失败"
+                } else {
+                    "更新未完成"
+                };
+                panel = panel.child(
+                    row()
+                        .gap_3()
+                        .child(div().text_color(danger).child(label))
+                        .child(link_btn(
+                            cx,
+                            "update-details",
+                            if state.error_expanded {
+                                "收起详情"
+                            } else {
+                                "查看详情"
+                            },
+                            |settings| {
+                                let state = &mut settings.maintenance;
+                                state.error_expanded = !state.error_expanded;
+                                Ok(())
+                            },
+                        )),
+                );
+            }
+            if !long || state.error_expanded {
+                panel = panel.child(div().min_w_0().text_color(danger).child(error.to_owned()));
+            }
         }
-        if newer && !state.working && !state.options.offline && state.package.is_none() {
-            panel = panel.child(row().child(self.update_task(true, cx).primary()));
+        if newer
+            && !state.working
+            && !state.options.offline
+            && state.package.is_none()
+            && let Some(release) = &state.check.release
+        {
+            let muted = state.options.muted_release.as_ref() == Some(&release.tag_name);
+            let tag = release.tag_name.clone();
+            panel = panel.child(
+                row()
+                    .gap_3()
+                    .child(self.update_task(true, cx).primary())
+                    .child(link_btn(
+                        cx,
+                        "mute-release",
+                        if muted {
+                            "恢复本版提醒"
+                        } else {
+                            "本版不再提醒"
+                        },
+                        move |settings| {
+                            settings.maintenance.configure(|options| {
+                                options.muted_release = (!muted).then(|| tag.clone());
+                            })
+                        },
+                    )),
+            );
         }
         if state.downloading {
             let progress = &state.progress_snapshot;
@@ -662,19 +806,11 @@ impl Settings {
                             .child(note(progress_summary(progress), cx)),
                     )
                     .child(track)
-                    .child(row().justify_end().child(button(
-                        cx,
-                        "cancel-download",
-                        if state.cancel.load(Ordering::Relaxed) {
-                            "正在取消…"
-                        } else {
-                            "取消下载"
-                        },
-                        |s| {
-                            s.maintenance.cancel.store(true, Ordering::Relaxed);
-                            Ok(())
-                        },
-                    ))),
+                    .child(
+                        row()
+                            .justify_end()
+                            .child(self.cancel_update_button(cx, "取消下载")),
+                    ),
             );
         }
         if let Some(package) = &state.package {
@@ -726,7 +862,8 @@ impl Settings {
         panel = panel.child(
             row()
                 .flex_wrap()
-                .child("启动时检查")
+                .gap_2()
+                .child("检查频率")
                 .child(frequency)
                 .child(button(
                     cx,
@@ -766,6 +903,23 @@ impl Settings {
         if let Some(label) = preferred {
             route_row = route_row.child(note(format!("首选 · {label}"), cx));
         }
+        let custom = route_mode == RouteMode::Custom;
+        if !custom {
+            route_row = route_row.child(link_btn(
+                cx,
+                "update-network-options",
+                if state.network_expanded {
+                    "收起源与代理"
+                } else {
+                    "更新源与代理"
+                },
+                |settings| {
+                    let state = &mut settings.maintenance;
+                    state.network_expanded = !state.network_expanded;
+                    Ok(())
+                },
+            ));
+        }
         panel = panel.child(route_row);
         if probing {
             panel = panel.child(note("正在检测线路…", cx));
@@ -802,6 +956,9 @@ impl Settings {
                 );
             }
             panel = panel.child(list);
+        }
+        if !custom && !state.network_expanded {
+            return panel;
         }
         panel = panel
             .child(note(
@@ -888,6 +1045,28 @@ mod tests {
     };
 
     #[test]
+    fn closing_cancels_checks_probes_and_downloads_but_not_idle_settings() {
+        for (working, downloading, probing) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            let state = super::Maintenance {
+                working,
+                downloading,
+                probing,
+                ..Default::default()
+            };
+            state.cancel_active();
+            assert_eq!(
+                state.cancel.load(super::Ordering::SeqCst),
+                working || probing
+            );
+        }
+    }
+
+    #[test]
     fn log_mode_follows_remaining_duration() {
         assert_eq!(active_log_mode(0, 100), 0);
         assert_eq!(active_log_mode(100, 100), 0);
@@ -900,6 +1079,7 @@ mod tests {
 
     #[test]
     fn download_progress_formats_bytes_percent_speed_and_stages() {
+        assert!(progress_summary(&DownloadProgress::default()).is_empty());
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(1024), "1.0 KiB");

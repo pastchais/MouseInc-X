@@ -263,7 +263,7 @@ impl Settings {
             self.setup = None;
             self.go(0);
             if accept && self.draft != original {
-                self.undo_baseline = original;
+                self.reset_baseline(original);
                 self.changed();
             } else if self.dirty() {
                 self.save_draft()?;

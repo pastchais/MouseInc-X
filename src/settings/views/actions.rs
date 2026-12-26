@@ -1,30 +1,8 @@
 use super::*;
 use component::input::{Textarea, TextareaState};
 use config::{Action, Internal, RadialItem, VolumeOp, WindowOp};
-use windows::{
-    Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::GetActiveWindow},
-    core::{PWSTR, w},
-};
-fn browse() -> Result<Option<String>> {
-    let mut buf = vec![0u16; 32768];
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: unsafe { GetActiveWindow() },
-        lpstrFilter: w!("程序和快捷方式\0*.exe;*.lnk\0所有文件\0*.*\0\0"),
-        lpstrFile: PWSTR(buf.as_mut_ptr()),
-        nMaxFile: buf.len() as u32,
-        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_EXPLORER,
-        ..Default::default()
-    };
-    unsafe {
-        if GetOpenFileNameW(&mut dialog).as_bool() {
-            return Ok(Some(PWSTR(buf.as_mut_ptr()).to_string()?));
-        }
-        let err = CommDlgExtendedError();
-        ensure!(err.0 == 0, "打开文件选择框失败 {}", err.0);
-    }
-    Ok(None)
-}
+use windows::core::w;
+
 const NAMES: [&str; 13] = [
     "启动或切换程序",
     "打开网址",
@@ -242,19 +220,40 @@ impl Settings {
                                     }
                                 },
                             )))
-                            .child(button(cx, "browse", "浏览…", |s| {
-                                if let Some(file) = browse()?
-                                    && let Action::LaunchOrSwitch {
-                                        path, process_name, ..
-                                    } = s.action_mut()
-                                {
-                                    *path = file;
-                                    *process_name = None;
-                                    s.controls.inputs.remove("路径");
-                                    s.controls.inputs.remove("匹配进程名（可选）");
-                                }
-                                Ok(())
-                            })),
+                            .child(dialog_button(
+                                cx,
+                                "browse",
+                                "浏览…",
+                                |settings, dialog| {
+                                    settings.show_dialog(
+                                        dialog,
+                                        |owner| {
+                                            dialogs::choose_file(
+                                                owner,
+                                                w!(
+                                                    "程序和快捷方式\0*.exe;*.lnk\0所有文件\0*.*\0\0"
+                                                ),
+                                                None,
+                                            )
+                                        },
+                                        |settings, file| {
+                                            let Action::LaunchOrSwitch {
+                                                path, process_name, ..
+                                            } = settings.action_mut()
+                                            else {
+                                                bail!("动作已变化，请重新选择")
+                                            };
+                                            *path = file.into_os_string().into_string().map_err(
+                                                |_| anyhow::anyhow!("路径包含不支持的字符"),
+                                            )?;
+                                            *process_name = None;
+                                            settings.controls.inputs.remove("路径");
+                                            settings.controls.inputs.remove("匹配进程名（可选）");
+                                            Ok(())
+                                        },
+                                    )
+                                },
+                            )),
                     )
                     .child(row().justify_between().child("已开切窗").child(toggle(
                         cx,

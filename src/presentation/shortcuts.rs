@@ -97,6 +97,15 @@ pub(super) struct Filter {
 }
 
 impl Filter {
+    pub fn for_config(cfg: &crate::config::Config) -> Self {
+        let scope = if cfg.recording_privacy.is_some() {
+            KeyboardScope::Custom
+        } else {
+            cfg.live_echo.scope
+        };
+        Self::new(scope, &cfg.demo_shortcuts)
+    }
+
     pub fn new(scope: KeyboardScope, selected: &BTreeSet<Shortcut>) -> Self {
         Self {
             scope,
@@ -384,6 +393,23 @@ impl Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_privacy_restricts_demo_to_allowed_shortcuts() {
+        let mut cfg = crate::config::Config::default();
+        cfg.live_echo.scope = KeyboardScope::Demo;
+        cfg.recording_privacy = Some(Default::default());
+        assert!(!Filter::for_config(&cfg).enabled());
+        cfg.demo_shortcuts.insert(Shortcut::Save);
+        let filter = Filter::for_config(&cfg);
+        assert!(filter.allows(VK_S, CTRL, false));
+        assert!(!filter.allows(VK_S, CTRL, true));
+        assert!(!filter.allows(VK_V, CTRL, false));
+        assert!(!filter.allows(VK_A, 0, false));
+        assert!(!filter.allows(VK_F1, 0, false));
+        cfg.recording_privacy = None;
+        assert!(Filter::for_config(&cfg).allows(VK_F1, 0, false));
+    }
 
     #[test]
     fn filters_ordinary_text_and_preserves_the_custom_schema() {

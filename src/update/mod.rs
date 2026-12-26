@@ -33,7 +33,7 @@ const OFFICIAL_LABEL: &str = "官方 GitHub 直连";
 const MANIFEST_URL: &str =
     "https://github.com/pastchais/MouseInc-X/releases/latest/download/latest-manifest.json";
 const MAX_EXE: u64 = 256 * 1024 * 1024;
-const CANCELLED: &str = "更新下载已取消";
+const CANCELLED: &str = "更新请求已取消";
 static FETCH_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +82,8 @@ pub struct Options {
     pub hours: u64,
     pub beta: bool,
     pub offline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted_release: Option<String>,
     pub source: String,
     pub proxy: String,
     #[serde(default)]
@@ -99,6 +101,7 @@ impl Default for Options {
             hours: 0,
             beta: false,
             offline: false,
+            muted_release: None,
             source: SOURCE.into(),
             proxy: String::new(),
             route_mode: RouteMode::Auto,
@@ -127,6 +130,14 @@ pub(crate) fn validate_proxy(proxy: &str) -> Result<()> {
 }
 
 impl Options {
+    fn automatic(&self) -> bool {
+        self.installed && !self.offline && self.hours > 0
+    }
+
+    pub fn accepts_release_from(&self, other: &Self) -> bool {
+        self.installed && !self.offline && self.source == other.source && self.beta == other.beta
+    }
+
     fn sources(&self) -> Vec<String> {
         let mut sources = Vec::new();
         for source in self
@@ -181,7 +192,7 @@ impl Options {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Release {
     pub tag_name: String,
     pub published_at: Option<String>,
@@ -191,7 +202,7 @@ pub struct Release {
     pub assets: Vec<Asset>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Asset {
     name: String,
     browser_download_url: String,
@@ -511,7 +522,10 @@ fn wait_monitored(
     transfer: Transfer<'_, '_>,
 ) -> Result<Output> {
     let mut last_time = Instant::now();
-    let mut last_bytes = fs::metadata(file).map(|meta| meta.len()).unwrap_or(0);
+    let mut last_bytes = transfer
+        .sink
+        .and_then(|_| fs::metadata(file).ok())
+        .map_or(0, |meta| meta.len());
     let mut speed = 0u64;
     loop {
         if is_cancelled(transfer.cancel) {
@@ -527,7 +541,9 @@ fn wait_monitored(
         }
         let now = Instant::now();
         let elapsed = now.duration_since(last_time).as_millis() as u64;
-        if elapsed >= 100 {
+        if elapsed >= 100
+            && let Some(sink) = transfer.sink
+        {
             let bytes = fs::metadata(file)
                 .map(|meta| meta.len())
                 .unwrap_or(last_bytes);
@@ -536,16 +552,14 @@ fn wait_monitored(
             }
             last_bytes = bytes;
             last_time = now;
-            if let Some(sink) = transfer.sink {
-                set_sink_progress(sink, label, bytes, speed);
-            }
+            set_sink_progress(sink, label, bytes, speed);
         }
         thread::sleep(Duration::from_millis(30));
     }
-    let final_bytes = fs::metadata(file)
-        .map(|meta| meta.len())
-        .unwrap_or(last_bytes);
     if let Some(sink) = transfer.sink {
+        let final_bytes = fs::metadata(file)
+            .map(|meta| meta.len())
+            .unwrap_or(last_bytes);
         set_sink_progress(sink, label, final_bytes, 0);
     }
     let mut stdout = Vec::new();
@@ -577,6 +591,10 @@ fn curl_download(
         bail!("{CANCELLED}");
     }
     let mut cmd = system_tool("curl.exe")?;
+    let (connect, total) = match transfer.mode {
+        HeaderMode::Asset => ("10", "180"),
+        HeaderMode::Manifest | HeaderMode::Api => ("5", "20"),
+    };
     cmd.args([
         "-q",
         "--silent",
@@ -590,9 +608,9 @@ fn curl_download(
         "--proto-redir",
         "=https",
         "--connect-timeout",
-        "10",
+        connect,
         "--max-time",
-        "180",
+        total,
         "--max-filesize",
     ])
     .arg(limit.to_string())
@@ -662,6 +680,17 @@ fn fetch_one(
     Ok(())
 }
 
+fn network_status(status: &str, code: Option<i32>) -> String {
+    let response = match status {
+        "" | "000" => "未收到 HTTP 响应".to_owned(),
+        _ => format!("HTTP {status}"),
+    };
+    match code {
+        Some(code) => format!("{response}，curl 退出码 {code}"),
+        None => response,
+    }
+}
+
 fn restart_for_resume_response(
     existing: u64,
     status: &str,
@@ -676,7 +705,8 @@ fn restart_for_resume_response(
     }
     ensure!(
         success && matches!(status, "200" | "206"),
-        "下载中断或网络不可用（HTTP {status}，curl 退出码 {code:?}），请检查网络、代理和发布地址"
+        "下载中断或网络不可用（{}），请检查网络、代理和发布地址",
+        network_status(status, code)
     );
     Ok(false)
 }
@@ -839,7 +869,12 @@ fn fetch_sources<T>(
                 }
                 Err(error) => Err(error),
             };
-            downloaded?;
+            if let Err(error) = downloaded {
+                if !matches!(transfer.mode, HeaderMode::Asset) && part.try_exists()? {
+                    fs::remove_file(part)?;
+                }
+                return Err(error);
+            }
             let result = match validate(part) {
                 Ok(result) => result,
                 Err(error) => {
@@ -866,7 +901,10 @@ fn with_per_page(raw: &str) -> String {
     }
 }
 
-fn fetch_manifest(options: &Options) -> Result<(Release, Option<String>)> {
+fn fetch_manifest(
+    options: &Options,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<(Release, Option<String>)> {
     let file = NamedTempFile::new()?.into_temp_path();
     let routes = candidate_routes(options);
     let candidates = route_candidates(&routes, MANIFEST_URL);
@@ -880,14 +918,14 @@ fn fetch_manifest(options: &Options) -> Result<(Release, Option<String>)> {
         Transfer {
             mode: HeaderMode::Manifest,
             sink: None,
-            cancel: None,
+            cancel,
         },
         |path| select(&fs::read(path)?, false),
     )?;
     Ok((release, candidate.mirror))
 }
 
-fn fetch_api(options: &Options) -> Result<Release> {
+fn fetch_api(options: &Options, cancel: Option<&Arc<AtomicBool>>) -> Result<Release> {
     let file = NamedTempFile::new()?.into_temp_path();
     let sources = options
         .sources()
@@ -905,14 +943,14 @@ fn fetch_api(options: &Options) -> Result<Release> {
         Transfer {
             mode: HeaderMode::Api,
             sink: None,
-            cancel: None,
+            cancel,
         },
         |path| select(&fs::read(path)?, options.beta),
     )?;
     Ok(release)
 }
 
-fn fetch_release(options: &Options) -> Result<Release> {
+fn fetch_release(options: &Options, cancel: Option<&Arc<AtomicBool>>) -> Result<Release> {
     ensure!(
         options.installed && !options.offline,
         "更新已停用或处于离线模式"
@@ -920,7 +958,7 @@ fn fetch_release(options: &Options) -> Result<Release> {
     options.validate()?;
     let mut errors = Vec::new();
     if !options.beta && !options.has_custom_source() {
-        match fetch_manifest(options) {
+        match fetch_manifest(options, cancel) {
             Ok((release, mirror)) => {
                 if let Some(prefix) = mirror {
                     remember_prefix(options, &prefix);
@@ -930,14 +968,15 @@ fn fetch_release(options: &Options) -> Result<Release> {
             Err(error) => errors.push(format!("静态清单 · {error:#}")),
         }
     }
-    match fetch_api(options) {
+    ensure!(!is_cancelled(cancel), "{CANCELLED}");
+    match fetch_api(options, cancel) {
         Ok(release) => Ok(release),
         Err(error) if errors.is_empty() => Err(error),
         Err(error) => bail!("{}；Releases API · {error:#}", errors.join("；")),
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Check {
     pub time: u64,
     source: String,
@@ -947,6 +986,26 @@ pub struct Check {
 }
 
 impl Check {
+    fn due(&self, options: &Options, now: u64) -> bool {
+        let hours = if self.error.is_some() {
+            1
+        } else {
+            options.hours
+        };
+        options.automatic()
+            && (self.time == 0 || now < self.time || now - self.time >= hours.saturating_mul(3600))
+    }
+
+    pub fn should_notify(&self, options: &Options) -> bool {
+        options.installed
+            && !options.offline
+            && self.error.is_none()
+            && self.release.as_ref().is_some_and(|release| {
+                options.muted_release.as_ref() != Some(&release.tag_name)
+                    && release.newer().unwrap_or(false)
+            })
+    }
+
     pub fn load(options: &Options) -> Result<Self> {
         let result: Self = diagnostics::load("check.json")?;
         if result.source != options.source || result.beta != options.beta {
@@ -956,9 +1015,36 @@ impl Check {
     }
 }
 
-pub fn check(options: &Options) -> Result<Check> {
+fn acquire_check(directory: &Path) -> Result<Option<fs::File>> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(directory.join(".lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+pub fn check(options: &Options, cancel: &Arc<AtomicBool>) -> Result<Check> {
+    ensure!(!is_cancelled(Some(cancel)), "{CANCELLED}");
+    ensure!(
+        options.installed && !options.offline,
+        "软件更新已停用或处于离线模式"
+    );
+    let root = crate::config::storage::updates_cache_dir()?;
+    let _guard = acquire_check(&root)?.context("正在后台检查更新，请稍后重试")?;
+    check_locked(options, Some(cancel))
+}
+
+fn check_locked(options: &Options, cancel: Option<&Arc<AtomicBool>>) -> Result<Check> {
     record(Event::UpdateCheck);
-    let result = fetch_release(options);
+    let root = crate::config::storage::active_data_root()?;
+    let result = fetch_release(options, cancel);
+    ensure!(!is_cancelled(cancel), "{CANCELLED}");
     let mut check = Check {
         time: diagnostics::now(),
         source: options.source.clone(),
@@ -972,29 +1058,48 @@ pub fn check(options: &Options) -> Result<Check> {
             check.error = Some(format!("{e:#}"));
         }
     }
+    ensure!(
+        root == crate::config::storage::active_data_root()?
+            && diagnostics::load::<Options>("updates.json")?.accepts_release_from(options),
+        "更新设置或数据目录已更改，请重新检查"
+    );
     diagnostics::store("check.json", &check)?;
     Ok(check)
 }
 
 pub fn startup() {
     install::cleanup_helper();
-    std::thread::spawn(|| {
-        if let Err(e) = startup_check() {
-            record(Event::UpdateFailed);
-            eprintln!("启动检查失败 · {e:#}");
-        }
-    });
+    background_check();
 }
 
-fn startup_check() -> Result<()> {
+pub fn background_check() {
+    let task = thread::Builder::new()
+        .name("update-check".into())
+        .spawn(|| {
+            if let Err(e) = scheduled_check() {
+                record(Event::UpdateFailed);
+                eprintln!("后台检查更新失败 · {e:#}");
+            }
+        });
+    if let Err(error) = task {
+        record(Event::UpdateFailed);
+        eprintln!("无法启动更新检查 · {error}");
+    }
+}
+
+fn scheduled_check() -> Result<()> {
     let options: Options = diagnostics::load("updates.json")?;
-    if !options.installed || options.offline || options.hours == 0 {
+    if !options.automatic() {
         return Ok(());
     }
     options.validate()?;
+    let root = crate::config::storage::updates_cache_dir()?;
+    let Some(_guard) = acquire_check(&root)? else {
+        return Ok(());
+    };
     let last = Check::load(&options)?;
-    if diagnostics::now().saturating_sub(last.time) >= options.hours * 3600 {
-        check(&options)?;
+    if last.due(&options, diagnostics::now()) {
+        check_locked(&options, None)?;
     }
     Ok(())
 }
@@ -1164,8 +1269,10 @@ fn signature_status(status: &str) -> Result<bool> {
     }
 }
 
-#[allow(dead_code)]
-pub fn probe_routes(options: &Options) -> Vec<RouteProbeResult> {
+pub fn probe_routes(options: &Options, cancel: &Arc<AtomicBool>) -> Vec<RouteProbeResult> {
+    if !options.installed || options.offline || is_cancelled(Some(cancel)) {
+        return Vec::new();
+    }
     let routes = candidate_routes(options);
     let proxy = options.proxy.as_str();
     std::thread::scope(|scope| {
@@ -1174,7 +1281,7 @@ pub fn probe_routes(options: &Options) -> Vec<RouteProbeResult> {
             .map(|route| {
                 let route = route.clone();
                 let url = https(&route.url(MANIFEST_URL));
-                scope.spawn(move || probe_route(&route, url, proxy))
+                scope.spawn(move || probe_route(&route, url, proxy, cancel))
             })
             .collect();
         handles
@@ -1184,8 +1291,12 @@ pub fn probe_routes(options: &Options) -> Vec<RouteProbeResult> {
     })
 }
 
-#[allow(dead_code)]
-fn probe_route(route: &Route, url: Result<Url>, proxy: &str) -> RouteProbeResult {
+fn probe_route(
+    route: &Route,
+    url: Result<Url>,
+    proxy: &str,
+    cancel: &Arc<AtomicBool>,
+) -> RouteProbeResult {
     let prefix = route.prefix.clone().unwrap_or_default();
     let failure = |latency_ms: Option<u64>, error: String| RouteProbeResult {
         label: route.label.clone(),
@@ -1234,9 +1345,22 @@ fn probe_route(route: &Route, url: Result<Url>, proxy: &str) -> RouteProbeResult
     }
     command.arg("--url").arg(url.as_str());
     let started = Instant::now();
-    let output = match command.output() {
-        Ok(output) => output,
+    let mut child = match command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+        Ok(child) => child,
         Err(error) => return failure(None, format!("无法运行系统 curl.exe：{error}")),
+    };
+    let output = match wait_monitored(
+        &mut child,
+        Path::new("NUL"),
+        &route.label,
+        Transfer {
+            mode: HeaderMode::Manifest,
+            sink: None,
+            cancel: Some(cancel),
+        },
+    ) {
+        Ok(output) => output,
+        Err(error) => return failure(None, format!("{error:#}")),
     };
     let elapsed = started.elapsed().as_millis() as u64;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -1264,8 +1388,8 @@ fn probe_route(route: &Route, url: Result<Url>, proxy: &str) -> RouteProbeResult
         failure(
             None,
             format!(
-                "探测失败（HTTP {status}，curl 退出码 {:?}）",
-                output.status.code()
+                "探测失败（{}）",
+                network_status(status, output.status.code())
             ),
         )
     }
@@ -1308,6 +1432,10 @@ fn download_inner(
 ) -> Result<Package> {
     ensure!(release.newer()?, "已是最新版本");
     ensure!(!is_cancelled(Some(cancel)), "{CANCELLED}");
+    ensure!(
+        options.installed && !options.offline,
+        "软件更新已停用或处于离线模式"
+    );
     options.validate()?;
     let name = format!("MouseInc-X-{}-windows-x86_64.exe", release.tag_name);
     let exe = release.asset(&name, MAX_EXE)?;
@@ -1411,6 +1539,7 @@ fn download_inner(
         )?;
         Ok((hash, signed))
     })?;
+    ensure!(!is_cancelled(Some(cancel)), "{CANCELLED}");
     if let Some(prefix) = pair.mirror.as_deref() {
         remember_prefix(options, prefix);
     }
@@ -1453,6 +1582,88 @@ mod tests {
             mirror: None,
             url: url.to_owned(),
         }
+    }
+
+    #[test]
+    fn automatic_checks_respect_schedule_errors_and_clock_changes() {
+        let mut options = Options::default();
+        let mut last = Check::default();
+        let now = 1_800_000_000;
+        assert!(!last.due(&options, now));
+        for hours in [24, 168] {
+            options.hours = hours;
+            assert!(Check::default().due(&options, now));
+            last.time = now;
+            last.error = None;
+            assert!(!last.due(&options, now + hours * 3600 - 1));
+            assert!(last.due(&options, now + hours * 3600));
+            assert!(last.due(&options, now - 1));
+            last.error = Some("网络未就绪".into());
+            assert!(!last.due(&options, now + 3599));
+            assert!(last.due(&options, now + 3600));
+        }
+        options.offline = true;
+        assert!(!last.due(&options, now + 86400));
+        options.offline = false;
+        options.installed = false;
+        assert!(!last.due(&options, now + 86400));
+        options.installed = true;
+        options.hours = 0;
+        assert!(!last.due(&options, now + 86400));
+    }
+
+    #[test]
+    fn reminders_are_specific_to_one_release_without_hiding_manual_updates() -> Result<()> {
+        let mut options = Options::default();
+        let mut check = Check {
+            release: Some(sample_release("v999.0.0")),
+            ..Default::default()
+        };
+        assert!(check.should_notify(&options));
+        options.muted_release = Some("v999.0.0".into());
+        assert!(!check.should_notify(&options));
+        assert!(check.release.as_ref().unwrap().newer()?);
+        check.release = Some(sample_release("v999.0.1"));
+        assert!(check.should_notify(&options));
+        options.offline = true;
+        assert!(!check.should_notify(&options));
+        assert!(!options.accepts_release_from(&Options::default()));
+        options.offline = false;
+        options.installed = false;
+        assert!(!check.should_notify(&options));
+        options.installed = true;
+        options.beta = true;
+        assert!(!options.accepts_release_from(&Options::default()));
+        options.beta = false;
+        options.source = "https://example.test/releases".into();
+        assert!(!options.accepts_release_from(&Options::default()));
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_a_check_does_not_start_any_network_work() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let options = Options::default();
+        let error = check(&options, &cancel).err().expect("检查应已取消");
+        assert_eq!(error.to_string(), CANCELLED);
+        assert!(probe_routes(&options, &cancel).is_empty());
+        let offline = Options {
+            offline: true,
+            ..Default::default()
+        };
+        cancel.store(false, Ordering::SeqCst);
+        assert!(check(&offline, &cancel).is_err());
+        assert!(probe_routes(&offline, &cancel).is_empty());
+    }
+
+    #[test]
+    fn scheduled_and_manual_checks_do_not_share_partial_files() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let first = acquire_check(directory.path())?.context("缺少检查锁")?;
+        assert!(acquire_check(directory.path())?.is_none());
+        drop(first);
+        assert!(acquire_check(directory.path())?.is_some());
+        Ok(())
     }
 
     #[test]
@@ -1543,6 +1754,11 @@ mod tests {
 
     #[test]
     fn range_fallback_restarts_when_the_server_ignores_resume() {
+        assert_eq!(
+            network_status("000", Some(28)),
+            "未收到 HTTP 响应，curl 退出码 28"
+        );
+        assert_eq!(network_status("403", None), "HTTP 403");
         assert!(restart_for_resume_response(128, "200", true, None).unwrap());
         assert!(restart_for_resume_response(128, "200", false, Some(33)).unwrap());
         assert!(!restart_for_resume_response(128, "206", true, None).unwrap());
@@ -1756,6 +1972,7 @@ mod tests {
         assert_eq!(options.route_mode, RouteMode::Auto);
         assert!(options.mirrors.is_empty());
         assert_eq!(options.last_good_mirror, None);
+        assert_eq!(options.muted_release, None);
         assert!(options.installed);
         assert_eq!(options.hours, 24);
         assert!(options.beta);

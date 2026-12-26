@@ -50,11 +50,23 @@ fn detail(cfg: &Config, id: ModuleId) -> String {
     }
 }
 
-fn app_module_profile(cfg: &Config, id: ModuleId) -> Option<String> {
-    cfg.app_profiles
-        .keys()
-        .find(|name| cfg.module_policy(id, name).effective)
-        .cloned()
+fn app_module_profile(
+    cfg: &Config,
+    id: ModuleId,
+    selected: &str,
+    foreground: Option<&str>,
+) -> Option<String> {
+    for name in [Some(selected), foreground].into_iter().flatten() {
+        if let Some(key) = super::app_rules::profile_name(cfg, name) {
+            return Some(key.to_owned());
+        }
+    }
+    let policies = cfg.application_policies(id);
+    let mut candidates = policies
+        .into_iter()
+        .filter(|(name, enabled)| !name.is_empty() && *enabled);
+    let (single, _) = candidates.next()?;
+    candidates.next().is_none().then_some(single)
 }
 
 fn exception_target(id: ModuleId, label: &str) -> search::Target {
@@ -123,6 +135,9 @@ fn module_exception(
     if id == ModuleId::RadialMenu && status.hotkey_error.is_some() {
         return Some(("热键冲突", true));
     }
+    if cfg.listener_blocked_by_recording(id) {
+        return Some(("录屏保护中", false));
+    }
     if !busy && !status.running.contains(&id) {
         return Some(("需要修复", true));
     }
@@ -164,9 +179,15 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(name) = app_module_profile(&self.draft, id) {
-            self.app = name;
+        if id == ModuleId::MouseGesture
+            && let Some(target) = self.trial_target()
+            && super::app_rules::profile_name(&self.draft, target).is_none()
+        {
+            self.jump(search::Target::AppTrial(target.to_owned()), window, cx);
+            return;
         }
+        self.app = app_module_profile(&self.draft, id, &self.app, self.foreground_app.as_deref())
+            .unwrap_or_default();
         self.jump(exception_target(id, "仅按应用"), window, cx);
     }
 
@@ -179,6 +200,16 @@ impl Settings {
     ) {
         if label == "仅按应用" {
             self.open_app_only_rule(id, window, cx);
+            return;
+        }
+        if id == ModuleId::Hotkeys
+            && label == "热键冲突"
+            && let Some(item) =
+                super::enhance::hotkey_issues(&self.draft, &self.status.hotkey_conflicts)
+                    .into_iter()
+                    .find_map(|(_, target)| target)
+        {
+            self.jump(search::Target::Enhancement { tab: 0, item }, window, cx);
             return;
         }
         self.jump(exception_target(id, label), window, cx);
@@ -236,25 +267,6 @@ impl Settings {
                 Ok(())
             },
         );
-        if !self.status.online && self.status.compatibility_error.is_none() {
-            body = body.child(
-                card(cx).child(
-                    row()
-                        .justify_between()
-                        .child(status_badge("常驻核心未启动", false, cx))
-                        .child(button(
-                            cx,
-                            "overview-start-core",
-                            "启动核心",
-                            |settings| {
-                                settings.start_core()?;
-                                settings.toast("正在启动常驻核心");
-                                Ok(())
-                            },
-                        )),
-                ),
-            );
-        }
         if self.show_setup_completion && !self.managing {
             let mut completion = card(cx).child(heading("起始配置已保存"));
             let trials = crate::settings::setup::immediate_trials(&self.draft);
@@ -293,7 +305,7 @@ impl Settings {
             if self.enabled_only {
                 return module_enabled(&self.draft, *id);
             }
-            self.managing || self.draft.installed(*id) || *id == ModuleId::BongoCat
+            self.managing || self.draft.installed(*id)
         };
         let (core, enhancements): (Vec<_>, Vec<_>) = ModuleId::AVAILABLE
             .into_iter()
@@ -429,6 +441,113 @@ impl Settings {
             )
     }
 
+    fn trial_target(&self) -> Option<&str> {
+        if self.app.is_empty() {
+            self.foreground_app.as_deref()
+        } else {
+            Some(&self.app)
+        }
+    }
+
+    fn toggle_overview_trial(&mut self) -> Result<()> {
+        if self.overview_trial {
+            self.overview_trial = false;
+            self.gesture_drawing = false;
+            return Ok(());
+        }
+        let target = self
+            .trial_target()
+            .map(str::to_owned)
+            .or_else(|| app_module_profile(&self.draft, ModuleId::MouseGesture, "", None));
+        if let Some(target) = target {
+            self.prepare_trial(&target)?;
+        } else {
+            self.gesture_template = None;
+            self.trial_app = None;
+            self.gesture_scope = Some(0);
+            self.gesture_tab = 0;
+        }
+        self.overview_trial = true;
+        Ok(())
+    }
+
+    fn overview_gesture_pad(&self, app: &str, cx: &Context<Self>) -> Div {
+        use crate::settings::gesture_canvas::Trial;
+        let mut trial = Trial::default();
+        let title = if app.is_empty() { "全局规则" } else { app };
+        let mut info = col().min_w_0().flex_1().gap_2().child(
+            row()
+                .flex_wrap()
+                .child(heading(title.to_owned()).flex_1().min_w_0().truncate())
+                .child(link_btn(
+                    cx,
+                    "trial-app-switch",
+                    "切换应用",
+                    |settings| {
+                        settings.go(3);
+                        Ok(())
+                    },
+                )),
+        );
+        if !app.is_empty() {
+            let policy = self.draft.module_policy(ModuleId::MouseGesture, app);
+            if policy.effective || self.gesture_points.is_empty() || self.gesture_drawing {
+                info = info.child(note(super::app_rules::rule_status(policy), cx));
+            }
+        }
+        if self.status.ready() && self.status.paused {
+            if self.status.manual_paused {
+                info = info.child(button(
+                    cx,
+                    "trial-resume",
+                    "恢复常驻核心",
+                    |settings| {
+                        settings.submit(Job::Pause(false));
+                        Ok(())
+                    },
+                ));
+            } else if let Some(reason) = self.status.pause_label() {
+                info = info.child(note(reason, cx));
+            }
+        }
+        if !self.gesture_drawing && !self.gesture_points.is_empty() {
+            trial = Trial::evaluate(&self.draft.gesture, &self.gesture_points);
+            let bindings =
+                crate::gesture::resolver::resolve(&self.draft, (!app.is_empty()).then_some(app));
+            let matched = trial.select_binding(&bindings);
+            info = info.child(heading(trial.summary(&self.draft, app, matched)));
+            if let Some(rule) = matched.filter(|_| !app.is_empty()) {
+                info = info.child(self.app_rule_actions(app, rule, cx));
+            }
+        }
+        let target = app.to_owned();
+        info = info.child(
+            row()
+                .flex_wrap()
+                .when_some(self.gesture_fix(app, cx), |actions, fix| actions.child(fix))
+                .child(link_btn(
+                    cx,
+                    "trial-editor",
+                    "查看手势规则",
+                    move |settings| {
+                        if target.is_empty() {
+                            settings.go(4);
+                            return Ok(());
+                        }
+                        settings.begin_trial(&target)
+                    },
+                )),
+        );
+        row()
+            .items_start()
+            .gap_5()
+            .p_4()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(self.trial_board(&trial, cx).flex_shrink_0())
+            .child(info)
+    }
+
     pub(super) fn module_list(&self, ids: &[ModuleId], cx: &Context<Self>) -> Div {
         let mut group = settings_group(cx);
         for (position, &id) in ids.iter().enumerate() {
@@ -448,6 +567,22 @@ impl Settings {
                 .child(div().flex_shrink_0().child(id.label()))
                 .child(div().flex_1())
                 .when(!removing && present, |name| {
+                    if id == ModuleId::MouseGesture
+                        && self.view == 0
+                        && !self.managing
+                        && !self.overview_trial
+                        && let Some(app) = self.trial_target()
+                        && let Some(reason) =
+                            crate::gesture::resolver::blocked_reason(&self.draft, app)
+                    {
+                        return name
+                            .child(note(app.to_owned(), cx).min_w_0().truncate())
+                            .child(
+                                note(reason, cx)
+                                    .text_color(cx.theme().warning)
+                                    .flex_shrink_0(),
+                            );
+                    }
                     name.child(kbd(detail(&self.draft, id), cx).flex_shrink_0())
                 });
             let mut line = settings_row(cx)
@@ -500,6 +635,17 @@ impl Settings {
                     {
                         line = line.child(self.exception_badge(id, label, issue, cx));
                     }
+                    if id == ModuleId::MouseGesture && self.view == 0 {
+                        let label = if self.overview_trial {
+                            "收起试画"
+                        } else {
+                            "试画手势"
+                        };
+                        line = line.child(
+                            button(cx, "overview-trial", label, Settings::toggle_overview_trial)
+                                .ghost(),
+                        );
+                    }
                     let mut open = Button::new(SharedString::from(format!("edit-{id:?}")))
                         .compact()
                         .ghost()
@@ -531,6 +677,11 @@ impl Settings {
                 line = self.anchor_setting(search::Setting::PetInstall, line, cx);
             }
             group = group.child(line);
+            if id == ModuleId::MouseGesture && present && self.overview_trial && !self.managing {
+                group = group.child(
+                    self.overview_gesture_pad(self.trial_app.as_deref().unwrap_or_default(), cx),
+                );
+            }
         }
         group
     }
@@ -696,6 +847,40 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
+    fn privacy_suspension_is_not_reported_as_a_broken_module() -> anyhow::Result<()> {
+        let mut cfg = Config {
+            recording_privacy: Some(Default::default()),
+            ..Config::default()
+        };
+        let mut runtime = Status::default();
+        runtime.online = true;
+        for id in [
+            ModuleId::ClipboardTools,
+            ModuleId::SelectionBar,
+            ModuleId::SuperDrag,
+            ModuleId::LiveEcho,
+        ] {
+            cfg.set_installed(id, true)?;
+            cfg.set_enabled(id, true)?;
+            assert!(!cfg.needs_listener(id));
+            assert_eq!(
+                module_exception(&cfg, &runtime, false, id),
+                Some(("录屏保护中", false))
+            );
+        }
+        cfg.demo_shortcuts
+            .insert(crate::presentation::Shortcut::Save);
+        assert!(cfg.needs_listener(ModuleId::LiveEcho));
+        assert_eq!(
+            module_exception(&cfg, &runtime, false, ModuleId::LiveEcho),
+            Some(("需要修复", true))
+        );
+        cfg.live_echo.keyboard = false;
+        assert!(!cfg.needs_listener(ModuleId::LiveEcho));
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
     fn module_status_describes_install_enable_and_runtime_states() -> anyhow::Result<()> {
         let mut cfg = Config::default();
         let mut runtime = Status::default();
@@ -764,17 +949,45 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn app_only_uses_an_explicit_target_or_a_unique_match() -> anyhow::Result<()> {
+        let mut cfg = Config::default();
+        let id = ModuleId::MouseGesture;
+        cfg.set_enabled(id, false)?;
+        for name in ["alpha.exe", "beta.exe", "edge.exe"] {
+            cfg.app_profiles
+                .entry(name.into())
+                .or_default()
+                .modules
+                .insert(id, true);
+        }
+        cfg.gesture.excluded_apps.push("EDGE.EXE".into());
+        assert_eq!(app_module_profile(&cfg, id, "", None), None);
+        assert_eq!(
+            app_module_profile(&cfg, id, "", Some("BETA.EXE")).as_deref(),
+            Some("beta.exe")
+        );
+        assert_eq!(
+            app_module_profile(&cfg, id, "edge.exe", Some("beta.exe")).as_deref(),
+            Some("edge.exe")
+        );
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
     fn app_only_badge_resolves_the_profile_that_enables_the_module() -> anyhow::Result<()> {
         let mut cfg = Config::default();
         let id = ModuleId::ClipboardTools;
         cfg.set_enabled(id, false)?;
-        assert_eq!(app_module_profile(&cfg, id), None);
+        assert_eq!(app_module_profile(&cfg, id, "", None), None);
         cfg.app_profiles
             .entry("editor.exe".into())
             .or_default()
             .modules
             .insert(id, true);
-        assert_eq!(app_module_profile(&cfg, id).as_deref(), Some("editor.exe"));
+        assert_eq!(
+            app_module_profile(&cfg, id, "", None).as_deref(),
+            Some("editor.exe")
+        );
 
         cfg.app_profiles.clear();
         cfg.scenarios
@@ -783,7 +996,10 @@ mod tests {
             .entry("player.exe".into())
             .or_default()
             .scenario = Some("专注".into());
-        assert_eq!(app_module_profile(&cfg, id).as_deref(), Some("player.exe"));
+        assert_eq!(
+            app_module_profile(&cfg, id, "", None).as_deref(),
+            Some("player.exe")
+        );
 
         cfg.app_profiles.clear();
         cfg.scenarios
@@ -792,7 +1008,7 @@ mod tests {
             .entry("quiet.exe".into())
             .or_default()
             .scenario = Some("休息".into());
-        assert_eq!(app_module_profile(&cfg, id), None);
+        assert_eq!(app_module_profile(&cfg, id, "", None), None);
         Ok(())
     }
 

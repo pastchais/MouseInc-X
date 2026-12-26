@@ -134,12 +134,11 @@ enum EnhanceEvent {
 struct WindowEnhanceState {
     hwnd: HWND,
     enabled: bool,
-    global_enabled: bool,
     alt_drag: bool,
     alt_resize: bool,
     wheel_through: bool,
     wheel_natural: bool,
-    app_policies: Vec<(String, bool)>,
+    app_policies: crate::config::ListenerPolicy,
     drag: Option<DragSession>,
     pending_drag: Option<(DragSession, POINT)>,
     snap: SnapConfig,
@@ -156,12 +155,11 @@ impl Default for WindowEnhanceState {
         Self {
             hwnd: HWND::default(),
             enabled: false,
-            global_enabled: false,
             alt_drag: true,
             alt_resize: true,
             wheel_through: false,
             wheel_natural: false,
-            app_policies: vec![],
+            app_policies: Default::default(),
             drag: None,
             pending_drag: None,
             snap: SnapConfig::default(),
@@ -221,14 +219,7 @@ impl WindowEnhanceState {
     }
 
     fn allowed(&self, process: &str) -> bool {
-        if let Some((_, on)) = self
-            .app_policies
-            .iter()
-            .find(|(app, _)| app.eq_ignore_ascii_case(process))
-        {
-            return *on;
-        }
-        self.global_enabled
+        self.app_policies.allowed(process)
     }
 
     fn wake(&self) {
@@ -254,7 +245,6 @@ pub fn sync(enabled: bool, cfg: &Config) {
         s.stop_drag();
         s.drop_pending_wheel_events();
         s.enabled = enabled;
-        s.global_enabled = cfg.modules[&ModuleId::WindowEnhance];
         s.alt_drag = cfg.window_enhance.alt_drag;
         s.alt_resize = cfg.window_enhance.alt_resize;
         s.snap.clone_from(&cfg.window_enhance.snap);
@@ -266,7 +256,11 @@ pub fn sync(enabled: bool, cfg: &Config) {
         s.accent = crate::theme::hex_rgb(crate::theme::BrandPalette::resolve(&cfg.theme).accent);
         s.wheel_through = cfg.window_enhance.wheel_through;
         s.wheel_natural = cfg.window_enhance.wheel_natural;
-        s.app_policies = cfg.application_policies(ModuleId::WindowEnhance);
+        s.app_policies = if enabled {
+            cfg.listener_policy(ModuleId::WindowEnhance)
+        } else {
+            Default::default()
+        };
         if !enabled {
             s.events.clear();
         }
@@ -886,8 +880,7 @@ mod tests {
             .insert(ModuleId::WindowEnhance, false);
         cfg.window_enhance.excluded_apps.push("blocked.exe".into());
         let state = WindowEnhanceState {
-            global_enabled: cfg.modules[&ModuleId::WindowEnhance],
-            app_policies: cfg.application_policies(ModuleId::WindowEnhance),
+            app_policies: cfg.listener_policy(ModuleId::WindowEnhance),
             ..Default::default()
         };
         for process in ["editor.exe", "blocked.exe", "other.exe", ""] {

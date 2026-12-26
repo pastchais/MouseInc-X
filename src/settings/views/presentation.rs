@@ -191,7 +191,14 @@ impl Settings {
                 )
                 .border_t_1(),
             );
-        let trial = self.echo_trial(win, cx);
+        let protected = self.draft.recording_privacy.is_some();
+        let trial = if protected {
+            self.echo_preview.stop();
+            self.echo_preview.drop_image(win);
+            div()
+        } else {
+            self.echo_trial(win, cx)
+        };
         let preview_available = desktop_preview_available(&self.status, self.busy);
         let preview_hint = if self.status.paused {
             "常驻核心已暂停"
@@ -219,7 +226,7 @@ impl Settings {
         let mut content = col()
             .gap_4()
             .child(modules)
-            .child(preview)
+            .when(!protected, |panel| panel.child(preview))
             .child(row().child(link_btn(
                 cx,
                 "echo-advanced",
@@ -371,7 +378,8 @@ impl Settings {
                                 .flex_wrap()
                                 .child(heading("显示范围"))
                                 .child(div().flex_1())
-                                .child(scopes)
+                                .when(!protected, |line| line.child(scopes))
+                                .when(protected, |line| line.child("录屏保护中"))
                                 .child(link_btn(
                                     cx,
                                     "presentation-app-rules",
@@ -382,7 +390,7 @@ impl Settings {
                                     },
                                 )),
                         )
-                        .when(options.scope == KeyboardScope::Custom, |d| {
+                        .when(protected || options.scope == KeyboardScope::Custom, |d| {
                             d.child(shortcuts)
                                 .child(note(format!("已选 {selection_count} 项"), cx))
                         }),

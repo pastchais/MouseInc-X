@@ -4,46 +4,33 @@ use crate::{
     config::{Action, EdgeBinding, HotkeyRule, VolumeOp, VolumeOsdMode, VolumeSoundStyle},
     hotkeys::SideShortcut,
 };
-use std::os::windows::ffi::OsStringExt;
-use windows::{
-    Win32::UI::{Controls::Dialogs::*, WindowsAndMessaging::GetForegroundWindow},
-    core::{PCWSTR, PWSTR, w},
-};
+use windows::core::w;
 
-pub(super) fn choose_file(filter: PCWSTR, owner: isize) -> Result<Option<PathBuf>> {
-    let mut path = vec![0u16; 32_768];
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: windows::Win32::Foundation::HWND(owner as _),
-        lpstrFilter: filter,
-        lpstrFile: PWSTR(path.as_mut_ptr()),
-        nMaxFile: path.len() as u32,
-        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_EXPLORER,
-        ..Default::default()
-    };
-    if unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
-        let end = path
-            .iter()
-            .position(|&unit| unit == 0)
-            .unwrap_or(path.len());
-        return Ok(Some(PathBuf::from(std::ffi::OsString::from_wide(
-            &path[..end],
-        ))));
-    }
-    let error = unsafe { CommDlgExtendedError() };
-    ensure!(error.0 == 0, "打开文件选择框失败，错误码 {}", error.0);
-    Ok(None)
-}
-
-fn choose_volume_sound() -> Result<Option<PathBuf>> {
-    let Some(path) = choose_file(w!("PCM WAV 音频\0*.wav\0\0"), unsafe {
-        GetForegroundWindow().0 as isize
-    })?
-    else {
-        return Ok(None);
-    };
-    crate::actions::volume::validate_custom_sound(&path)?;
-    Ok(Some(path))
+fn choose_volume_sound(settings: &mut Settings, dialog: Dialog<'_, '_>, reuse: bool) -> Result<()> {
+    let current = settings.draft.wheel_edge.volume.custom_sound_path.clone();
+    settings.show_dialog(
+        dialog,
+        move |owner| {
+            if reuse
+                && let Some(path) = current
+                && crate::actions::volume::validate_custom_sound(&path).is_ok()
+            {
+                return Ok(Some(path));
+            }
+            let Some(path) = dialogs::choose_file(owner, w!("PCM WAV 音频\0*.wav\0\0"), None)?
+            else {
+                return Ok(None);
+            };
+            crate::actions::volume::validate_custom_sound(&path)?;
+            Ok(Some(path))
+        },
+        |settings, path| {
+            let volume = &mut settings.draft.wheel_edge.volume;
+            volume.custom_sound_path = Some(path);
+            volume.sound_style = VolumeSoundStyle::Custom;
+            Ok(())
+        },
+    )
 }
 
 fn truncated_file_name(path: &std::path::Path) -> String {
@@ -86,6 +73,68 @@ fn volume_migration_keeps_custom_bindings() {
     assert!(!legacy_volume_triplet(&edge));
     edge.press_actions = send("Ctrl+VolumeMute");
     assert!(!legacy_volume_triplet(&edge));
+}
+
+pub(super) fn hotkey_issues(cfg: &Config, runtime: &[String]) -> Vec<(String, Option<usize>)> {
+    let mut issues: Vec<_> = super::review::hotkey_duplicates(cfg)
+        .into_iter()
+        .map(|(message, _, index)| (format!("软件内重复 · {message}"), Some(index)))
+        .collect();
+    if runtime.is_empty() {
+        return issues;
+    }
+    let mut labels = HashMap::new();
+    for (index, rule) in cfg.hotkeys.rules.iter().enumerate() {
+        if !rule.valid || rule.actions.is_empty() || SideShortcut::parse(&rule.keys).is_some() {
+            continue;
+        }
+        let message = crate::hotkeys::registration_message(
+            &rule.name,
+            &rule.keys,
+            hotkey_parse::parse(&rule.keys).is_err(),
+        );
+        labels
+            .entry(message)
+            .and_modify(|target| *target = None)
+            .or_insert(Some(index));
+    }
+    for message in runtime {
+        let target = labels.get(message).copied().flatten();
+        if target.is_some() && issues.iter().any(|(_, item)| *item == target) {
+            continue;
+        }
+        issues.push((format!("系统注册 · {message}"), target));
+    }
+    issues
+}
+
+#[::core::prelude::v1::test]
+fn hotkey_issues_distinguish_system_failures_and_duplicate_chords() -> Result<()> {
+    let mut cfg = Config::default();
+    cfg.set_enabled(ModuleId::Hotkeys, true)?;
+    let mut rule = cfg.hotkeys.rules[0].clone();
+    rule.valid = true;
+    rule.keys = "Ctrl+Alt+F22".into();
+    let mut other = rule.clone();
+    other.keys = "Shift+F23".into();
+    cfg.hotkeys.rules = vec![rule, other.clone()];
+    let runtime = vec![crate::hotkeys::registration_message(
+        &other.name,
+        &other.keys,
+        false,
+    )];
+    assert_eq!(hotkey_issues(&cfg, &runtime)[0].1, Some(1));
+    cfg.hotkeys.rules[0].keys = "shift+f23".into();
+    let duplicate = hotkey_issues(&cfg, &runtime);
+    assert_eq!(duplicate.len(), 1);
+    assert!(duplicate[0].0.contains("软件内重复"));
+    assert_eq!(duplicate[0].1, Some(1));
+    cfg.hotkeys.rules[0] = other;
+    assert_eq!(hotkey_issues(&cfg, &runtime).last().unwrap().1, None);
+    cfg.hotkeys.rules[0].valid = false;
+    cfg.hotkeys.rules[1].keys = "Shift+F21".into();
+    assert_eq!(hotkey_issues(&cfg, &runtime)[0].1, None);
+    Ok(())
 }
 
 impl Settings {
@@ -161,16 +210,42 @@ impl Settings {
 
     fn tab_hotkeys(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut body = col().gap_3();
-        if !self.status.hotkey_conflicts.is_empty() {
-            body = body.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(cx.theme().danger)
-                    .child(format!(
-                        "热键冲突：{}",
-                        self.status.hotkey_conflicts.join("；")
-                    )),
-            );
+        let issues = hotkey_issues(&self.draft, &self.status.hotkey_conflicts);
+        if !issues.is_empty() {
+            let mut alerts = col()
+                .id("hotkey-issues")
+                .max_h(px(108.))
+                .overflow_y_scroll();
+            for (order, (message, target)) in issues.into_iter().enumerate() {
+                alerts = alerts.child(
+                    row()
+                        .min_h(px(34.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(cx.theme().danger)
+                                .child(message),
+                        )
+                        .when_some(target, |line, item| {
+                            line.child(
+                                Button::new(("hotkey-issue", order))
+                                    .compact()
+                                    .label("定位绑定")
+                                    .accessibility_label(format!("定位热键规则 {}", item + 1))
+                                    .on_click(cx.listener(move |settings, _, win, cx| {
+                                        settings.jump(
+                                            search::Target::Enhancement { tab: 0, item },
+                                            win,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        }),
+                );
+            }
+            body = body.child(alerts);
         }
 
         let rules = &self.draft.hotkeys.rules;
@@ -397,29 +472,20 @@ impl Settings {
         }
         let mut styles = segment_group(cx).flex_wrap().min_w_0();
         for style in VolumeSoundStyle::ALL {
-            styles = styles.child(segment(
-                cx,
-                format!("volume-sound-{style:?}"),
-                style.label(),
-                volume.sound_style == style,
-                move |s| {
-                    let volume = &mut s.draft.wheel_edge.volume;
-                    if style == VolumeSoundStyle::Custom {
-                        if let Some(path) = &volume.custom_sound_path
-                            && crate::actions::volume::validate_custom_sound(path).is_ok()
-                        {
-                            volume.sound_style = style;
-                            return Ok(());
-                        }
-                        let Some(path) = choose_volume_sound()? else {
-                            return Ok(());
-                        };
-                        volume.custom_sound_path = Some(path);
-                    }
-                    volume.sound_style = style;
+            let id = format!("volume-sound-{style:?}");
+            let selected = volume.sound_style == style;
+            if style == VolumeSoundStyle::Custom {
+                styles = styles.child(segment_item(id, style.label(), selected, cx).on_click(
+                    dialog_click(cx, |settings, dialog| {
+                        choose_volume_sound(settings, dialog, true)
+                    }),
+                ));
+            } else {
+                styles = styles.child(segment(cx, id, style.label(), selected, move |settings| {
+                    settings.draft.wheel_edge.volume.sound_style = style;
                     Ok(())
-                },
-            ));
+                }));
+            }
         }
         let mut group = settings_group(cx)
             .child(settings_row(cx).flex_wrap().child("每格音量").child(steps))
@@ -469,13 +535,12 @@ impl Settings {
                         .border_t_1()
                         .flex_wrap()
                         .child(note(label, cx).min_w_0().truncate())
-                        .child(button(cx, "volume-wav", "选择 WAV…", |settings| {
-                            let Some(path) = choose_volume_sound()? else {
-                                return Ok(());
-                            };
-                            settings.draft.wheel_edge.volume.custom_sound_path = Some(path);
-                            Ok(())
-                        })),
+                        .child(dialog_button(
+                            cx,
+                            "volume-wav",
+                            "选择 WAV…",
+                            |settings, dialog| choose_volume_sound(settings, dialog, false),
+                        )),
                 );
             }
             group = group.child(settings_row(cx).border_t_1().child("解除静音时提示").child(
@@ -980,6 +1045,9 @@ impl Settings {
     }
 
     fn tab_window_enhance(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
+        if let Some(editor) = self.layout_panel(win, cx) {
+            return editor;
+        }
         let we = self.draft.window_enhance.clone();
         let (excl_in, excl_val) = self.new_name("排除窗口增强进程，如 game.exe", win, cx);
         let mut excl_card =
@@ -1082,6 +1150,7 @@ impl Settings {
                             )),
                     ),
             )
+            .child(self.layout_list(cx))
             .child(self.snap_settings(win, cx))
             .child(excl_card)
     }
@@ -1091,20 +1160,25 @@ impl Settings {
         let cb = self.draft.clipboard.clone();
         let (excl_in, excl_val) = self.new_name("隐私排除进程，如 KeePass.exe", win, cx);
 
-        let head = row()
-            .flex_wrap()
-            .when(running, |line| line.child(note("监听中", cx)))
-            .child(div().flex_1())
-            .child(button(cx, "clip-refresh", "刷新历史", |s| {
-                ensure!(s.status.online, "常驻核心未运行");
-                s.submit(Job::FetchClipboard);
-                Ok(())
-            }))
-            .child(button(cx, "clip-clear", "清空历史", |s| {
-                ensure!(s.status.online, "常驻核心未运行");
-                s.submit(Job::ClearClipboard);
-                Ok(())
-            }));
+        let protected = self.draft.recording_privacy.is_some();
+        let head = if protected {
+            row().child("录屏保护中")
+        } else {
+            row()
+                .flex_wrap()
+                .when(running, |line| line.child(note("监听中", cx)))
+                .child(div().flex_1())
+                .child(button(cx, "clip-refresh", "刷新历史", |s| {
+                    ensure!(s.status.online, "常驻核心未运行");
+                    s.submit(Job::FetchClipboard);
+                    Ok(())
+                }))
+                .child(button(cx, "clip-clear", "清空历史", |s| {
+                    ensure!(s.status.online, "常驻核心未运行");
+                    s.submit(Job::ClearClipboard);
+                    Ok(())
+                }))
+        };
         let mut settings_card = card(cx).gap_2().child(
             row()
                 .flex_wrap()
@@ -1164,6 +1238,9 @@ impl Settings {
             settings_card = settings_card.child(tags);
         }
 
+        if protected {
+            return col().gap_3().child(head).child(settings_card);
+        }
         let mut history_card = card(cx).gap_2().child(heading(format!(
             "当前内存历史（{} 条）",
             self.clipboard_items.len()

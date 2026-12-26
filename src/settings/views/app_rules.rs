@@ -1,18 +1,84 @@
 use super::*;
-use crate::config::{GestureAppGroup, GestureConfig};
+use crate::actions::window_ops::layout::window_frame_rect;
+use crate::config::GestureConfig;
 use std::{collections::HashSet, sync::Arc};
 use windows::Win32::{
-    Foundation::{HWND, POINT, RECT},
-    Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+    Foundation::{HWND, POINT},
+    Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
     System::Threading::GetCurrentProcessId,
     UI::{
+        Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         Input::KeyboardAndMouse::VK_LBUTTON,
         WindowsAndMessaging::{
-            GA_ROOT, GWL_EXSTYLE, GetAncestor, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-            GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW, WindowFromPoint,
+            EVENT_SYSTEM_FOREGROUND, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
+            GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
+            IsWindowVisible, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_TOOLWINDOW,
+            WindowFromPoint,
         },
     },
 };
+
+#[derive(Default)]
+pub(in crate::settings) struct AppList {
+    names: Vec<String>,
+    selected: Option<usize>,
+    scroll: UniformListScrollHandle,
+    dirty: bool,
+    page_size: usize,
+}
+
+impl AppList {
+    pub(in crate::settings) fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    fn sync(&mut self, cfg: &Config, app: &mut String) -> bool {
+        let profiles = &cfg.app_profiles;
+        let mut removed = false;
+        if self.names.len() != profiles.len() || self.dirty {
+            self.dirty = false;
+            if self.names.len() != profiles.len() || self.names.iter().ne(profiles.keys()) {
+                let previous = self
+                    .selected
+                    .filter(|&index| self.names.get(index) == Some(app));
+                self.names = profiles.keys().cloned().collect();
+                if let Some(index) = previous
+                    && !profiles.contains_key(app)
+                {
+                    *app = self
+                        .names
+                        .get(index.min(self.names.len().saturating_sub(1)))
+                        .cloned()
+                        .unwrap_or_default();
+                    removed = true;
+                }
+                self.selected = None;
+            }
+        }
+        let index = self.names.binary_search(app).ok();
+        if self.selected != index {
+            self.selected = index;
+            if let Some(index) = index {
+                self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+            }
+        }
+        removed
+    }
+
+    fn navigate(&self, key: &str, page: usize) -> Option<&String> {
+        let last = self.names.len().checked_sub(1)?;
+        let index = match key {
+            "home" => 0,
+            "end" => last,
+            "up" => self.selected.map_or(last, |index| index.saturating_sub(1)),
+            "down" => self.selected.map_or(0, |index| (index + 1).min(last)),
+            "pageup" => self.selected.unwrap_or(0).saturating_sub(page),
+            "pagedown" => self.selected.map_or(0, |index| (index + page).min(last)),
+            _ => return None,
+        };
+        self.names.get(index)
+    }
+}
 
 struct ScannedApp {
     name: String,
@@ -80,25 +146,101 @@ fn icon_box(icon: Option<Arc<RenderImage>>, size: f32, cx: &App) -> Div {
     }
 }
 
-fn window_frame_rect(hwnd: HWND) -> Option<RECT> {
-    let mut rect = RECT::default();
-    let dwm = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut rect).cast(),
-            size_of::<RECT>() as u32,
-        )
-    };
-    if dwm.is_err() || rect.right <= rect.left || rect.bottom <= rect.top {
-        rect = RECT::default();
-        unsafe { GetWindowRect(hwnd, &mut rect).ok()? };
-    }
-    (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+fn pick_window_at(point: POINT) -> Option<HWND> {
+    application_window(unsafe { WindowFromPoint(point) })
 }
 
-fn pick_window_at(point: POINT) -> Option<HWND> {
-    let raw = unsafe { WindowFromPoint(point) };
+thread_local! {
+    static LAST_APP: std::cell::Cell<Option<(HWND, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(in crate::settings) struct ForegroundWatch(HWINEVENTHOOK);
+
+impl ForegroundWatch {
+    pub(in crate::settings) fn start() -> Self {
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(remember_foreground),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        Self(hook)
+    }
+}
+
+impl Drop for ForegroundWatch {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = UnhookWinEvent(self.0);
+            }
+        }
+        LAST_APP.set(None);
+    }
+}
+
+unsafe extern "system" fn remember_foreground(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if !hwnd.is_invalid() && !crate::modules::context::shell_window(hwnd) {
+        LAST_APP.set(Some((hwnd, crate::modules::context::window_pid(hwnd))));
+    }
+}
+
+pub(in crate::settings) fn foreground_app() -> Option<String> {
+    let window = application_window(unsafe { GetForegroundWindow() })?;
+    LAST_APP.set(Some((window, crate::modules::context::window_pid(window))));
+    process_key(&crate::modules::context::process_name(window))
+}
+
+impl ForegroundWatch {
+    pub(in crate::settings) fn pause_target(
+        &self,
+    ) -> Result<Option<(crate::modules::context::ProcessStamp, String)>> {
+        use crate::modules::context;
+        ensure!(!self.0.is_invalid(), "无法跟踪前台程序");
+        let (hwnd, pid) = if let Some((hwnd, pid)) = LAST_APP.get() {
+            if application_window(hwnd) != Some(hwnd) || context::window_pid(hwnd) != pid {
+                return Ok(None);
+            }
+            (hwnd, pid)
+        } else {
+            let mut only = None;
+            for window in crate::actions::background::list_windows()? {
+                let Some(hwnd) = application_window(HWND(window.hwnd as *mut _)) else {
+                    continue;
+                };
+                let pid = context::window_pid(hwnd);
+                if only.is_some_and(|(_, previous)| previous != pid) {
+                    return Ok(None);
+                }
+                only = Some((hwnd, pid));
+            }
+            let Some(target) = only else { return Ok(None) };
+            target
+        };
+        let stamp = context::ProcessStamp::read(pid)?;
+        let name = context::process_name(hwnd);
+        ensure!(
+            context::window_pid(hwnd) == pid && stamp.current(),
+            "目标程序已退出"
+        );
+        Ok(Some((stamp, name)))
+    }
+}
+
+fn application_window(raw: HWND) -> Option<HWND> {
     if raw.0.is_null() {
         return None;
     }
@@ -167,13 +309,7 @@ fn highlight_pixmap(w: i32, h: i32, accent: u32) -> Option<tiny_skia::Pixmap> {
     Some(pix)
 }
 
-pub(in crate::settings) fn process_key(name: &str) -> Option<String> {
-    let name = name.trim().to_lowercase();
-    (name.len() > 4
-        && name.ends_with(".exe")
-        && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']))
-    .then_some(name)
-}
+pub(in crate::settings) use crate::search::process_key;
 
 #[cfg(test)]
 fn process_names(names: impl Iterator<Item = String>) -> Vec<String> {
@@ -183,19 +319,53 @@ fn process_names(names: impl Iterator<Item = String>) -> Vec<String> {
     names
 }
 
+pub(in crate::settings) fn profile_name<'a>(cfg: &'a Config, name: &str) -> Option<&'a str> {
+    if name.is_empty() {
+        return None;
+    }
+    cfg.app_profiles
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(name))
+        .map(String::as_str)
+}
+
 fn open_profile(cfg: &mut Config, name: &str) -> Result<String> {
     let Some(key) = process_key(name) else {
         bail!("请填写进程文件名，如 chrome.exe");
     };
-    if let Some(existing) = cfg
-        .app_profiles
-        .keys()
-        .find(|k| k.eq_ignore_ascii_case(&key))
-    {
-        return Ok(existing.clone());
+    if let Some(existing) = profile_name(cfg, &key) {
+        return Ok(existing.to_owned());
     }
     cfg.app_profiles.insert(key.clone(), Default::default());
     Ok(key)
+}
+
+fn fix_gesture_policy(
+    cfg: &mut Config,
+    name: &str,
+    source: config::ModulePolicySource,
+) -> Result<()> {
+    let id = ModuleId::MouseGesture;
+    cfg.require_installed(id)?;
+    let policy = cfg.module_policy(id, name);
+    ensure!(
+        policy.source == source && !policy.effective,
+        "应用规则已变更，请重新确认"
+    );
+    ensure!(process_key(name).is_some(), "请选择有效的目标应用");
+    if policy.excluded {
+        cfg.gesture
+            .excluded_apps
+            .retain(|entry| !entry.eq_ignore_ascii_case(name));
+    } else {
+        let key = open_profile(cfg, name)?;
+        cfg.app_profiles
+            .entry(key)
+            .or_default()
+            .modules
+            .insert(id, true);
+    }
+    Ok(())
 }
 
 fn gesture_scope(gesture: &GestureConfig, app: &str) -> Option<usize> {
@@ -219,29 +389,14 @@ pub(in crate::settings) fn ensure_gesture_scope(
         return Ok(scope);
     }
     let key = process_key(app).ok_or_else(|| anyhow::anyhow!("请先选择有效的应用进程"))?;
-    let mut name = key.clone();
-    let mut suffix = 2;
-    while gesture
-        .app_groups
-        .iter()
-        .any(|group| group.name.eq_ignore_ascii_case(&name))
-    {
-        name = format!("{key} ({suffix})");
-        suffix += 1;
-    }
-    gesture.app_groups.push(GestureAppGroup {
-        name,
-        match_apps: vec![key],
-        ignore_global: false,
-        rules: vec![],
-    });
-    Ok(gesture.app_groups.len())
+    Ok(schemes::dedicated_group(gesture, &key) + 1)
 }
 
-fn rule_status(policy: config::ModulePolicy) -> String {
+pub(in crate::settings) fn rule_status(policy: config::ModulePolicy) -> String {
     use config::ModulePolicySource;
     let source = match policy.source {
         ModulePolicySource::ExclusionList => "排除名单",
+        ModulePolicySource::RecordingPrivacy => "录屏隐私保护",
         ModulePolicySource::UnknownProcess => "无法识别前台应用",
         ModulePolicySource::NotAdded => "未添加",
         ModulePolicySource::ExternalIntegration => return "外部集成".into(),
@@ -279,16 +434,43 @@ fn rule_summary(cfg: &Config, name: &str, policy: &config::AppPolicy) -> String 
 }
 
 impl Settings {
-    pub(super) fn begin_trial(&mut self, name: &str) -> Result<()> {
+    pub(in crate::settings) fn begin_trial(&mut self, name: &str) -> Result<()> {
+        self.prepare_trial(name)?;
+        self.go(4);
+        Ok(())
+    }
+
+    pub(in crate::settings) fn prepare_trial(&mut self, name: &str) -> Result<()> {
         self.draft.require_installed(ModuleId::MouseGesture)?;
         let Some(name) = process_key(name) else {
             bail!("请输入有效的进程名，如 chrome.exe")
         };
+        self.app = profile_name(&self.draft, &name).unwrap_or(&name).to_owned();
         self.trial_app = Some(name);
-        self.go(4);
         self.choose_template(None);
         self.recording_preview = self.gesture_points.len() >= 2;
         Ok(())
+    }
+
+    pub(in crate::settings) fn gesture_fix(&self, app: &str, cx: &Context<Self>) -> Option<Button> {
+        let policy = self.draft.module_policy(ModuleId::MouseGesture, app);
+        if !policy.installed || policy.effective || app.is_empty() {
+            return None;
+        }
+        let label = if policy.excluded {
+            "移出排除名单"
+        } else {
+            "仅在此应用开启"
+        };
+        let target = app.to_owned();
+        Some(
+            button(cx, "fix-app-gesture", label, move |settings| {
+                fix_gesture_policy(&mut settings.draft, &target, policy.source)?;
+                settings.toast(format!("{target} · {label}"));
+                Ok(())
+            })
+            .accessibility_label(format!("{app} · {label}")),
+        )
     }
 
     pub(in crate::settings) fn correct_policy(&mut self, name: &str) -> Result<()> {
@@ -318,10 +500,10 @@ impl Settings {
     }
 
     fn icon_for(&self, name: &str) -> Option<Arc<RenderImage>> {
-        self.app_icons
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .and_then(|(_, icon)| icon.clone())
+        if name.chars().any(char::is_uppercase) {
+            return self.app_icons.get(&name.to_lowercase()).cloned().flatten();
+        }
+        self.app_icons.get(name).cloned().flatten()
     }
 
     fn start_picker(&mut self, cx: &mut Context<Self>) {
@@ -428,12 +610,7 @@ impl Settings {
             .ok()
             .and_then(icon_image);
         self.cache_icon(&key, icon, cx);
-        let before = self.draft.clone();
-        if let Err(e) = self.choose_app(&key) {
-            self.error = format!("{e:#}");
-        } else if before != self.draft {
-            self.changed();
-        }
+        self.run_control(|settings| settings.choose_app(&key), cx);
     }
 
     fn app_picker(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -522,7 +699,7 @@ impl Settings {
         let mut picker = col().gap_3().child(
             row()
                 .flex_wrap()
-                .child(heading("应用").flex_1())
+                .child(heading(format!("应用 · {}", self.draft.app_profiles.len())).flex_1())
                 .child(link_btn(
                     cx,
                     "manual-app",
@@ -614,17 +791,7 @@ impl Settings {
                             .child(app.title.clone()),
                     )
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        if s.busy {
-                            return;
-                        }
-                        let previous = s.draft.clone();
-                        s.error.clear();
-                        if let Err(e) = s.choose_app(&key) {
-                            s.error = format!("{e:#}");
-                        } else if previous != s.draft {
-                            s.changed();
-                        }
-                        cx.notify();
+                        s.run_control(|settings| settings.choose_app(&key), cx);
                     }));
                 let mut line = row().items_center().gap_1().child(click);
                 if self.draft.installed(ModuleId::MouseGesture) {
@@ -642,65 +809,177 @@ impl Settings {
         if self.draft.app_profiles.is_empty() {
             return picker.child(note("暂无应用规则", cx));
         }
-        let mut list = settings_group(cx)
-            .id("saved-apps")
-            .max_h(px(218.))
-            .overflow_y_scroll();
-        for (index, (name, policy)) in self.draft.app_profiles.iter().enumerate() {
-            let key = name.clone();
-            let selected = name == &self.app;
-            list = list.child(
-                settings_row(cx)
-                    .id(format!("app-{name}"))
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .when(index > 0, |line| line.border_t_1())
-                    .when(selected, |line| line.bg(sidebar_accent).text_color(primary))
-                    .when(!selected, move |line| {
-                        line.hover(move |style| style.bg(accent))
+        picker
+    }
+
+    fn saved_apps(&mut self, wide: bool, cx: &Context<Self>) -> Div {
+        const ROW_HEIGHT: f32 = 54.;
+        let count = self.app_list.names.len();
+        let page = if wide || self.app.is_empty() { 8 } else { 4 };
+        if self.app_list.page_size != page {
+            self.app_list.page_size = page;
+            if let Some(index) = self.app_list.selected {
+                self.app_list
+                    .scroll
+                    .scroll_to_item(index, ScrollStrategy::Nearest);
+            }
+        }
+        let primary = cx.theme().primary;
+        let list = uniform_list(
+            "saved-apps",
+            count,
+            cx.processor(move |settings, range: std::ops::Range<usize>, _, cx| {
+                let accent = cx.theme().accent;
+                let sidebar_accent = cx.theme().sidebar_accent;
+                range
+                    .filter_map(|index| {
+                        let name = settings.app_list.names.get(index)?;
+                        let policy = settings.draft.app_profiles.get(name)?;
+                        let key = name.clone();
+                        let selected = name == &settings.app;
+                        let summary = rule_summary(&settings.draft, name, policy);
+                        let text = if wide {
+                            col().gap_0()
+                        } else {
+                            row().justify_between()
+                        };
+                        Some(
+                            row()
+                                .id(("app", index))
+                                .w_full()
+                                .aria_label(format!("{name} · {summary}"))
+                                .h(px(ROW_HEIGHT))
+                                .px_3()
+                                .gap_2()
+                                .border_color(cx.theme().border.opacity(0.7))
+                                .when(index > 0, |line| line.border_t_1())
+                                .cursor_pointer()
+                                .when(selected, |line| line.bg(sidebar_accent).text_color(primary))
+                                .when(!selected, |line| line.hover(move |style| style.bg(accent)))
+                                .child(icon_box(settings.icon_for(name), 22., cx))
+                                .child(
+                                    text.flex_1()
+                                        .min_w_0()
+                                        .child(div().min_w_0().truncate().child(name.clone()))
+                                        .child(
+                                            note(summary, cx)
+                                                .min_w_0()
+                                                .truncate()
+                                                .when(!wide, |label| label.max_w(relative(0.52))),
+                                        ),
+                                )
+                                .child(
+                                    Icon::empty()
+                                        .data(if selected {
+                                            icon!("M5 12l4 4L19 6")
+                                        } else {
+                                            icon!("M9 5l7 7-7 7")
+                                        })
+                                        .size(px(15.))
+                                        .text_color(if selected {
+                                            primary
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        }),
+                                )
+                                .on_click(cx.listener(move |settings, _, window, cx| {
+                                    if settings.busy {
+                                        return;
+                                    }
+                                    window.focus(&settings.app_focus, cx);
+                                    if settings.app != key {
+                                        settings.app.clone_from(&key);
+                                        settings.clear_controls();
+                                    }
+                                    cx.notify();
+                                })),
+                        )
                     })
-                    .child(icon_box(self.icon_for(name), 22., cx))
-                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                    .child(
-                        note(rule_summary(&self.draft, name, policy), cx)
-                            .max_w(relative(0.52))
-                            .truncate(),
-                    )
-                    .child(
-                        Icon::empty()
-                            .data(if selected {
-                                icon!("M6 9l6 6 6-6")
-                            } else {
-                                icon!("M9 5l7 7-7 7")
-                            })
-                            .size(px(16.))
-                            .text_color(if selected {
-                                primary
-                            } else {
-                                cx.theme().muted_foreground
-                            }),
-                    )
-                    .on_click(cx.listener(move |settings, _, _, cx| {
-                        if settings.busy || settings.app == key {
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.app_list.scroll)
+        .h(px(count.min(page) as f32 * ROW_HEIGHT))
+        .w_full();
+        div().min_w_0().child(
+            settings_group(cx)
+                .id("app-selector")
+                .aria_label(format!("已保存应用 · {count}"))
+                .track_focus(&self.app_focus)
+                .focus(move |style| style.border_color(primary).border_1())
+                .on_key_down(
+                    cx.listener(move |settings, event: &KeyDownEvent, window, cx| {
+                        if settings.busy
+                            || settings.query.is_some()
+                            || !settings.app_focus.is_focused(window)
+                        {
                             return;
                         }
-                        settings.app.clone_from(&key);
-                        settings.clear_controls();
-                        cx.notify();
-                    })),
-            );
-        }
-        picker.child(list)
+                        let Some(name) = settings.app_list.navigate(&event.keystroke.key, page)
+                        else {
+                            return;
+                        };
+                        if name != &settings.app {
+                            settings.app.clone_from(name);
+                            settings.clear_controls();
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(list),
+        )
     }
 
     pub fn rules(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         if let Some(options) = self.scheme.clone() {
             return self.scheme_view(options, w, cx);
         }
-        let body = col().gap_5().child(self.app_picker(w, cx));
-        let Some(policy) = self.draft.app_profiles.get(&self.app).cloned() else {
+        if self.app_list.sync(&self.draft, &mut self.app) {
+            w.focus(&self.app_focus, cx);
+        }
+        let picker = self.app_picker(w, cx);
+        let mut body = col().gap_3().child(picker);
+        let show_saved = !self.app_list.names.is_empty()
+            && self.running_apps.is_none()
+            && self.controls.scan_apps.is_none();
+        let wide = show_saved && !self.app.is_empty() && w.viewport_size().width >= px(1120.);
+        let list = show_saved.then(|| self.saved_apps(wide, cx));
+        let editor = if self.draft.app_profiles.contains_key(&self.app) {
+            self.app_editor(w, cx)
+        } else if self.app.is_empty() {
+            if let Some(list) = list {
+                return body.child(list);
+            }
             return body;
+        } else {
+            let name = self.app.clone();
+            row()
+                .child(heading(name.clone()).min_w_0().truncate())
+                .child(button(
+                    cx,
+                    "add-trial-app",
+                    "添加应用规则",
+                    move |settings| settings.choose_app(&name),
+                ))
         };
+        if let Some(list) = list {
+            if wide {
+                return body.child(
+                    row()
+                        .items_start()
+                        .gap_4()
+                        .child(list.w(px(244.)).flex_shrink_0())
+                        .child(editor.flex_1().min_w_0()),
+                );
+            }
+            body = body.child(list);
+        }
+        body.child(editor)
+    }
+
+    fn app_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let policy = self.draft.app_profiles[&self.app].clone();
         let title = row()
             .min_w_0()
             .child(heading(self.app.clone()).flex_1().min_w_0().truncate())
@@ -716,13 +995,7 @@ impl Settings {
             .child(
                 danger_btn(cx, "delete-rule", "删除规则", |settings| {
                     settings.draft.app_profiles.remove(&settings.app);
-                    settings.app = settings
-                        .draft
-                        .app_profiles
-                        .keys()
-                        .next()
-                        .cloned()
-                        .unwrap_or_default();
+                    settings.clear_controls();
                     settings.clear_controls();
                     Ok(())
                 })
@@ -835,6 +1108,11 @@ impl Settings {
                 }),
             );
             if module_policy.excluded {
+                if id == ModuleId::MouseGesture
+                    && let Some(fix) = self.gesture_fix(&self.app, cx)
+                {
+                    description = description.child(fix);
+                }
                 description = description.child(link_btn(
                     cx,
                     format!("open-exclusions-{id:?}"),
@@ -853,13 +1131,11 @@ impl Settings {
                     },
                 ));
             }
-            let line = settings_row(cx)
-                .flex_wrap()
-                .border_t_1()
-                .child(description.flex_1())
-                .when(id == ModuleId::MouseGesture, |line| {
-                    let exists = gesture_scope(&self.draft.gesture, &self.app).is_some();
-                    line.child(link_btn(cx, "trial-selected", "试画手势", |settings| {
+            if id == ModuleId::MouseGesture {
+                let exists = gesture_scope(&self.draft.gesture, &self.app).is_some();
+                let actions = row()
+                    .flex_wrap()
+                    .child(link_btn(cx, "trial-selected", "试画手势", |settings| {
                         settings.begin_trial(&settings.app.clone())
                     }))
                     .child(link_btn(
@@ -879,13 +1155,20 @@ impl Settings {
                             settings.gesture_groups_open = true;
                             Ok(())
                         },
-                    ))
-                })
+                    ));
+                description = col().gap_1().child(description).child(actions);
+            }
+            let line = settings_row(cx)
+                .flex_wrap()
+                .border_t_1()
+                .child(description.flex_1().min_w(px(186.)))
                 .child(seg.flex_shrink_0());
             details = details.child(line);
         }
         let editor = col().child(title).child(details);
-        body.child(editor)
+        col()
+            .gap_4()
+            .child(editor)
             .when(self.draft.installed(ModuleId::MouseGesture), |body| {
                 body.child(self.installed_packs(cx))
             })
@@ -895,6 +1178,83 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{Config, ModuleId, ensure_gesture_scope, open_profile, process_names, rule_status};
+
+    #[test]
+    fn app_list_keeps_keyboard_selection_and_refreshes_only_changed_keys() {
+        let mut cfg = Config {
+            app_profiles: (0..1000)
+                .map(|index| (format!("app-{index:04}.exe"), Default::default()))
+                .collect(),
+            ..Default::default()
+        };
+        let mut list = super::AppList::default();
+        let mut selection = String::new();
+        assert!(!list.sync(&cfg, &mut selection));
+        assert_eq!(list.navigate("down", 8).unwrap(), "app-0000.exe");
+        assert_eq!(list.navigate("up", 8).unwrap(), "app-0999.exe");
+        selection = list.navigate("end", 8).unwrap().clone();
+        list.sync(&cfg, &mut selection);
+        assert_eq!(list.navigate("pageup", 8).unwrap(), "app-0991.exe");
+        assert_eq!(list.navigate("home", 8).unwrap(), "app-0000.exe");
+        let original = list.names.as_ptr();
+        cfg.app_profiles.get_mut(&selection).unwrap().scenario = Some("录屏".into());
+        list.invalidate();
+        assert!(!list.sync(&cfg, &mut selection));
+        assert_eq!(list.names.as_ptr(), original);
+        cfg.app_profiles.remove(&selection);
+        assert!(list.sync(&cfg, &mut selection));
+        assert_eq!(selection, "app-0998.exe");
+        selection = "app-0500.exe".into();
+        list.sync(&cfg, &mut selection);
+        cfg.app_profiles.remove(&selection);
+        cfg.app_profiles
+            .insert("other.exe".into(), Default::default());
+        list.invalidate();
+        assert!(list.sync(&cfg, &mut selection));
+        assert_eq!(selection, "app-0501.exe");
+        assert_eq!(list.navigate("end", 4).unwrap(), "other.exe");
+        cfg.app_profiles.clear();
+        assert!(list.sync(&cfg, &mut selection));
+        assert!(selection.is_empty());
+        assert!(list.navigate("down", 8).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn gesture_fix_only_changes_the_selected_application() -> anyhow::Result<()> {
+        use crate::config::ModulePolicySource;
+        let mut config = Config::default();
+        let id = ModuleId::MouseGesture;
+        config.set_enabled(id, false)?;
+        config
+            .app_profiles
+            .entry("Edge.EXE".into())
+            .or_default()
+            .modules
+            .insert(id, false);
+        config.gesture.excluded_apps = vec!["EDGE.exe".into(), "other.exe".into()];
+        let mut expected = config.clone();
+        expected.gesture.excluded_apps.remove(0);
+        super::fix_gesture_policy(&mut config, "edge.exe", ModulePolicySource::ExclusionList)?;
+        assert!(config == expected);
+        assert!(
+            super::fix_gesture_policy(&mut config, "edge.exe", ModulePolicySource::ExclusionList)
+                .is_err()
+        );
+        super::fix_gesture_policy(&mut config, "edge.exe", ModulePolicySource::ApplicationRule)?;
+        expected
+            .app_profiles
+            .get_mut("Edge.EXE")
+            .unwrap()
+            .modules
+            .insert(id, true);
+        assert!(config == expected);
+        assert!(config.enabled_for(id, "edge.exe"));
+        assert!(!config.enabled_for(id, "other.exe"));
+        assert!(
+            super::fix_gesture_policy(&mut config, "", ModulePolicySource::UnknownProcess).is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn app_gestures_reuse_membership_and_never_overwrite_same_named_groups() {

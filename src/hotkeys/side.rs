@@ -144,8 +144,7 @@ impl Binding {
 struct State {
     owner: HWND,
     buttons: BTreeMap<Button, Binding>,
-    global: bool,
-    policies: Vec<(String, bool)>,
+    policies: crate::config::ListenerPolicy,
     ready: Vec<Fired>,
     timer: bool,
 }
@@ -163,10 +162,7 @@ impl State {
     }
 
     fn allowed(&self, process: &str) -> bool {
-        self.policies
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(process))
-            .map_or(self.global, |(_, enabled)| *enabled)
+        self.policies.allowed(process)
     }
 
     fn advance(&mut self, now: Instant, foreground: HWND, cancelled: bool) {
@@ -208,7 +204,7 @@ pub fn sync(owner: HWND, enabled: bool, cfg: &Config) -> bool {
     STATE.with_borrow_mut(|state| {
         state.cancel();
         state.buttons.clear();
-        state.policies.clear();
+        state.policies = Default::default();
         state.owner = owner;
         if !enabled || owner.is_invalid() || !cfg.needs_listener(ModuleId::Hotkeys) {
             return false;
@@ -231,8 +227,7 @@ pub fn sync(owner: HWND, enabled: bool, cfg: &Config) -> bool {
         if state.buttons.is_empty() {
             return false;
         }
-        state.global = cfg.modules[&ModuleId::Hotkeys];
-        state.policies = cfg.application_policies(ModuleId::Hotkeys);
+        state.policies = cfg.listener_policy(ModuleId::Hotkeys);
         true
     })
 }

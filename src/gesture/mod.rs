@@ -104,11 +104,10 @@ fn bindings(cfg: &Config, name: &str, scope: Option<usize>) -> Bindings {
 struct HookPolicy {
     routes: [[Route; 16]; 4],
     groups: BTreeMap<usize, Bindings>,
-    global_enabled: bool,
     global: Bindings,
     apps: BTreeMap<String, Bindings>,
     start_distance_dp: u32,
-    app_policies: Vec<(String, bool)>,
+    app_policies: crate::config::ListenerPolicy,
 }
 
 impl Default for HookPolicy {
@@ -116,25 +115,11 @@ impl Default for HookPolicy {
         Self {
             routes: [[Route::Native; 16]; 4],
             groups: BTreeMap::new(),
-            global_enabled: false,
             global: Default::default(),
             apps: BTreeMap::new(),
             start_distance_dp: 15,
-            app_policies: vec![],
+            app_policies: Default::default(),
         }
-    }
-}
-
-impl HookPolicy {
-    fn allowed(&self, process: &str) -> bool {
-        if let Some((_, on)) = self
-            .app_policies
-            .iter()
-            .find(|(app, _)| app.eq_ignore_ascii_case(process))
-        {
-            return *on;
-        }
-        self.global_enabled
     }
 }
 
@@ -179,7 +164,7 @@ impl HookState {
         elevated: bool,
         dpi_scale: f32,
     ) -> HookResult {
-        if elevated || fullscreen || !self.policy.allowed(&ctx.process_name) {
+        if elevated || fullscreen || !self.policy.app_policies.allowed(&ctx.process_name) {
             self.phase = Phase::PassThrough;
             return HookResult::PassThrough;
         }
@@ -601,13 +586,12 @@ impl GestureEngine {
             let mut state = cell.borrow_mut();
             let mut policy = HookPolicy {
                 routes: trigger::routes(&cfg.gesture),
-                global_enabled: cfg.modules[&ModuleId::MouseGesture],
                 start_distance_dp: cfg.gesture.start_distance,
-                app_policies: cfg.application_policies(ModuleId::MouseGesture),
                 ..Default::default()
             };
             // 解析和动作校验只在配置更新时进行，钩子内只需查找已生效的方向。
             if cfg.needs_listener(ModuleId::MouseGesture) {
+                policy.app_policies = cfg.listener_policy(ModuleId::MouseGesture);
                 policy.global = bindings(cfg, "", None);
                 for route in policy.routes.into_iter().flatten() {
                     if let Route::Group(scope) = route {
@@ -700,7 +684,7 @@ impl GestureEngine {
             state.wheel = Default::default();
             state.clear_events();
         });
-        if !cfg.gesture.draw_result || self.overlay.is_none() {
+        if cfg.recording_privacy.is_some() || !cfg.gesture.draw_result || self.overlay.is_none() {
             self.cancel_visuals();
             return;
         }
@@ -784,7 +768,8 @@ impl GestureEngine {
     }
 
     fn paint_live(&mut self, cfg: &Config, now: u64) -> Result<()> {
-        if !cfg.gesture.draw_trace && !cfg.gesture.draw_result {
+        let draw_result = cfg.gesture.draw_result && cfg.recording_privacy.is_none();
+        if !cfg.gesture.draw_trace && !draw_result {
             return Ok(());
         }
         let Some(stroke) = &mut self.active else {
@@ -808,12 +793,20 @@ impl GestureEngine {
                 if let Some(resolved) = resolver::get_rule(&stroke.rules, &cand.sign)
                     && !resolved.rule.actions.is_empty()
                 {
-                    (true, stroke.color, resolved.rule.name.clone())
+                    (
+                        true,
+                        stroke.color,
+                        draw_result.then(|| resolved.rule.name.clone()),
+                    )
                 } else {
-                    (false, fail_color, format!("未绑定 · {}", cand.sign))
+                    (
+                        false,
+                        fail_color,
+                        draw_result.then(|| format!("未绑定 · {}", cand.sign)),
+                    )
                 }
             } else {
-                (false, fail_color, "无匹配".into())
+                (false, fail_color, draw_result.then(|| "无匹配".to_owned()))
             };
         let anchor = cursor.unwrap_or(stroke.points[0]);
         let (monitor, dpi) = context::screen(anchor)?;
@@ -827,7 +820,7 @@ impl GestureEngine {
                     dpi,
                 )?;
             }
-            if cfg.gesture.draw_result {
+            if let Some(title) = title {
                 overlay.draw_hud(
                     monitor,
                     dpi,

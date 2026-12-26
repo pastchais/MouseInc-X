@@ -71,6 +71,15 @@ impl SideShortcut {
     }
 }
 
+pub(crate) fn registration_message(name: &str, keys: &str, invalid: bool) -> String {
+    let reason = if invalid {
+        "快捷键格式无效"
+    } else {
+        "注册失败，可能已被占用"
+    };
+    format!("{name}（{keys}）{reason}")
+}
+
 pub struct Hotkeys {
     hwnd: HWND,
     registered: Vec<i32>,
@@ -117,8 +126,7 @@ impl Hotkeys {
 
     fn register(&mut self, id: i32, name: &str, keys: &str) {
         let Ok(chord) = parse(keys) else {
-            self.conflicts
-                .push(format!("{name}（{keys}）快捷键格式无效"));
+            self.conflicts.push(registration_message(name, keys, true));
             return;
         };
         let res = unsafe {
@@ -132,8 +140,7 @@ impl Hotkeys {
         if res.is_ok() {
             self.registered.push(id);
         } else {
-            self.conflicts
-                .push(format!("{name}（{keys}）注册失败，可能已被占用"));
+            self.conflicts.push(registration_message(name, keys, false));
         }
     }
 

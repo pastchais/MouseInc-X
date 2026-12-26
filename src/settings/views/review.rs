@@ -6,6 +6,9 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod paths;
+pub(in crate::settings) use paths::PathReport;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Binding {
     Gesture(usize, usize),
@@ -141,6 +144,46 @@ struct Review {
     issues: Vec<(String, Finding)>,
 }
 
+pub(super) fn hotkey_duplicates(cfg: &Config) -> Vec<(String, Option<usize>, usize)> {
+    let mut conflicts = Vec::new();
+    if !cfg.needs_listener(ModuleId::Hotkeys) {
+        return conflicts;
+    }
+    let mut chords = BTreeMap::new();
+    if cfg.needs_listener(ModuleId::RadialMenu)
+        && let Ok(chord) = parse(&cfg.radial.hotkey)
+    {
+        chords.insert((chord.modifiers, chord.key), ("灵控圆盘", None));
+    }
+    let mut sides = BTreeMap::new();
+    for (index, rule) in cfg
+        .hotkeys
+        .rules
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| rule.valid && !rule.actions.is_empty())
+    {
+        let binding = (rule.name.as_str(), Some(index));
+        let (owner, first) = if let Some(side) = crate::hotkeys::SideShortcut::parse(&rule.keys) {
+            sides.entry(side).or_insert(binding)
+        } else if let Ok(chord) = parse(&rule.keys) {
+            chords
+                .entry((chord.modifiers, chord.key))
+                .or_insert(binding)
+        } else {
+            continue;
+        };
+        if *first != Some(index) {
+            conflicts.push((
+                format!("热键 {} 冲突 · 「{owner}」和「{}」", rule.keys, rule.name),
+                *first,
+                index,
+            ));
+        }
+    }
+    conflicts
+}
+
 impl Review {
     fn legacy(&mut self, binding: Binding, label: &str, actions: &[Action], path: &mut Vec<usize>) {
         for (i, action) in actions.iter().enumerate() {
@@ -199,32 +242,14 @@ impl Review {
                 }
             }
         }
-        let mut chords = BTreeMap::new();
-        let mut register = |key: &str, name: &str, source| {
-            let Ok(chord) = parse(key) else { return };
-            let (owner, first) = chords
-                .entry((chord.modifiers, chord.key))
-                .or_insert_with(|| (name.to_owned(), source));
-            if *first != source {
-                review.issues.push((
-                    format!("热键 {key} 冲突 · 「{owner}」和「{name}」"),
-                    Finding::Conflict(*first, source),
-                ));
-            }
-        };
-        if cfg.needs_listener(ModuleId::RadialMenu) {
-            register(&cfg.radial.hotkey, "灵控圆盘", Binding::RadialKey);
-        }
-        if cfg.needs_listener(ModuleId::Hotkeys) {
-            for (i, r) in cfg
-                .hotkeys
-                .rules
-                .iter()
-                .enumerate()
-                .filter(|(_, rule)| rule.valid && !rule.actions.is_empty())
-            {
-                register(&r.keys, &r.name, Binding::Hotkey(i));
-            }
+        for (message, first, other) in hotkey_duplicates(cfg) {
+            review.issues.push((
+                message,
+                Finding::Conflict(
+                    first.map_or(Binding::RadialKey, Binding::Hotkey),
+                    Binding::Hotkey(other),
+                ),
+            ));
         }
         if cfg.installed(ModuleId::Hotkeys) {
             for (i, r) in cfg
@@ -351,10 +376,15 @@ impl Settings {
     pub(in crate::settings) fn review_panel(&self, cx: &Context<Self>) -> Div {
         let mut review = Review::check(&self.draft);
         let count = review.issues.len();
+        let controls = self.anchor_setting(search::Setting::PathCheck, self.path_controls(cx), cx);
+        let mut panel = card(cx).gap_2().child(controls);
+        if count == 0 && !self.reviewing && self.draft == self.saved {
+            return panel;
+        }
         review.add_overrides(&self.draft);
-        let mut panel = card(cx)
-            .gap_2()
-            .child(heading(format!("保存前检查 · {count} 项待确认")));
+        if count > 0 {
+            panel = panel.child(heading(format!("保存前检查 · {count} 项待确认")));
+        }
         for (i, (text, issue)) in review.issues.into_iter().enumerate() {
             let mut controls = row().flex_wrap().gap_1();
             let open = |id: &str, label: &'static str, target: Binding| {

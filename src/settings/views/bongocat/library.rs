@@ -1,6 +1,6 @@
 use super::*;
-use crate::settings::views::{config_view, enhance};
-use windows::{Win32::UI::WindowsAndMessaging::GetForegroundWindow, core::w};
+use crate::settings::views::dialogs;
+use windows::core::w;
 
 const PRESET_NAME: &str = "预设名称";
 const REPLACEMENT: &str = "替换场景引用";
@@ -23,16 +23,23 @@ impl Settings {
             .compact()
             .label(label)
             .disabled(self.busy || self.pet_ui.importing.is_some())
-            .on_click(cx.listener(move |state, _, _, cx| {
-                if let Err(error) = state.import_pet(picker.clone(), cx) {
+            .on_click(cx.listener(move |state, _, window, cx| {
+                if let Err(error) = state.import_pet(picker.clone(), window, cx) {
                     state.error = format!("{error:#}");
                 }
                 cx.notify();
             }))
     }
 
-    fn import_pet(&mut self, picker: ModelPicker, cx: &mut Context<Self>) -> Result<()> {
-        let dialog_owner = unsafe { GetForegroundWindow().0 as isize };
+    fn import_pet(
+        &mut self,
+        picker: ModelPicker,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let dialog_owner = window_hwnd(window)
+            .ok_or_else(|| anyhow::anyhow!("无法获取设置窗口"))?
+            .0 as isize;
         let original = match &picker {
             ModelPicker::Relocate(old) => Some(old.clone()),
             ModelPicker::File | ModelPicker::Folder => None,
@@ -44,19 +51,16 @@ impl Settings {
         self.pet_ui.importing = Some(cx.spawn(async move |this, cx| {
             let picked = cx
                 .background_spawn(async move {
-                    let picked = match picker {
-                        ModelPicker::File => enhance::choose_file(
-                            w!("Live2D 模型\0*.model3.json\0\0"),
+                    dialogs::on_sta(move || match picker {
+                        ModelPicker::File => dialogs::choose_file(
                             dialog_owner,
-                        )?,
+                            w!("Live2D 模型\0*.model3.json\0\0"),
+                            None,
+                        ),
                         ModelPicker::Folder | ModelPicker::Relocate(_) => {
-                            config_view::choose_folder(dialog_owner)?
+                            dialogs::choose_folder(dialog_owner)
                         }
-                    };
-                    let Some(path) = picked else {
-                        return Ok(None);
-                    };
-                    Ok(Some(path))
+                    })
                 })
                 .await;
             let result = match picked {

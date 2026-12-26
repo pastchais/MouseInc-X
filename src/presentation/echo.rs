@@ -298,12 +298,13 @@ impl Echo {
             let name = context::process_name(window);
             !name.is_empty() && cfg.enabled_for(ModuleId::LiveEcho, &name)
         };
-        let filter = cfg
-            .live_echo
-            .keyboard
-            .then(|| Filter::new(cfg.live_echo.scope, &cfg.demo_shortcuts));
-        self.input
-            .refresh(window, allowed, filter, cfg.live_echo.mouse)?;
+        let filter = cfg.live_echo.keyboard.then(|| Filter::for_config(cfg));
+        self.input.refresh(
+            window,
+            allowed,
+            filter,
+            cfg.live_echo.mouse && cfg.recording_privacy.is_none(),
+        )?;
         self.allowed = allowed;
         Ok(())
     }
@@ -355,7 +356,11 @@ impl Echo {
         title: &str,
         success: bool,
     ) -> Result<()> {
-        if !self.enabled || !cfg.live_echo.actions || title.is_empty() {
+        if !self.enabled
+            || !cfg.live_echo.actions
+            || cfg.recording_privacy.is_some()
+            || title.is_empty()
+        {
             return Ok(());
         }
         let window = foreground();
@@ -378,6 +383,10 @@ impl Echo {
     #[cfg(feature = "settings-ui")]
     pub fn preview(&mut self, owner: HWND, cfg: &Config) -> Result<()> {
         cfg.require_installed(ModuleId::LiveEcho)?;
+        ensure!(
+            cfg.recording_privacy.is_none(),
+            "录屏保护期间不显示示例键帽"
+        );
         cfg.live_echo.validate()?;
         self.owner = owner;
         let window = foreground();

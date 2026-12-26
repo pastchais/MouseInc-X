@@ -454,7 +454,38 @@ impl Settings {
         }
         panel = panel.child(types);
         match item {
-            RadialItem::Action { action, .. } => panel.child(self.action_editor(action, w, cx)),
+            RadialItem::Action {
+                action, disabled, ..
+            } => {
+                if disabled {
+                    panel = panel.child(row().justify_between()
+                        .child(note("动作已停用", cx).text_color(cx.theme().danger))
+                        .child(dialog_button(cx, "enable-sector", "启用动作", |settings, dialog| {
+                            settings.show_dialog(dialog, |owner| {
+                                dialogs::confirm(owner, "确认启用动作", "此扇区可能执行外部操作。请先核对动作内容，确认启用？")
+                            }, |settings, ()| {
+                                let RadialItem::Action { disabled, .. } = settings.item_mut() else {
+                                    bail!("扇区已变化，请重新选择")
+                                };
+                                *disabled = false;
+                                Ok(())
+                            })
+                        })));
+                } else if profiles::command_count(std::slice::from_ref(&action)) > 0 {
+                    panel = panel.child(row().justify_end().child(link_btn(
+                        cx,
+                        "disable-sector",
+                        "停用动作",
+                        |settings| {
+                            if let RadialItem::Action { disabled, .. } = settings.item_mut() {
+                                *disabled = true;
+                            }
+                            Ok(())
+                        },
+                    )));
+                }
+                panel.child(self.action_editor(action, w, cx))
+            }
             RadialItem::SubMenu { .. } => panel.child(
                 button(cx, "enter", "进入编辑子盘 ›", |s| {
                     s.enter();

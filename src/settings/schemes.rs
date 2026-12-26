@@ -281,7 +281,7 @@ fn groups<'a>(gesture: &'a GestureConfig, app: &str) -> Vec<&'a GestureAppGroup>
         .collect()
 }
 
-fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+pub(super) fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
     let mut name = base.to_owned();
     let mut suffix = 2;
     while taken(&name) {
@@ -308,7 +308,7 @@ fn detach(gesture: &mut GestureConfig, app: &str) {
 }
 
 // 旧配置可能命中多个组。拆分时保留原来的匹配顺序、停用草稿和全局继承策略。
-fn dedicated_group(gesture: &mut GestureConfig, app: &str) -> usize {
+pub(super) fn dedicated_group(gesture: &mut GestureConfig, app: &str) -> usize {
     let existing = groups(gesture, app);
     if existing.len() == 1 && existing[0].match_apps.len() == 1 {
         return gesture
@@ -336,6 +336,28 @@ fn dedicated_group(gesture: &mut GestureConfig, app: &str) -> usize {
         rules,
     });
     gesture.app_groups.len() - 1
+}
+
+pub(super) fn isolate_rule(
+    config: &mut Config,
+    app: &str,
+    expected: &resolver::ResolvedRule,
+) -> Result<(usize, usize)> {
+    let app = process_key(app).context("请先选择有效的应用进程")?;
+    let configured = resolver::configured(config, &app);
+    ensure!(
+        resolver::get_rule(&configured, &expected.rule.sign) == Some(expected),
+        "当前绑定已变化，请重新选择"
+    );
+    let group = dedicated_group(&mut config.gesture, &app);
+    let rules = &mut config.gesture.app_groups[group].rules;
+    let index = if expected.scope == 0 {
+        rules.push(expected.rule.clone());
+        rules.len() - 1
+    } else {
+        edit::binding_index(rules, &expected.rule.sign).context("未找到原应用规则")?
+    };
+    Ok((group + 1, index))
 }
 
 fn put_rule(group: &mut GestureAppGroup, rule: GestureRule) -> Option<GestureRule> {

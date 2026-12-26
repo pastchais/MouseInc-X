@@ -74,6 +74,10 @@ pub fn dynamic(
         }]),
         DynamicMenuKind::ClipboardHistory => {
             cfg.require_installed(ModuleId::ClipboardTools)?;
+            anyhow::ensure!(
+                cfg.recording_privacy.is_none(),
+                "录屏保护期间不显示剪贴板历史"
+            );
             Ok(crate::clipboard::to_radial_pages(
                 clipboard_items,
                 clipboard_enabled,

@@ -31,7 +31,11 @@ impl Trial {
         app: &str,
         resolved: Option<&resolver::ResolvedRule>,
     ) -> String {
-        let blocked = resolver::blocked_reason(cfg, app);
+        let blocked = if app.is_empty() {
+            (!cfg.modules[&ModuleId::MouseGesture]).then_some("全局开关已关闭")
+        } else {
+            resolver::blocked_reason(cfg, app)
+        };
         if self.too_short {
             return blocked.map(str::to_owned).unwrap_or_else(|| {
                 format!("移动距离不足 · 起笔 {} dp", cfg.gesture.start_distance)
@@ -139,7 +143,8 @@ fn add_trial_stroke(
     points: &[[f32; 2]],
 ) -> Result<(usize, usize)> {
     let mut next = gesture.clone();
-    let scope = views::app_rules::ensure_gesture_scope(&mut next, app)?;
+    let key = search::process_key(app).ok_or_else(|| anyhow::anyhow!("请先选择有效的应用进程"))?;
+    let scope = schemes::dedicated_group(&mut next, &key) + 1;
     let signs = edit::signs(&next);
     let mut suffix = 1;
     let sign = loop {
@@ -389,6 +394,89 @@ fn arrow_path(origin: Point<Pixels>, pts: &[[f32; 2]], compact: bool) -> Option<
 }
 
 impl Settings {
+    pub(super) fn offer_app_gesture(
+        &mut self,
+        app: &str,
+        scope: usize,
+        index: usize,
+    ) -> Result<()> {
+        let configured = resolver::configured(&self.draft, app);
+        let hit = configured
+            .into_values()
+            .find(|rule| rule.scope == scope && rule.index == index)
+            .ok_or_else(|| anyhow::anyhow!("此规则未对 {app} 生效，请重新选择"))?;
+        self.prepare_trial(app)?;
+        self.gesture_groups_open = false;
+        self.gesture_choice = Some((app.to_owned(), hit));
+        Ok(())
+    }
+
+    pub(super) fn app_rule_actions(
+        &self,
+        app: &str,
+        rule: &resolver::ResolvedRule,
+        cx: &Context<Self>,
+    ) -> Div {
+        let shared = rule.scope == 0
+            || self.draft.gesture.app_groups[rule.scope - 1]
+                .match_apps
+                .len()
+                > 1;
+        let mut actions = row().flex_wrap().gap_2();
+        if shared {
+            let target = app.to_owned();
+            let matched = rule.clone();
+            actions = actions.child(
+                button(cx, "trial-isolate", "只改此应用", move |settings| {
+                    settings.edit_isolated_rule(&target, &matched)
+                })
+                .primary(),
+            );
+        }
+        let label = if rule.scope == 0 {
+            "编辑全局规则"
+        } else if shared {
+            "编辑共享规则"
+        } else {
+            "编辑此应用规则"
+        };
+        let target = app.to_owned();
+        let matched = rule.clone();
+        actions = actions.child(button(cx, "trial-edit", label, move |settings| {
+            let configured = resolver::configured(&settings.draft, &target);
+            ensure!(
+                resolver::get_rule(&configured, &matched.rule.sign) == Some(&matched),
+                "当前绑定已变化，请重新选择"
+            );
+            settings.go(4);
+            settings.gesture_groups_open = false;
+            settings.open_gesture_rule(matched.scope, Some(matched.index));
+            Ok(())
+        }));
+        if !shared {
+            let target = app.to_owned();
+            let matched = rule.clone();
+            actions = actions.child(button(
+                cx,
+                "trial-disable-rule",
+                "停用此规则",
+                move |settings| {
+                    validate_trial_hit(&settings.draft, &target, &matched)?;
+                    edit::update_binding(
+                        &mut settings.draft.gesture,
+                        matched.scope,
+                        matched.index,
+                        &matched.rule.sign,
+                        false,
+                    )?;
+                    settings.toast("规则已停用");
+                    Ok(())
+                },
+            ));
+        }
+        actions
+    }
+
     fn app_result(
         &self,
         app: &str,
@@ -412,27 +500,14 @@ impl Settings {
         } else {
             panel = panel.child(heading(summary));
         }
-        let blocked = resolver::blocked_reason(cfg, app);
-        if let Some(reason) = blocked {
+        if let Some(fix) = self.gesture_fix(app, cx) {
             let target = app.to_owned();
-            if reason == "已排除" {
-                panel = panel.child(button(
-                    cx,
-                    "trial-include",
-                    format!("从排除名单移除 {app}"),
-                    move |s| {
-                        s.draft
-                            .gesture
-                            .excluded_apps
-                            .retain(|a| !a.eq_ignore_ascii_case(&target));
-                        Ok(())
-                    },
-                ));
-            } else {
-                panel = panel.child(button(cx, "trial-policy", "查看应用开关", move |s| {
-                    s.correct_policy(&target)
-                }));
-            }
+            panel = panel.child(row().flex_wrap().child(fix).child(link_btn(
+                cx,
+                "trial-policy",
+                "查看应用开关",
+                move |settings| settings.correct_policy(&target),
+            )));
         }
         if self.gesture_points.is_empty() {
             return panel;
@@ -467,67 +542,20 @@ impl Settings {
             );
         };
         let sign = hit.sign.clone();
-        let mut links = row().flex_wrap();
-        if let Some(rule) = resolved {
-            let label = if rule.scope == 0 {
-                "全局规则"
-            } else {
-                "组内规则"
-            };
+        let links = if let Some(rule) = resolved {
+            self.app_rule_actions(app, rule, cx)
+        } else {
             let target = app.to_owned();
-            let matched = rule.clone();
-            links = links.child(
-                button(cx, "trial-edit", format!("编辑{label}"), move |s| {
-                    validate_trial_hit(&s.draft, &target, &matched)?;
-                    s.open_gesture_rule(matched.scope, Some(matched.index));
-                    Ok(())
-                })
-                .primary(),
-            );
-            let target = app.to_owned();
-            let matched = rule.clone();
-            links = links.child(button(
+            row().flex_wrap().child(button(
                 cx,
-                "trial-disable-rule",
-                format!("停用{label}"),
+                "trial-override",
+                "用这条轨迹新建手势",
                 move |s| {
-                    validate_trial_hit(&s.draft, &target, &matched)?;
-                    edit::update_binding(
-                        &mut s.draft.gesture,
-                        matched.scope,
-                        matched.index,
-                        &matched.rule.sign,
-                        false,
-                    )?;
-                    s.toast("规则已停用");
-                    Ok(())
+                    let scope = schemes::dedicated_group(&mut s.draft.gesture, &target) + 1;
+                    s.bind_gesture(scope, Some(&sign))
                 },
-            ));
-            if rule.scope > 0 {
-                let apps = &cfg.gesture.app_groups[rule.scope - 1].match_apps;
-                if apps.len() > 1 {
-                    panel = panel.child(note(format!("共享组规则 · {}", apps.join("、")), cx));
-                }
-            }
-        }
-        if resolved.is_none_or(|rule| rule.scope == 0) {
-            let shared = cfg
-                .gesture
-                .app_groups
-                .iter()
-                .find(|g| g.match_apps.iter().any(|a| a.eq_ignore_ascii_case(app)))
-                .is_some_and(|g| g.match_apps.len() > 1);
-            let label = match (resolved.is_some(), shared) {
-                (true, true) => "在共享组中绑定",
-                (true, false) => "为此应用单独设置",
-                (false, _) => "用这条轨迹新建手势",
-            };
-            let target = app.to_owned();
-            links = links.child(button(cx, "trial-override", label, move |s| {
-                let scope = views::app_rules::ensure_gesture_scope(&mut s.draft.gesture, &target)?;
-                s.bind_gesture(scope, Some(&sign))
-            }));
-        }
+            ))
+        };
         panel = panel.child(links.child(link_btn(
             cx,
             "trial-details",

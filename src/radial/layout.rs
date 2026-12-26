@@ -95,6 +95,7 @@ pub fn item_summary(item: &RadialItem) -> String {
             DynamicMenuKind::ModuleToggles => "模块开关".into(),
             DynamicMenuKind::ClipboardHistory => "剪贴板历史".into(),
         },
+        RadialItem::Action { disabled: true, .. } => "动作已停用".into(),
         RadialItem::Action { action, .. } => match action {
             Action::SendKeys { keys } => keys.clone(),
             Action::SystemVolume { op } => op.label().into(),

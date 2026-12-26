@@ -145,13 +145,19 @@ impl Session {
         if !config.installed(ModuleId::BongoCat)
             || !config.modules[&ModuleId::BongoCat]
             || pause.manual
+            || pause.temporary_active()
             || pause.fullscreen_latched
             || pause.practice_owner.is_some()
         {
             return None;
         }
+        let mut options = config.pet.clone();
+        if config.recording_privacy.is_some() {
+            options.keyboard = false;
+            options.show_all_pressed_keys = false;
+        }
         Some(Self {
-            options: config.pet.clone(),
+            options,
             visible: !(pause.fullscreen && config.fullscreen_pause.hide_bongocat),
             revision: 0,
         })
@@ -488,6 +494,30 @@ mod tests {
         pause.set_practice(None);
         config.set_installed(module, false)?;
         assert!(Session::desired(&config, pause).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn recording_privacy_disables_only_runtime_pet_keys() -> Result<()> {
+        let mut config = Config::default();
+        config.set_installed(ModuleId::BongoCat, true)?;
+        config.set_enabled(ModuleId::BongoCat, true)?;
+        config.pet.keyboard = true;
+        config.pet.show_all_pressed_keys = true;
+        let original = config.pet.clone();
+        config.recording_privacy = Some(Default::default());
+        let session = Session::desired(&config, PauseState::default()).unwrap();
+        assert!(session.visible);
+        assert!(!session.options.keyboard);
+        assert!(!session.options.show_all_pressed_keys);
+        assert_eq!(config.pet, original);
+        config.recording_privacy = None;
+        assert_eq!(
+            Session::desired(&config, PauseState::default())
+                .unwrap()
+                .options,
+            original
+        );
         Ok(())
     }
 

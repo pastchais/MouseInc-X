@@ -60,6 +60,7 @@ impl Presentation {
         let name = &ctx.process_name;
         if self.active()
             && cfg.live_echo.actions
+            && cfg.recording_privacy.is_none()
             && !name.is_empty()
             && cfg.enabled_for(ModuleId::LiveEcho, name)
         {

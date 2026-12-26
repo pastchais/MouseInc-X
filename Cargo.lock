@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "MouseInc-X"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -14,6 +14,7 @@ dependencies = [
  "bongocat-overlay",
  "bongocat-render",
  "bongocat-runtime",
+ "embed-resource",
  "gif 0.14.2",
  "gpui-kit",
  "image",

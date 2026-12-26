@@ -1,6 +1,5 @@
 use super::*;
 use crate::config::storage::{self, MigrationReport, StorageInfo, StorageSwitchMode};
-use crate::update;
 use component::select::SelectState;
 use ipc::client::Client;
 use semver::Version;
@@ -8,6 +7,7 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     future::Future,
+    rc::Rc,
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver, Sender},
@@ -41,6 +41,12 @@ enum Patch {
     Replace(Value),
     Remove,
     Object(BTreeMap<String, Patch>),
+    Array(Vec<(usize, Patch)>),
+    Splice {
+        start: usize,
+        remove: usize,
+        insert: Vec<Value>,
+    },
 }
 
 fn snapshot_config(cfg: &Config) -> Result<Value> {
@@ -50,6 +56,7 @@ fn snapshot_config(cfg: &Config) -> Result<Value> {
     value["pet_library"] = serde_json::to_value(&cfg.pet_library)?;
     value["scenarios"] = serde_json::to_value(&cfg.scenarios)?;
     value["displays"] = serde_json::to_value(&cfg.displays)?;
+    value["window_layouts"] = serde_json::to_value(&cfg.window_layouts)?;
     value["panel_hotkey"] = Value::String(cfg.panel_hotkey.clone());
     Ok(value)
 }
@@ -57,6 +64,36 @@ fn snapshot_config(cfg: &Config) -> Result<Value> {
 fn diff_value(base: &Value, next: &Value) -> Patch {
     if base == next {
         return Patch::Unchanged;
+    }
+    if let (Value::Array(old), Value::Array(new)) = (base, next) {
+        if old.len() == new.len() {
+            let edits = old
+                .iter()
+                .zip(new)
+                .enumerate()
+                .filter_map(|(index, (before, after))| {
+                    let patch = diff_value(before, after);
+                    (patch != Patch::Unchanged).then_some((index, patch))
+                })
+                .collect();
+            return Patch::Array(edits);
+        }
+        let start = old
+            .iter()
+            .zip(new)
+            .take_while(|(before, after)| before == after)
+            .count();
+        let suffix = old[start..]
+            .iter()
+            .rev()
+            .zip(new[start..].iter().rev())
+            .take_while(|(before, after)| before == after)
+            .count();
+        return Patch::Splice {
+            start,
+            remove: old.len() - start - suffix,
+            insert: new[start..new.len() - suffix].to_vec(),
+        };
     }
     let (Value::Object(base_map), Value::Object(next_map)) = (base, next) else {
         return Patch::Replace(next.clone());
@@ -87,40 +124,65 @@ fn diff_value(base: &Value, next: &Value) -> Patch {
     }
 }
 
-fn apply_value(base: &Value, patch: &Patch) -> Value {
+fn apply_value(value: &mut Value, patch: &Patch) -> Result<()> {
     match patch {
-        Patch::Unchanged => base.clone(),
-        Patch::Replace(value) => value.clone(),
-        Patch::Remove => Value::Null,
+        Patch::Unchanged => {}
+        Patch::Replace(next) => value.clone_from(next),
+        Patch::Remove => bail!("撤销补丁缺少待移除字段"),
         Patch::Object(changes) => {
-            let mut result = base.as_object().cloned().unwrap_or_default();
+            let fields = value
+                .as_object_mut()
+                .ok_or_else(|| anyhow::anyhow!("撤销补丁需要对象"))?;
             for (key, change) in changes {
                 match change {
                     Patch::Remove => {
-                        result.remove(key);
+                        ensure!(fields.remove(key).is_some(), "撤销字段不存在 · {key}");
                     }
-                    Patch::Unchanged => {}
-                    Patch::Replace(value) => {
-                        result.insert(key.clone(), value.clone());
+                    Patch::Replace(next) => {
+                        fields.insert(key.clone(), next.clone());
                     }
-                    Patch::Object(_) => {
-                        let child = result
-                            .get(key)
-                            .cloned()
-                            .unwrap_or_else(|| Value::Object(Default::default()));
-                        result.insert(key.clone(), apply_value(&child, change));
+                    _ => {
+                        let child = fields
+                            .get_mut(key)
+                            .ok_or_else(|| anyhow::anyhow!("撤销字段不存在 · {key}"))?;
+                        apply_value(child, change)?;
                     }
                 }
             }
-            Value::Object(result)
+        }
+        Patch::Array(edits) => {
+            let rows = value
+                .as_array_mut()
+                .ok_or_else(|| anyhow::anyhow!("撤销补丁需要列表"))?;
+            for (index, change) in edits {
+                let row = rows
+                    .get_mut(*index)
+                    .ok_or_else(|| anyhow::anyhow!("撤销列表项不存在 · {index}"))?;
+                apply_value(row, change)?;
+            }
+        }
+        Patch::Splice {
+            start,
+            remove,
+            insert,
+        } => {
+            let rows = value
+                .as_array_mut()
+                .ok_or_else(|| anyhow::anyhow!("撤销补丁需要列表"))?;
+            ensure!(
+                *start <= rows.len() && *remove <= rows.len() - start,
+                "撤销列表范围无效"
+            );
+            rows.splice(*start..start + remove, insert.iter().cloned());
         }
     }
+    Ok(())
 }
 
 #[derive(Clone)]
 struct UndoEntry {
-    before: Patch,
-    after: Patch,
+    before: Rc<Patch>,
+    after: Rc<Patch>,
     label: String,
     at: Option<Instant>,
 }
@@ -130,6 +192,7 @@ pub struct History {
     anchor: Option<Value>,
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
+    isolated_rule: Option<(usize, usize)>,
 }
 
 impl History {
@@ -140,38 +203,72 @@ impl History {
         label: String,
         at: Option<Instant>,
     ) -> Result<()> {
+        self.record(before, after, label, at, None)?;
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        before: &Config,
+        after: &Config,
+        label: String,
+        at: Option<Instant>,
+        previous: Option<Rc<Patch>>,
+    ) -> Result<Option<Rc<Patch>>> {
         if before == after {
-            return Ok(());
+            return Ok(previous);
         }
-        let before_value = snapshot_config(before)?;
-        let after_value = snapshot_config(after)?;
-        let base = self.anchor.get_or_insert_with(|| before_value.clone());
-        let before_patch = diff_value(base, &before_value);
-        let after_patch = diff_value(base, &after_value);
+        let before_patch = match (&self.anchor, previous) {
+            (Some(_), Some(known)) => known,
+            (Some(base), None) => Rc::new(diff_value(base, &snapshot_config(before)?)),
+            (None, _) => {
+                self.anchor = Some(snapshot_config(before)?);
+                Rc::new(Patch::Unchanged)
+            }
+        };
+        let base = self
+            .anchor
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("撤销栈缺少基准快照"))?;
+        let after_patch = Rc::new(diff_value(base, &snapshot_config(after)?));
         self.redo.clear();
+        let first_edit = self.isolated_rule.take().is_some_and(|(group, rule)| {
+            let old = before.gesture.app_groups.get(group);
+            let new = after.gesture.app_groups.get(group);
+            matches!((old, new), (Some(left), Some(right))
+                if left.name == right.name && left.match_apps == right.match_apps
+                && left.rules.len() == right.rules.len()
+                && left.rules.get(rule) != right.rules.get(rule))
+        });
         if let Some(last) = self.undo.last_mut()
             && let (Some(now), Some(previous)) = (at, last.at)
             && last.after == before_patch
-            && last.label == label
-            && now.saturating_duration_since(previous) <= AUTO_SAVE_DELAY
+            && (first_edit
+                || (last.label == label
+                    && now.saturating_duration_since(previous) <= AUTO_SAVE_DELAY))
         {
-            last.after = after_patch;
+            last.label = label;
+            last.after = after_patch.clone();
             last.at = at;
             if last.before == last.after {
                 self.undo.pop();
+                if self.undo.is_empty() {
+                    self.anchor = None;
+                    return Ok(None);
+                }
             }
-            return Ok(());
+            return Ok(Some(after_patch));
         }
         if self.undo.len() >= HISTORY_LIMIT {
             self.undo.remove(0);
         }
         self.undo.push(UndoEntry {
             before: before_patch,
-            after: after_patch,
+            after: after_patch.clone(),
             label,
             at,
         });
-        Ok(())
+        Ok(Some(after_patch))
     }
 
     fn materialize(&self, patch: &Patch) -> Result<Config> {
@@ -179,7 +276,9 @@ impl History {
             .anchor
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("撤销栈缺少基准快照"))?;
-        Ok(serde_json::from_value(apply_value(anchor, patch))?)
+        let mut value = anchor.clone();
+        apply_value(&mut value, patch)?;
+        Ok(serde_json::from_value(value)?)
     }
 
     fn undo(&mut self, current: &Config) -> Result<Option<(Config, String)>> {
@@ -190,6 +289,7 @@ impl History {
         let after = self.materialize(&entry.after)?;
         let next = config::merge_changes(&after, &before, current)?;
         let label = entry.label.clone();
+        self.isolated_rule = None;
         self.redo.push(self.undo.pop().unwrap());
         Ok(Some((next, label)))
     }
@@ -217,6 +317,7 @@ impl History {
     }
 
     fn clear(&mut self) {
+        self.isolated_rule = None;
         self.anchor = None;
         self.undo.clear();
         self.redo.clear();
@@ -242,23 +343,30 @@ impl History {
                 Patch::Unchanged => 0,
                 Patch::Remove => 8,
                 Patch::Replace(value) => serde_json::to_vec(value).map_or(0, |bytes| bytes.len()),
+                Patch::Array(edits) => edits
+                    .iter()
+                    .map(|(_, patch)| size_of::<(usize, Patch)>() + patch_bytes(patch))
+                    .sum(),
+                Patch::Splice { insert, .. } => {
+                    serde_json::to_vec(insert).map_or(0, |bytes| bytes.len()) + 16
+                }
                 Patch::Object(changes) => changes
                     .iter()
                     .map(|(key, patch)| key.len() + patch_bytes(patch) + 24)
                     .sum(),
             }
         }
-        let entries = |rows: &[UndoEntry]| {
-            rows.iter()
-                .map(|entry| {
-                    size_of::<UndoEntry>()
-                        + entry.label.len()
-                        + patch_bytes(&entry.before)
-                        + patch_bytes(&entry.after)
-                })
-                .sum::<usize>()
-        };
-        self.anchor.as_ref().map_or(0, value_bytes) + entries(&self.undo) + entries(&self.redo)
+        let mut seen = std::collections::HashSet::new();
+        let mut bytes = self.anchor.as_ref().map_or(0, value_bytes);
+        for entry in self.undo.iter().chain(&self.redo) {
+            bytes += size_of::<UndoEntry>() + entry.label.len();
+            for patch in [&entry.before, &entry.after] {
+                if seen.insert(Rc::as_ptr(patch)) {
+                    bytes += patch_bytes(patch);
+                }
+            }
+        }
+        bytes
     }
 }
 
@@ -310,19 +418,45 @@ fn describe_change(before: &Config, after: &Config) -> String {
     if before.theme.appearance != after.theme.appearance {
         return format!("已切换为 {}", after.theme.appearance.label());
     }
-    let scenarios: Vec<_> = after
-        .app_profiles
-        .iter()
-        .filter_map(|(app, rule)| {
-            let previous = before.app_profiles.get(app)?;
-            (previous.scenario != rule.scenario).then(|| match &rule.scenario {
-                Some(name) => format!("已切换到 {name}场景"),
-                None => "已切换为手动场景".into(),
-            })
-        })
-        .collect();
-    if let [label] = scenarios.as_slice() {
-        return label.clone();
+    if before.gesture.global_rules != after.gesture.global_rules {
+        let old = &before.gesture.global_rules;
+        let new = &after.gesture.global_rules;
+        if old.len() != new.len() {
+            return format!("已更新全局手势 · {} 条", new.len());
+        }
+        if let Some(index) = old.iter().zip(new).position(|(left, right)| left != right) {
+            return format!("已更新全局手势 · 第 {} 条", index + 1);
+        }
+    }
+    if before.gesture.app_groups != after.gesture.app_groups
+        && let Some((old, new)) = before
+            .gesture
+            .app_groups
+            .iter()
+            .zip(&after.gesture.app_groups)
+            .find(|(old, new)| old != new)
+        && old.name == new.name
+        && old.match_apps == new.match_apps
+        && old.rules.len() == new.rules.len()
+        && let Some((previous, current)) = old
+            .rules
+            .iter()
+            .zip(&new.rules)
+            .find(|(left, right)| left != right)
+        && previous.valid != current.valid
+    {
+        let verb = if current.valid {
+            "已启用"
+        } else {
+            "已停用"
+        };
+        return format!("{verb}手势 · {} · {}", new.name, current.name);
+    }
+    if before.gesture.excluded_apps != after.gesture.excluded_apps {
+        return "已更新手势排除名单".into();
+    }
+    if before.app_profiles != after.app_profiles {
+        return describe_app_change(before, after);
     }
     let diff = config::diff::compute_diff(before, after);
     let Some(first) = diff.first() else {
@@ -341,6 +475,27 @@ fn describe_change(before: &Config, after: &Config) -> String {
         "已移除" => format!("已移除 {leaf}"),
         _ => format!("已更新 {leaf}"),
     }
+}
+
+fn describe_app_change(before: &Config, after: &Config) -> String {
+    let mut changed = after.app_profiles.iter().filter_map(|(name, policy)| {
+        let previous = before.app_profiles.get(name);
+        (previous != Some(policy)).then_some((name, previous, policy))
+    });
+    if let Some((name, previous, rule)) = changed.next()
+        && changed.next().is_none()
+    {
+        if let Some(previous) = previous
+            && previous.scenario != rule.scenario
+        {
+            return match &rule.scenario {
+                Some(name) => format!("已切换到 {name}场景"),
+                None => "已切换为手动场景".into(),
+            };
+        }
+        return format!("已更新 {name} 应用规则");
+    }
+    format!("已更新应用规则 · {} 个应用", after.app_profiles.len())
 }
 
 fn window_backgrounded() -> bool {
@@ -413,6 +568,7 @@ pub enum Job {
     Save(Box<Config>),
     Reload,
     Pause(bool),
+    TemporaryPause(ipc::TemporaryPause),
     FetchClipboard,
     ClearClipboard,
     RefreshLegacy,
@@ -434,12 +590,15 @@ pub struct Status {
     pub supports_changes: bool,
     config_revision: u64,
     pub supports_pet: bool,
+    pub supports_recording_privacy: bool,
+    pub supports_window_layouts: bool,
     pub pet_error: Option<String>,
     pub compatibility_error: Option<String>,
     module_switches: ModuleSwitches,
     pub paused: bool,
     pub manual_paused: bool,
     pub fullscreen_paused: bool,
+    pub temporary: Option<ipc::TemporaryStatus>,
     pub running: Vec<ModuleId>,
     pub hotkey_error: Option<String>,
     pub hotkey_conflicts: Vec<String>,
@@ -451,7 +610,21 @@ impl Status {
     /// 区分手动暂停、全屏自动暂停与锁存暂停；锁存/练习态在界面归入手动暂停提示。
     pub fn pause_label(&self) -> Option<&'static str> {
         self.paused.then_some({
-            if self.fullscreen_paused && !self.manual_paused {
+            if self.manual_paused {
+                "已暂停"
+            } else if self
+                .temporary
+                .as_ref()
+                .is_some_and(|pause| pause.minutes.is_some())
+            {
+                "限时暂停"
+            } else if self
+                .temporary
+                .as_ref()
+                .is_some_and(|pause| pause.in_process)
+            {
+                "应用暂停"
+            } else if self.fullscreen_paused {
                 "全屏自动暂停"
             } else {
                 "已暂停"
@@ -535,10 +708,13 @@ fn read_status(pipe: &mut Client, path: &std::path::Path) -> Result<Status> {
         supports_changes,
         config_revision,
         supports_pet,
+        supports_recording_privacy,
+        supports_window_layouts,
         pet_error,
         paused,
         manual_paused,
         fullscreen_paused,
+        temporary,
         running,
         module_switches,
         hotkey_error,
@@ -556,12 +732,15 @@ fn read_status(pipe: &mut Client, path: &std::path::Path) -> Result<Status> {
         supports_changes,
         config_revision,
         supports_pet,
+        supports_recording_privacy,
+        supports_window_layouts,
         pet_error,
         compatibility_error,
         module_switches,
         paused,
         manual_paused,
         fullscreen_paused,
+        temporary,
         running,
         hotkey_error,
         hotkey_conflicts,
@@ -576,16 +755,6 @@ fn legacy_event(path: &std::path::Path) -> Event {
         config,
         issue,
     }
-}
-
-pub(super) fn update_release_available(maintenance: &maintenance::Maintenance) -> bool {
-    if !maintenance.options.installed || maintenance.options.offline {
-        return false;
-    }
-    update::Check::load(&maintenance.options)
-        .ok()
-        .and_then(|check| check.release)
-        .is_some_and(|release| release.newer().unwrap_or(false))
 }
 
 fn merge_switches(baseline: &ModuleSwitches, draft: &mut Config, latest: &ModuleSwitches) {
@@ -621,6 +790,14 @@ fn check_core(status: &Status, draft: &Config) -> Result<()> {
     ensure!(
         status.supports_custom_colors || !draft.has_custom_colors(),
         "旧版常驻核心不支持自定义颜色，请从托盘退出后启动新版 MouseInc-X"
+    );
+    ensure!(
+        status.supports_window_layouts || draft.window_layouts.is_empty(),
+        "常驻核心不支持窗口布局快照，请先更新核心"
+    );
+    ensure!(
+        status.supports_recording_privacy || draft.recording_privacy.is_none(),
+        "常驻核心不支持录屏隐私保护，请先更新核心"
     );
     ensure!(
         status.supports_pet || !draft.modules[&ModuleId::BongoCat],
@@ -773,6 +950,9 @@ fn execute(job: Job, client: Option<&mut Client>, path: &mut PathBuf) -> Result<
         Job::Cancel => {
             send(pipe, Request::CancelPreview)?;
             return Ok(Event::Cancelled);
+        }
+        Job::TemporaryPause(request) => {
+            send(pipe, Request::TemporaryPause(request))?;
         }
         Job::Pause(v) => {
             send(pipe, Request::SetPaused(v))?;
@@ -1032,6 +1212,7 @@ pub struct Controls {
     pub keyboard_chord: Option<String>,
     pub confirm_extension_delete: bool,
     pub scenario_preset: Option<String>,
+    pub scenario_preview: Option<String>,
     pub template_names: HashMap<String, Entity<InputState>>,
     pub scan_apps: Option<Task<()>>,
     pub inputs: HashMap<&'static str, Entity<InputState>>,
@@ -1089,6 +1270,11 @@ pub struct Settings {
     pub saved: Config,
     pub draft: Config,
     pub status: Status,
+    pub(super) starting_core: Option<Instant>,
+    pub(super) foreground_watch: views::app_rules::ForegroundWatch,
+    pub(super) pause_menu: bool,
+    pub(super) pause_target: Option<(crate::modules::context::ProcessStamp, String)>,
+    pub(super) core_issue: Option<String>,
     pub preview: bool,
     pub busy: bool,
     pub error: String,
@@ -1096,6 +1282,10 @@ pub struct Settings {
     pub view: usize,
     pub pos: Position,
     pub app: String,
+    pub app_focus: FocusHandle,
+    pub app_list: views::app_rules::AppList,
+    pub foreground_app: Option<String>,
+    pub overview_trial: bool,
     pub running_apps: Option<Vec<RunningApp>>,
     pub app_icons: HashMap<String, Option<std::sync::Arc<RenderImage>>>,
     pub manual_app: bool,
@@ -1114,6 +1304,7 @@ pub struct Settings {
     pub gesture_drawing: bool,
     pub gesture_points: Vec<[f32; 2]>,
     pub trial_app: Option<String>,
+    pub gesture_choice: Option<(String, crate::gesture::resolver::ResolvedRule)>,
     pub pending_global_pack: Option<schemes::Pack>,
     pub trial_details: bool,
     pub enhance_tab: Option<usize>,
@@ -1155,9 +1346,18 @@ pub struct Settings {
     pub page_scroll: ScrollHandle,
     pub focus: FocusHandle,
     pub query: Option<SearchPalette>,
+    pub(super) search_cache: Option<(search::Index, Instant)>,
     pub advanced: bool,
     pub reset: bool,
+    pub config_advanced: bool,
     pub json: bool,
+    pub json_cache: Option<SharedString>,
+    pub(super) dialog_busy: bool,
+    pub(super) editor_revision: u64,
+    pub(super) import_plan: Option<Box<views::profiles::ImportPlan>>,
+    pub(super) path_report: Option<views::review::PathReport>,
+    pub(super) path_scan: Option<Task<()>>,
+    pub(super) layout_editor: Option<views::window_layouts::LayoutEditor>,
     pub hover: Option<usize>,
     pub radial_needle: f32,
     pub radial_scroll: f32,
@@ -1171,7 +1371,6 @@ pub struct Settings {
     pub storage_target: Option<PathBuf>,
     pub storage_reset: bool,
     pub storage_busy: bool,
-    pub update_available: bool,
     changes: std::cell::OnceCell<Vec<config::diff::DiffEntry>>,
     tx: Sender<(Job, Option<Box<Config>>)>,
     rx: Receiver<Event>,
@@ -1190,6 +1389,7 @@ pub struct Settings {
     was_backgrounded: bool,
     pending_drop_images: bool,
     pub(super) undo_baseline: Config,
+    undo_patch: Option<Rc<Patch>>,
     history: History,
     last_change_at: Option<Instant>,
 }
@@ -1198,6 +1398,7 @@ impl Settings {
         path: PathBuf,
         name: String,
         saved: Config,
+        foreground_app: Option<String>,
         win: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1232,19 +1433,16 @@ impl Settings {
             }
         })
         .detach();
-        let app = saved
-            .app_profiles
-            .keys()
-            .next()
-            .cloned()
-            .unwrap_or_default();
+        let app = foreground_app
+            .as_deref()
+            .and_then(|name| views::app_rules::profile_name(&saved, name))
+            .unwrap_or_default()
+            .to_owned();
         let last_theme = saved.theme.clone();
         let fonts = cx.text_system().all_font_names();
         let (_, fallback_fonts, _) = resolve_fonts(&fonts);
         let font_fallbacks = FontFallbacks::from_fonts(fallback_fonts);
-        let mut maintenance = maintenance::Maintenance::new();
-        maintenance.refresh();
-        let update_available = update_release_available(&maintenance);
+        let maintenance = maintenance::Maintenance::new();
         let undo_baseline = saved.clone();
         Self {
             echo_preview: Default::default(),
@@ -1264,6 +1462,11 @@ impl Settings {
             draft: saved.clone(),
             saved,
             status: Status::default(),
+            starting_core: None,
+            foreground_watch: views::app_rules::ForegroundWatch::start(),
+            pause_menu: false,
+            pause_target: None,
+            core_issue: None,
             preview: false,
             busy: false,
             error: String::new(),
@@ -1271,6 +1474,10 @@ impl Settings {
             view: 0,
             pos: Position::default(),
             app,
+            app_focus: cx.focus_handle().tab_stop(true),
+            app_list: Default::default(),
+            foreground_app,
+            overview_trial: false,
             running_apps: None,
             app_icons: HashMap::new(),
             manual_app: false,
@@ -1289,6 +1496,7 @@ impl Settings {
             gesture_drawing: false,
             gesture_points: vec![],
             trial_app: None,
+            gesture_choice: None,
             pending_global_pack: None,
             trial_details: false,
             enhance_tab: None,
@@ -1324,9 +1532,18 @@ impl Settings {
             page_scroll: ScrollHandle::new(),
             focus,
             query: None,
+            search_cache: None,
             advanced: false,
             reset: false,
+            config_advanced: false,
             json: false,
+            json_cache: None,
+            dialog_busy: false,
+            editor_revision: 0,
+            import_plan: None,
+            path_report: None,
+            path_scan: None,
+            layout_editor: None,
             hover: None,
             radial_needle: -std::f32::consts::FRAC_PI_2,
             radial_scroll: 0.,
@@ -1340,7 +1557,6 @@ impl Settings {
             storage_target: None,
             storage_reset: false,
             storage_busy: false,
-            update_available,
             changes: Default::default(),
             tx,
             rx,
@@ -1359,6 +1575,7 @@ impl Settings {
             was_backgrounded: false,
             pending_drop_images: false,
             undo_baseline,
+            undo_patch: None,
             history: History::default(),
             last_change_at: None,
         }
@@ -1377,6 +1594,11 @@ impl Settings {
         });
     }
     pub fn submit(&mut self, job: Job) {
+        if self.draft.recording_privacy.is_some()
+            && matches!(job, Job::FetchClipboard | Job::ClearClipboard)
+        {
+            return;
+        }
         if (self.storage_busy
             && matches!(
                 job,
@@ -1446,6 +1668,7 @@ impl Settings {
         }
     }
     pub fn clear_controls(&mut self) {
+        self.editor_revision = self.editor_revision.wrapping_add(1);
         self.finish_slider();
         self.echo_preview.stop();
         self.cancel_picker();
@@ -1486,15 +1709,18 @@ impl Settings {
         self.scheme = None;
         self.pending_global_pack = None;
         self.reviewing = false;
-        self.undo_baseline = cfg.clone();
+        self.reset_baseline(cfg.clone());
         self.due = None;
         self.last_change_at = None;
         self.toast = None;
         self.query = None;
-        self.changes.take();
+        self.invalidate_draft_views();
         self.clear_controls();
         self.pos = Position::default();
-        self.app = cfg.app_profiles.keys().next().cloned().unwrap_or_default();
+        self.app = views::app_rules::profile_name(&cfg, &self.app)
+            .unwrap_or_default()
+            .to_owned();
+        self.overview_trial = false;
         self.gesture_scope = Some(0);
         self.gesture_rule = None;
         self.gesture_template = None;
@@ -1526,11 +1752,19 @@ impl Settings {
         self.poll = Instant::now();
     }
     pub fn go(&mut self, view: usize) {
+        self.history.isolated_rule = None;
+        self.gesture_choice = None;
+        self.pause_menu = false;
+        self.import_plan = None;
+        self.path_report = None;
+        self.path_scan = None;
+        self.layout_editor = None;
         self.jump_to = None;
         if self.view == search::BONGOCAT {
             self.pet_ui.reset();
         }
         if self.view == 3 && view != 3 {
+            self.app_list = Default::default();
             self.pending_drop_images = true;
         }
         if view != 5 {
@@ -1538,6 +1772,9 @@ impl Settings {
             self.enhance_display.clear();
         }
         if view != 6 {
+            self.json = false;
+            self.json_cache = None;
+            self.config_advanced = false;
             self.backups.clear();
             self.backup_error = None;
         }
@@ -1551,6 +1788,14 @@ impl Settings {
             self.enhance_action = 0;
         }
         self.view = view;
+        self.overview_trial = false;
+        if view == 3
+            && self.app.is_empty()
+            && self.draft.app_profiles.len() == 1
+            && let Some((only, _)) = self.draft.app_profiles.first_key_value()
+        {
+            self.app.clone_from(only);
+        }
         self.page_scroll.set_offset(Point::default());
         if view == 5 {
             self.enhance_tab = None;
@@ -1574,8 +1819,8 @@ impl Settings {
         }
         if view == search::ABOUT {
             self.maintenance.section = None;
-            self.maintenance.refresh();
-            self.update_available = update_release_available(&self.maintenance);
+            self.maintenance.startup = startup::inspect(&self.path);
+            self.maintenance.refresh(true);
             self.poll = Instant::now();
         }
         if view == search::PRESENTATION {
@@ -1622,6 +1867,7 @@ impl Settings {
             .read()
     }
     pub fn select_enhancement(&mut self, tab: usize) {
+        self.layout_editor = None;
         self.enhance_display.clear();
         self.displays = None;
         if tab != 4 {
@@ -1714,6 +1960,70 @@ impl Settings {
         }
         None
     }
+    fn invalidate_draft_views(&mut self) {
+        self.editor_revision = self.editor_revision.wrapping_add(1);
+        self.import_plan = None;
+        self.path_report = None;
+        self.path_scan = None;
+        self.layout_editor = None;
+        self.json_cache = None;
+        if self.draft.recording_privacy.is_some() {
+            self.clipboard_items.clear();
+        }
+        self.gesture_choice = None;
+        self.changes.take();
+        self.app_list.invalidate();
+        self.search_cache = None;
+        if let Some(palette) = &mut self.query {
+            palette.reindex(&self.draft);
+        }
+    }
+
+    pub(super) fn reset_baseline(&mut self, cfg: Config) {
+        self.undo_baseline = cfg;
+        self.undo_patch = None;
+    }
+
+    fn record_change(&mut self, label: String, at: Option<Instant>) {
+        let before = std::mem::replace(&mut self.undo_baseline, self.draft.clone());
+        let result = self.history.record(
+            &before,
+            &self.draft,
+            label.clone(),
+            at,
+            self.undo_patch.take(),
+        );
+        let now = at.unwrap_or_else(Instant::now);
+        match result {
+            Ok(patch) => {
+                self.undo_patch = patch;
+                self.after_change(Some(label), now);
+            }
+            Err(error) => {
+                self.after_change(None, now);
+                self.error = format!("记录撤销失败 · {error:#}");
+            }
+        }
+    }
+
+    pub(super) fn edit_isolated_rule(
+        &mut self,
+        app: &str,
+        expected: &crate::gesture::resolver::ResolvedRule,
+    ) -> Result<()> {
+        let (scope, index) = schemes::isolate_rule(&mut self.draft, app, expected)?;
+        self.go(4);
+        self.gesture_groups_open = false;
+        self.open_gesture_rule(scope, Some(index));
+        if self.reviewing || self.setup.is_some() {
+            self.changed();
+        } else if self.draft != self.undo_baseline {
+            self.record_change(format!("仅为 {app} 设置手势"), Some(Instant::now()));
+            self.history.isolated_rule = Some((scope - 1, index));
+        }
+        Ok(())
+    }
+
     pub fn changed(&mut self) {
         self.active_slider = None;
         self.preview_due = None;
@@ -1722,20 +2032,12 @@ impl Settings {
             return;
         }
         if self.reviewing || self.setup.is_some() {
-            self.undo_baseline = self.draft.clone();
-            self.changes.take();
+            self.reset_baseline(self.draft.clone());
+            self.invalidate_draft_views();
             return;
         }
-        let before = std::mem::replace(&mut self.undo_baseline, self.draft.clone());
-        let label = describe_change(&before, &self.draft);
-        let now = Instant::now();
-        if let Err(error) = self
-            .history
-            .push(&before, &self.draft, label.clone(), Some(now))
-        {
-            self.error = format!("记录撤销失败 · {error:#}");
-        }
-        self.after_change(Some(label), now);
+        let label = describe_change(&self.undo_baseline, &self.draft);
+        self.record_change(label, Some(Instant::now()));
     }
     pub(super) fn adjust_slider(
         &mut self,
@@ -1750,7 +2052,7 @@ impl Settings {
         edit(&mut self.draft, value);
         self.controls.inputs.remove(key);
         self.numbers.remove(key);
-        self.changes.take();
+        self.invalidate_draft_views();
         if self.view == search::BONGOCAT
             && self.draft.modules[&ModuleId::BongoCat]
             && self.status.ready()
@@ -1779,16 +2081,11 @@ impl Settings {
             }
             return;
         }
-        let before = std::mem::replace(&mut self.undo_baseline, self.draft.clone());
-        let label = format!("已更新 {key}");
-        if let Err(error) = self.history.push(&before, &self.draft, label.clone(), None) {
-            self.error = format!("记录撤销失败 · {error:#}");
-        }
-        self.after_change(Some(label), Instant::now());
+        self.record_change(format!("已更新 {key}"), None);
     }
     fn after_change(&mut self, label: Option<String>, now: Instant) {
         self.reset_idle();
-        self.changes.take();
+        self.invalidate_draft_views();
         self.error.clear();
         self.close_blocked = false;
         if self.conflict.is_none() {
@@ -1829,20 +2126,19 @@ impl Settings {
             self.changed();
             return;
         }
-        let label = label.into();
-        let now = Instant::now();
-        if let Err(error) = self.history.push(&before, &self.draft, label.clone(), None) {
-            self.error = format!("记录撤销失败 · {error:#}");
-        }
-        self.undo_baseline = self.draft.clone();
-        self.after_change(Some(label), now);
+        self.reset_baseline(before);
+        self.record_change(label.into(), None);
     }
     fn restore_history(&mut self, cfg: Config, message: String, cx: &mut Context<Self>) {
         self.clear_controls();
         self.pet_ui.reset();
         self.pending_global_pack = None;
+        if self.draft.gesture.app_groups != cfg.gesture.app_groups && self.trial_app.is_some() {
+            self.gesture_scope = Some(0);
+            self.choose_template(None);
+        }
         self.draft = cfg;
-        self.undo_baseline = self.draft.clone();
+        self.reset_baseline(self.draft.clone());
         self.sync_theme(cx);
         let now = Instant::now();
         self.last_change_at = Some(now);
@@ -1989,8 +2285,17 @@ impl Settings {
     }
 
     fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.dialog_busy {
+            return false;
+        }
         self.close_intent.request();
         self.finish_slider();
+        if self.maintenance.active() {
+            self.maintenance.cancel_active();
+            self.wake.notify();
+            cx.notify();
+            return false;
+        }
         if self.setup.is_some()
             && !self.saved.setup_pending
             && !self.busy
@@ -2062,12 +2367,13 @@ impl Settings {
 
     fn adopt_merged(&mut self, next: Config) {
         if self.draft != next {
+            self.history.isolated_rule = None;
             self.draft = next;
+            self.invalidate_draft_views();
             self.pet_ui.reset();
             self.clear_controls();
-            self.query = None;
         }
-        self.undo_baseline = self.draft.clone();
+        self.reset_baseline(self.draft.clone());
         self.changes.take();
         if self.draft != self.saved && self.setup.is_none() && !self.reviewing && self.due.is_none()
         {
@@ -2131,12 +2437,23 @@ impl Settings {
         }
     }
 
+    pub(super) fn watch_core_start(&mut self) {
+        let now = Instant::now();
+        self.starting_core = Some(now);
+        self.poll = now + Duration::from_millis(250);
+        self.wake.notify();
+    }
+
     fn reset_idle(&mut self) {
         self.idle_step = 0;
         let next = Instant::now() + IDLE_BACKOFF[0];
         if self.poll > next {
             self.poll = next;
         }
+    }
+
+    pub(super) fn wake_maintenance(&self) {
+        self.wake.notify();
     }
 
     fn poll_interval(step: u8, backgrounded: bool) -> Duration {
@@ -2175,7 +2492,10 @@ impl Settings {
                 .max(Duration::from_millis(1));
             delay = delay.min(until_due.min(FAST_TICK));
         }
-        if self.busy || self.storage_busy {
+        if self.busy
+            || self.storage_busy
+            || (self.close_intent.pending && self.maintenance.active())
+        {
             delay = delay.min(FAST_TICK);
         }
         if self.maintenance.is_downloading() {
@@ -2193,6 +2513,13 @@ impl Settings {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
+        if self
+            .search_cache
+            .as_ref()
+            .is_some_and(|(_, last_use)| last_use.elapsed() >= Duration::from_secs(60))
+        {
+            self.search_cache = None;
+        }
         if self.maintenance.restart {
             cx.quit();
             return;
@@ -2237,6 +2564,19 @@ impl Settings {
                     redraw = true;
                 }
                 Event::Status(status) => {
+                    if status.online {
+                        self.core_issue = None;
+                        self.starting_core = None;
+                    } else if self.status.online {
+                        self.core_issue = Some("常驻核心连接已断开，可在左下角重新启动".into());
+                    } else if self
+                        .starting_core
+                        .is_some_and(|start| start.elapsed() >= Duration::from_secs(10))
+                    {
+                        self.starting_core = None;
+                        self.core_issue = Some("常驻核心启动超时，请检查配置后重试".into());
+                        redraw = true;
+                    }
                     let switches_changed = status.ready()
                         && !status.supports_changes
                         && self.saving.is_none()
@@ -2251,6 +2591,7 @@ impl Settings {
                         self.error.clear();
                     }
                     if !status.ready() {
+                        self.pause_menu = false;
                         self.preview = false;
                         self.saved_revision = None;
                         self.clipboard_items.clear();
@@ -2277,6 +2618,7 @@ impl Settings {
                 }
                 Event::Clipboard(items) => {
                     if self.draft.installed(ModuleId::ClipboardTools)
+                        && self.draft.recording_privacy.is_none()
                         && self.clipboard_items != items
                     {
                         self.clipboard_items = items;
@@ -2408,7 +2750,6 @@ impl Settings {
                     self.storage_busy = false;
                     self.storage_error = core_error;
                     self.maintenance.reload();
-                    self.update_available = update_release_available(&self.maintenance);
                     self.submit(Job::InspectStorage);
                     self.toast(format!("已切换数据目录至 {}", root.display()));
                     redraw = true;
@@ -2439,6 +2780,7 @@ impl Settings {
             cx.notify();
         }
         if self.close_intent.should_retry(self.close_blocked)
+            && !self.maintenance.active()
             && !self.busy
             && self.saving.is_none()
             && !self.storage_busy
@@ -2457,6 +2799,13 @@ impl Settings {
             let backgrounded = window_backgrounded();
             if self.was_backgrounded && !backgrounded {
                 self.idle_step = 0;
+                if self.view == search::ABOUT {
+                    let status = startup::inspect(&self.path);
+                    if self.maintenance.startup != status {
+                        self.maintenance.startup = status;
+                        cx.notify();
+                    }
+                }
             }
             self.was_backgrounded = backgrounded;
             if self.draft.theme.appearance == config::ThemeAppearance::System
@@ -2466,17 +2815,17 @@ impl Settings {
                 cx.notify();
             }
             let now = Instant::now();
-            self.poll = now + Self::poll_interval(self.idle_step, backgrounded);
+            self.poll = now
+                + if self.starting_core.is_some() {
+                    Duration::from_millis(500)
+                } else {
+                    Self::poll_interval(self.idle_step, backgrounded)
+                };
             if !backgrounded {
                 self.idle_step = self.idle_step.saturating_add(1).min(2);
             }
-            if self.view == search::ABOUT {
-                let refreshed = self.maintenance.refresh();
-                let available = update_release_available(&self.maintenance);
-                if refreshed || available != self.update_available {
-                    self.update_available = available;
-                    cx.notify();
-                }
+            if !backgrounded && self.maintenance.refresh(self.view == search::ABOUT) {
+                cx.notify();
             }
             self.submit(Job::Poll(self.saved_revision));
             if self.status.ready()
@@ -2499,6 +2848,73 @@ mod tests {
         pending_write, save_changes,
     };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn isolated_gesture_preserves_peers_and_undo_restores_inheritance() -> anyhow::Result<()> {
+        use crate::config::{Action, GestureAppGroup};
+        use crate::gesture::resolver;
+        for shared in [false, true] {
+            let mut original = Config::default();
+            let left = original
+                .gesture
+                .global_rules
+                .iter()
+                .find(|rule| rule.sign == "LEFT")
+                .unwrap()
+                .clone();
+            let mut disabled = left.clone();
+            disabled.valid = false;
+            disabled.name = "保留草稿".into();
+            let mut rules = vec![disabled.clone()];
+            if shared {
+                rules.push(left.clone());
+            }
+            original.gesture.app_groups.push(GestureAppGroup {
+                name: "浏览器".into(),
+                match_apps: vec!["msedge.exe".into(), "chrome.exe".into()],
+                ignore_global: shared,
+                rules,
+            });
+            let mut isolated = original.clone();
+            let binding = &resolver::configured(&original, "msedge.exe")["LEFT"];
+            let (scope, index) =
+                crate::settings::schemes::isolate_rule(&mut isolated, "MSEDGE.EXE", binding)?;
+            let mut history = History::default();
+            let now = Instant::now();
+            history.push(&original, &isolated, "拆分".into(), Some(now))?;
+            history.isolated_rule = Some((scope - 1, index));
+            let mut edited = isolated.clone();
+            let group = &mut edited.gesture.app_groups[scope - 1];
+            assert_eq!(group.match_apps, ["msedge.exe"]);
+            assert_eq!(group.ignore_global, shared);
+            assert_eq!(group.rules[0], disabled);
+            group.rules[index].actions = vec![Action::SendKeys {
+                keys: "Ctrl+W".into(),
+            }];
+            history.push(
+                &isolated,
+                &edited,
+                "编辑".into(),
+                Some(now + Duration::from_secs(5)),
+            )?;
+            assert_eq!(
+                resolver::configured(&edited, "chrome.exe")["LEFT"].rule,
+                left
+            );
+            assert_ne!(
+                resolver::configured(&edited, "msedge.exe")["LEFT"].rule,
+                left
+            );
+            assert!(history.undo(&edited)?.unwrap().0 == original);
+            assert!(history.redo(&original)?.unwrap().0 == edited);
+            let before = edited.clone();
+            assert!(
+                crate::settings::schemes::isolate_rule(&mut edited, "msedge.exe", binding).is_err()
+            );
+            assert!(edited == before);
+        }
+        Ok(())
+    }
 
     #[test]
     fn close_intent_resumes_after_failed_save_is_corrected() {
@@ -2710,6 +3126,27 @@ mod tests {
     }
 
     #[test]
+    fn undoing_rule_removal_keeps_external_edits_and_original_order() -> anyhow::Result<()> {
+        let before = Config::default();
+        let mut after = before.clone();
+        after.gesture.global_rules.remove(1);
+
+        let mut history = History::default();
+        history.push(&before, &after, "删除手势".into(), None)?;
+        let mut current = after;
+        current.gesture.global_rules[0].name = "外部名称".into();
+
+        let (undone, _) = history.undo(&current)?.unwrap();
+        let mut expected = before;
+        expected.gesture.global_rules[0].name = "外部名称".into();
+        assert_eq!(undone.gesture.global_rules, expected.gesture.global_rules);
+
+        let (redone, _) = history.redo(&undone)?.unwrap();
+        assert!(redone == current);
+        Ok(())
+    }
+
+    #[test]
     fn tray_updates_preserve_local_module_edits_and_uninstalls() -> anyhow::Result<()> {
         let mut draft = Config::default();
         let baseline = draft.modules.clone();
@@ -2847,6 +3284,42 @@ mod tests {
     }
 
     #[test]
+    fn large_rules_history_edits_only_the_selected_row() -> anyhow::Result<()> {
+        let mut current = Config::default();
+        current.gesture.global_rules = (0..1000)
+            .map(|index| crate::config::GestureRule {
+                name: format!("窗口 {index}"),
+                sign: format!("GESTURE-{index}"),
+                valid: true,
+                actions: vec![crate::config::Action::SendKeys {
+                    keys: "Ctrl+C".into(),
+                }],
+            })
+            .collect();
+        let original = current.clone();
+        let mut history = History::default();
+        let mut previous = None;
+        let started = Instant::now();
+        for index in 0..30 {
+            let mut next = current.clone();
+            next.gesture.global_rules[520].name = format!("新名称 {index}");
+            previous = history.record(&current, &next, "编辑手势".into(), None, previous)?;
+            current = next;
+        }
+        let elapsed = started.elapsed();
+        let estimated = history.estimated_bytes();
+        eprintln!("history: 1000 rules x 30 edits {elapsed:?}, estimated {estimated} bytes");
+        assert_eq!(history.undo.len(), 30);
+        assert!(estimated < serde_json::to_vec(&original)?.len() * 2);
+        let (first, _) = history.entry_configs(0)?;
+        assert!(first == original);
+        let latest = history.undo(&current)?.unwrap().0;
+        assert_eq!(latest.gesture.global_rules[520].name, "新名称 28");
+        assert!(history.redo(&latest)?.unwrap().0 == current);
+        Ok(())
+    }
+
+    #[test]
     fn history_patches_stay_compact_and_round_trip_every_step() -> anyhow::Result<()> {
         let base = Config::default();
         let mut history = History::default();
@@ -2903,6 +3376,27 @@ mod tests {
             patch_bytes * 10 < full_snapshot_bytes,
             "补丁撤销栈 {patch_bytes} 字节，应远小于 60 份完整快照 {full_snapshot_bytes} 字节"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn array_patches_round_trip_nested_edits_splices_and_reorders() -> anyhow::Result<()> {
+        use serde_json::json;
+        let base = json!({"rules": [{"keys": [0, 1]}, {"keys": [2, 3]}, {"keys": [4, 5]}]});
+        for next in [
+            json!({"rules": []}),
+            json!({"rules": [{"keys": [2, 3]}, {"keys": [4, 5]}]}),
+            json!({"rules": [{"keys": [0, 1]}, {"keys": [4, 5]}]}),
+            json!({"rules": [{"keys": [0, 1]}, {"keys": [2, 3]}]}),
+            json!({"rules": [{"keys": [4, 5]}, {"keys": [2, 3]}, {"keys": [0, 1]}]}),
+            json!({"rules": [{"keys": [0, 1]}, {"keys": [2, 6, 3]}, {"extra": true}]}),
+        ] {
+            let mut updated = base.clone();
+            super::apply_value(&mut updated, &super::diff_value(&base, &next))?;
+            assert_eq!(updated, next);
+            super::apply_value(&mut updated, &super::diff_value(&next, &base))?;
+            assert_eq!(updated, base);
+        }
         Ok(())
     }
 

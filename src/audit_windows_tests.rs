@@ -37,6 +37,11 @@ pub(crate) fn resource_test_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
 }
 
+pub(crate) fn clipboard_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap()
+}
+
 fn message_window() -> Result<HWND> {
     unsafe {
         Ok(CreateWindowExW(
@@ -88,6 +93,8 @@ fn clipboard_lock_child_process() -> Result<()> {
 
 #[test]
 fn clipboard_busy_fails_within_existing_retry_window_and_recovers() -> Result<()> {
+    let _resource_lock = resource_test_lock();
+    let _lock = clipboard_test_lock();
     let directory = tempfile::tempdir()?;
     let ready = directory.path().join("clipboard-ready");
     let release = directory.path().join("clipboard-release");
@@ -157,6 +164,7 @@ fn clipboard_busy_fails_within_existing_retry_window_and_recovers() -> Result<()
 
 #[test]
 fn clipboard_wait_dispatches_pending_hook_thread_messages() -> Result<()> {
+    let _resource_lock = resource_test_lock();
     let owner = message_window()?;
     let owner_raw = owner.0 as isize;
     let (sender, receiver) = std::sync::mpsc::channel();

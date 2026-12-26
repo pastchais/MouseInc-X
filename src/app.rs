@@ -47,6 +47,7 @@ use windows::{
 const CLASS: windows::core::PCWSTR = w!("MouseIncX.MVP");
 const DELAY: usize = 13;
 const FULLSCREEN_TIMER: usize = 26;
+const TEMPORARY_TIMER: usize = 30;
 const PET_TIMER: usize = 27;
 const TASKBAR: u32 = WM_APP + 14;
 const SHUTDOWN: u32 = WM_APP + 15;
@@ -54,6 +55,8 @@ const NOTIFY: u32 = WM_APP + 16;
 const FULLSCREEN_CHECK: u32 = WM_APP + 26;
 const DISPLAY_CHANGED: u32 = WM_APP + 44;
 const SETTINGS_SHUTDOWN_TIMER: usize = 28;
+#[cfg(feature = "settings-ui")]
+const UPDATE_TIMER: usize = 29;
 #[cfg(test)]
 const SETTINGS_TITLE: windows::core::PCWSTR = w!("MouseInc-X 设置中心");
 const SETTINGS_IDENTITY_PREFIX: &str = "MouseIncX.Settings.v1.";
@@ -154,6 +157,14 @@ static SETTINGS_EXIT_REQUESTS: std::sync::atomic::AtomicUsize =
 #[cfg(test)]
 static CORE_WINDOWS: std::sync::Mutex<Vec<(isize, u32, String)>> =
     std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn core_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap()
+}
 
 unsafe extern "system" fn fullscreen_event_proc(
     _hook: HWINEVENTHOOK,
@@ -338,6 +349,7 @@ struct App {
     config_revision: u64,
     pause: PauseState,
     fullscreen_timer: bool,
+    temporary_timer: bool,
     pet: crate::bongocat::Pet,
     pet_timer: bool,
     fullscreen_monitor: FullscreenMonitor,
@@ -525,6 +537,7 @@ impl App {
         self.pet.sync(&self.cfg, self.pause)?;
         let enabled = self.cfg.modules[&ModuleId::BongoCat]
             && !self.pause.manual
+            && !self.pause.temporary_active()
             && !self.pause.fullscreen_latched
             && self.pause.practice_owner.is_none();
         if enabled != self.pet_timer {
@@ -567,6 +580,20 @@ impl App {
         enhance::window_enhance::cancel();
         self.pointer.interrupt();
     }
+    fn sync_temporary_timer(&mut self) -> Result<()> {
+        if let Some(delay) = self.pause.next_check(Instant::now()) {
+            ensure!(
+                unsafe { SetTimer(Some(self.hwnd), TEMPORARY_TIMER, delay, None) } != 0,
+                "无法启动临时暂停计时器"
+            );
+            self.temporary_timer = true;
+        } else if self.temporary_timer {
+            unsafe { KillTimer(Some(self.hwnd), TEMPORARY_TIMER)? };
+            self.temporary_timer = false;
+        }
+        Ok(())
+    }
+
     fn sync_fullscreen_timer(&mut self) {
         let want = self.cfg.fullscreen_pause.enabled
             && (self.pause.fullscreen || self.pause.resumed_window().is_some());
@@ -593,7 +620,21 @@ impl App {
         (fg.0 as isize, fs)
     }
     fn refresh_fullscreen(&mut self) -> Result<()> {
+        self.refresh_foreground(false)
+    }
+    fn refresh_foreground(&mut self, check_exit: bool) -> Result<()> {
         let (fg_raw, is_fs) = self.current_fullscreen_window();
+        let before = self.pause;
+        if self.temporary_timer {
+            let pid = if self.pause.watches_process() {
+                context::window_pid(HWND(fg_raw as *mut _))
+            } else {
+                0
+            };
+            self.pause
+                .refresh_temporary(Instant::now(), pid, check_exit);
+        }
+        let temporary_changed = self.pause != before;
         let was_fullscreen = self.pause.fullscreen;
         let resumed = self.pause.resumed_window();
         if self.pet_timer
@@ -608,12 +649,12 @@ impl App {
             fg_raw,
             is_fs,
         );
-        if changed {
+        if changed || temporary_changed {
             if self.pause.interactive_paused() {
                 self.cancel_interactions();
                 self.cancel_pending();
             }
-            self.sync()?;
+            self.sync_pause_change(before)?;
         } else if resumed != self.pause.resumed_window() || was_fullscreen != self.pause.fullscreen
         {
             self.pause.sync_input_rule(&self.cfg.fullscreen_pause);
@@ -621,7 +662,10 @@ impl App {
             self.sync_fullscreen_timer();
             self.tray.update_tooltip(self.pause.tray_pause_label());
         }
-        if !changed && self.cfg.has_scoped_shortcuts() {
+        if check_exit && !temporary_changed && !changed {
+            self.sync_temporary_timer()?;
+        }
+        if !changed && !temporary_changed && self.cfg.has_scoped_shortcuts() {
             self.sync_shortcuts(false)?;
         }
         Ok(())
@@ -671,6 +715,12 @@ impl App {
             || self
                 .shortcut_scope
                 .is_none_or(|previous| previous.hotkeys != scope.hotkeys);
+        let update_radial = update_radial || (update_hotkeys && self.hotkey_error.is_some());
+        let update_hotkeys =
+            update_hotkeys || (update_radial && !self.hotkeys.conflicts().is_empty());
+        if update_radial && update_hotkeys {
+            self.hotkeys.disable();
+        }
         if update_radial {
             self.hotkey_error = None;
             let hotkey = &self.cfg.radial.hotkey;
@@ -691,7 +741,6 @@ impl App {
             }
         }
         if update_hotkeys {
-            self.hotkeys.disable();
             self.modules.entry(ModuleId::Hotkeys).or_default().running = scope.hotkeys;
             self.hotkeys
                 .sync(scope.hotkeys || scope.pause, !scope.hotkeys, &self.cfg);
@@ -718,6 +767,9 @@ impl App {
         let module_policy_changed = previous_config.is_none_or(|config| {
             config.modules != self.cfg.modules || config.uninstalled != self.cfg.uninstalled
         });
+        let privacy_changed = previous_config.is_none_or(|config| {
+            config.recording_privacy.is_some() != self.cfg.recording_privacy.is_some()
+        });
         let app_policy_changed = previous_config.is_none_or(|config| {
             config.scenarios != self.cfg.scenarios || config.app_profiles != self.cfg.app_profiles
         });
@@ -742,6 +794,9 @@ impl App {
         let live_echo_config_changed = previous_config.is_none_or(|config| {
             config.live_echo != self.cfg.live_echo
                 || config.demo_shortcuts != self.cfg.demo_shortcuts
+                || privacy_changed
+                || (self.cfg.recording_privacy.is_some()
+                    && config.clipboard.excluded_apps != self.cfg.clipboard.excluded_apps)
         });
         let drag_config_changed =
             previous_config.is_none_or(|config| config.drag_tools != self.cfg.drag_tools);
@@ -767,12 +822,14 @@ impl App {
             || module_policy_changed
             || app_policy_changed;
         let radial_changed = full
+            || privacy_changed
             || radial_config_changed
             || theme_changed
             || app_policy_changed
             || module_listener_changed(previous_config, &self.cfg, ModuleId::RadialMenu)
             || pause_changed;
         let gesture_changed = full
+            || privacy_changed
             || gesture_config_changed
             || theme_changed
             || app_policy_changed
@@ -802,17 +859,20 @@ impl App {
             || module_listener_changed(previous_config, &self.cfg, ModuleId::WindowEnhance)
             || interactive_pause_changed;
         let live_echo_changed = full
+            || app_policy_changed
             || live_echo_config_changed
             || theme_changed
             || module_listener_changed(previous_config, &self.cfg, ModuleId::LiveEcho)
             || interactive_pause_changed;
         let drag_tools_changed = full
+            || privacy_changed
             || drag_config_changed
             || theme_changed
             || module_listener_changed(previous_config, &self.cfg, ModuleId::SuperDrag)
             || module_listener_changed(previous_config, &self.cfg, ModuleId::SelectionBar)
             || interactive_pause_changed;
-        let pet_changed = full || pet_config_changed || theme_changed || pause_changed;
+        let pet_changed =
+            full || privacy_changed || pet_config_changed || theme_changed || pause_changed;
         let volume_changed = full
             || previous_config
                 .is_none_or(|config| config.wheel_edge.volume != self.cfg.wheel_edge.volume)
@@ -859,6 +919,9 @@ impl App {
         if window_changed {
             enhance::window_enhance::cancel();
         }
+        if pointer_changed || app_policy_changed || module_policy_changed {
+            self.pointer.invalidate_policy();
+        }
         if pointer_changed {
             self.pointer.interrupt();
         }
@@ -866,7 +929,7 @@ impl App {
             self.fullscreen_monitor.sync(
                 self.hwnd,
                 self.cfg.fullscreen_pause.enabled,
-                foreground_monitor_needed(&self.cfg),
+                self.pause.watches_process() || foreground_monitor_needed(&self.cfg),
             )?;
         }
         if shortcuts_changed {
@@ -909,6 +972,13 @@ impl App {
                         ModuleId::PointerLocator => self.pointer.enable(on),
                         ModuleId::MouseGesture => self.gesture.enable(on),
                         ModuleId::HotCorner => self.hot_corner.enable(on),
+                        ModuleId::ClipboardTools
+                            if !on
+                                && self.cfg.recording_privacy.is_some()
+                                && self.cfg.installed(id) =>
+                        {
+                            self.clipboard.suspend()
+                        }
                         ModuleId::ClipboardTools => self.clipboard.enable(on),
                         _ => Ok(()),
                     });
@@ -923,6 +993,9 @@ impl App {
                     });
                 }
             }
+        }
+        if !self.cfg.installed(ModuleId::ClipboardTools) {
+            self.clipboard.clear();
         }
         if radial_changed && self.modules[&ModuleId::RadialMenu].running {
             self.radial.warm(&self.cfg)?;
@@ -967,7 +1040,9 @@ impl App {
                 || self.modules[&ModuleId::SuperDrag].running
                 || self.modules[&ModuleId::SelectionBar].running
                 || self.modules[&ModuleId::HotCorner].running
-                || (self.modules[&ModuleId::LiveEcho].running && self.cfg.live_echo.mouse));
+                || (self.modules[&ModuleId::LiveEcho].running
+                    && self.cfg.live_echo.mouse
+                    && self.cfg.recording_privacy.is_none()));
         self.mouse_hook.sync(need_mouse_hook)?;
         mouse_hook::set_active(
             mouse_hook::DRAG_ACTIVE,
@@ -994,6 +1069,7 @@ impl App {
             self.sync_fullscreen_timer();
         }
         if pause_changed {
+            self.sync_temporary_timer()?;
             self.tray.update_tooltip(self.pause.tray_pause_label());
         }
         Ok(())
@@ -1112,20 +1188,61 @@ impl App {
         self.configure(cfg, true)
     }
     fn toggle_pause(&mut self, fullscreen: Option<isize>) -> Result<()> {
+        let mut next = self.pause;
+        next.toggle_manual(fullscreen);
+        self.change_pause(next)
+    }
+
+    fn change_pause(&mut self, next: PauseState) -> Result<()> {
+        if next == self.pause {
+            return Ok(());
+        }
         self.collect_placement()?;
         self.cancel_interactions();
-        let before = self.pause;
-        self.pause.toggle_manual(fullscreen);
-        if let Err(error) = self.sync() {
-            self.pause = before;
-            self.sync()?;
-            return Err(error);
-        }
+        let before = std::mem::replace(&mut self.pause, next);
+        self.sync_pause_change(before)?;
         if self.pause.interactive_paused() {
             self.cancel_pending();
         }
         Ok(())
     }
+
+    fn sync_pause_change(&mut self, before: PauseState) -> Result<()> {
+        let result = if before.interactive_paused() != self.pause.interactive_paused()
+            || before.clipboard_paused() != self.pause.clipboard_paused()
+        {
+            self.sync()
+        } else {
+            self.sync_pause_reasons(before)
+        };
+        if let Err(error) = result {
+            self.pause = before;
+            self.sync()
+                .with_context(|| format!("切换暂停状态失败（{error:#}），恢复原状态也失败"))?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn sync_pause_reasons(&mut self, before: PauseState) -> Result<()> {
+        self.pause.sync_input_rule(&self.cfg.fullscreen_pause);
+        if before.watches_process() != self.pause.watches_process() {
+            self.fullscreen_monitor.sync(
+                self.hwnd,
+                self.cfg.fullscreen_pause.enabled,
+                self.pause.watches_process() || foreground_monitor_needed(&self.cfg),
+            )?;
+        }
+        self.sync_pet()?;
+        self.sync_fullscreen_timer();
+        self.sync_temporary_timer()?;
+        self.tray.update_tooltip(self.pause.tray_pause_label());
+        if !self.pause.interactive_paused() && self.cfg.has_scoped_shortcuts() {
+            self.sync_shortcuts(false)?;
+        }
+        Ok(())
+    }
+
     fn internal(&mut self, command: Internal) -> Result<()> {
         match command {
             Internal::OpenConfigFile => {
@@ -1270,7 +1387,7 @@ impl App {
         crate::drag_tools::cancel();
         enhance::window_enhance::cancel();
         self.radial
-            .set_clipboard_context(self.clipboard.items(), self.clipboard.listening());
+            .set_clipboard_context(self.clipboard.items(&self.cfg), self.clipboard.listening());
         self.radial.open(
             ctx,
             &self.cfg,
@@ -1409,7 +1526,10 @@ impl App {
                 WM_TIMER if w == FULLSCREEN_TIMER => {
                     self.refresh_fullscreen()?;
                 }
+                WM_TIMER if w == TEMPORARY_TIMER => self.refresh_foreground(true)?,
                 WM_TIMER if w == PET_TIMER => self.collect_placement()?,
+                #[cfg(feature = "settings-ui")]
+                WM_TIMER if w == UPDATE_TIMER => crate::update::background_check(),
                 WM_TIMER if w == SETTINGS_SHUTDOWN_TIMER => {
                     self.poll_settings_child_or_wait();
                     if self.settings_shutdown {
@@ -1478,7 +1598,9 @@ impl App {
                 }
                 crate::drag_tools::EVENT => self.drag_tools.dispatch(&self.cfg)?,
                 WM_TIMER if w == crate::drag_tools::TIMER => self.drag_tools.tick(&self.cfg)?,
-                WM_CLIPBOARDUPDATE => self.clipboard.on_update(&self.cfg),
+                WM_CLIPBOARDUPDATE if !self.pause.temporary_active() => {
+                    self.clipboard.on_update(&self.cfg);
+                }
                 WM_TIMER if w == gesture::TIMER => self.gesture.timeout(&self.cfg),
                 WM_TIMER if w == actions::volume::TIMER => actions::volume::tick(self.hwnd)?,
                 WM_TIMER if w == presentation::TIMER => self.presentation.tick(&self.cfg)?,
@@ -1805,6 +1927,8 @@ impl App {
                 self.pet.refresh();
                 return Ok(Reply::Status {
                     supports_pet: true,
+                    supports_recording_privacy: true,
+                    supports_window_layouts: true,
                     supports_changes: true,
                     config_revision: self.config_revision,
                     pet_error: self.pet.error.clone(),
@@ -1813,6 +1937,7 @@ impl App {
                     paused: self.pause.is_paused(),
                     manual_paused: self.pause.manual,
                     fullscreen_paused: self.pause.fullscreen,
+                    temporary: Some(self.pause.temporary_status(Instant::now())),
                     preview_active: self.preview.is_some(),
                     config_path: self.path.display().to_string(),
                     module_switches: self
@@ -1846,10 +1971,14 @@ impl App {
             }
             GetClipboardHistory => {
                 self.cfg.require_installed(ModuleId::ClipboardTools)?;
-                return Ok(Reply::ClipboardHistory(self.clipboard.items()));
+                return Ok(Reply::ClipboardHistory(self.clipboard.items(&self.cfg)));
             }
             ClearClipboardHistory => {
                 self.cfg.require_installed(ModuleId::ClipboardTools)?;
+                ensure!(
+                    self.cfg.recording_privacy.is_none(),
+                    "录屏保护期间不能清空剪贴板历史"
+                );
                 self.radial.close()?;
                 mouse_hook::set_radial_visible(false);
                 self.clipboard.clear();
@@ -1904,21 +2033,16 @@ impl App {
                 }
             }
             SetPaused(paused) => {
-                self.collect_placement()?;
-                let before = self.pause;
                 let (fg_raw, is_fs) = self.current_fullscreen_window();
-                self.pause.set_manual(paused, is_fs.then_some(fg_raw));
-                if self.pause != before {
-                    self.cancel_interactions();
-                    if let Err(err) = self.sync() {
-                        self.pause = before;
-                        self.sync()?;
-                        return Err(err);
-                    }
-                    if self.pause.interactive_paused() {
-                        self.cancel_pending();
-                    }
-                }
+                let mut next = self.pause;
+                next.set_manual(paused, is_fs.then_some(fg_raw));
+                self.change_pause(next)?;
+            }
+            TemporaryPause(request) => {
+                let mut next = self.pause;
+                let pid = context::window_pid(unsafe { GetForegroundWindow() });
+                next.set_temporary(request, Instant::now(), pid)?;
+                self.change_pause(next)?;
             }
             SetPractice(true) => {
                 ensure!(self.pending.is_none(), "请等待当前动作完成");
@@ -1958,8 +2082,10 @@ impl App {
                 ensure!(!self.pause.interactive_paused(), "请先恢复全部模块");
                 self.radial.close()?;
                 self.pointer.interrupt();
-                self.radial
-                    .set_clipboard_context(self.clipboard.items(), self.clipboard.listening());
+                self.radial.set_clipboard_context(
+                    self.clipboard.items(&self.cfg),
+                    self.clipboard.listening(),
+                );
                 self.radial.open(
                     InvocationContext::capture()?,
                     &self.cfg,
@@ -1983,6 +2109,12 @@ impl App {
         self.sync()?;
         let calls = server::start(&self.path, self.hwnd)?;
         crate::diagnostics::record(crate::diagnostics::Event::CoreStarted);
+        #[cfg(feature = "settings-ui")]
+        if !cfg!(test) && unsafe { SetTimer(Some(self.hwnd), UPDATE_TIMER, 15 * 60_000, None) } == 0
+        {
+            crate::diagnostics::record(crate::diagnostics::Event::UpdateFailed);
+            self.report("无法启用定期更新检查，可在「关于」中手动检查");
+        }
         #[cfg(all(feature = "settings-ui", not(test)))]
         if self.cfg.setup_pending {
             self.settings()?;
@@ -2095,6 +2227,7 @@ pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
         cfg,
         pause: PauseState::default(),
         fullscreen_timer: false,
+        temporary_timer: false,
         pet: Default::default(),
         pet_timer: false,
         config_revision: u64::from(std::process::id()) << 32,
@@ -2126,10 +2259,22 @@ pub fn run(path: PathBuf, cfg: Config) -> Result<()> {
         settings_shutdown_reported: false,
     };
     let result = app.pump().and_then(|()| app.collect_placement());
+    #[cfg(feature = "settings-ui")]
+    if !cfg!(test) {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), UPDATE_TIMER);
+        }
+    }
     if app.pet_timer {
         unsafe {
             let _ = KillTimer(Some(hwnd), PET_TIMER);
         }
+    }
+    if app.temporary_timer {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TEMPORARY_TIMER);
+        }
+        app.temporary_timer = false;
     }
     if app.fullscreen_timer {
         unsafe {
@@ -2287,7 +2432,7 @@ mod settings_lifecycle_tests {
     use std::{
         cell::RefCell,
         process::{Child, Command, Stdio},
-        sync::{Mutex, mpsc},
+        sync::mpsc,
         thread,
         time::Duration,
     };
@@ -2297,8 +2442,6 @@ mod settings_lifecycle_tests {
     thread_local! {
         static HELPER: RefCell<Option<(PathBuf, u32)>> = const { RefCell::new(None) };
     }
-    static LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
-
     unsafe extern "system" fn helper_proc(
         hwnd: HWND,
         message: u32,
@@ -2415,7 +2558,7 @@ mod settings_lifecycle_tests {
     }
 
     fn external_settings_shutdown(failing: bool) -> Result<()> {
-        let _guard = LIFECYCLE_LOCK.lock().unwrap();
+        let _guard = super::core_test_lock();
         SETTINGS_EXIT_REQUESTS.store(0, std::sync::atomic::Ordering::Relaxed);
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("MouseInc-X.json");

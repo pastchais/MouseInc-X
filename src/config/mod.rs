@@ -18,6 +18,7 @@ use crate::{actions::hotkey_parse::parse, modules::ModuleId};
 use anyhow::{Context, Result, ensure};
 pub use schema::*;
 use std::{
+    collections::HashSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -35,6 +36,7 @@ pub enum ModulePolicySource {
     ExternalIntegration,
     UnknownProcess,
     ExclusionList,
+    RecordingPrivacy,
     ApplicationRule,
     Scenario,
     GlobalDefault,
@@ -52,6 +54,28 @@ pub struct ModulePolicy {
     pub source: ModulePolicySource,
 }
 
+#[derive(Default)]
+pub(crate) struct ListenerPolicy {
+    global: bool,
+    exceptions: HashSet<String>,
+}
+
+impl ListenerPolicy {
+    pub fn allowed(&self, process: &str) -> bool {
+        if self.exceptions.is_empty() {
+            return self.global;
+        }
+        let lower;
+        let key = if process.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            lower = process.to_ascii_lowercase();
+            &lower
+        } else {
+            process
+        };
+        self.global != self.exceptions.contains(key)
+    }
+}
+
 fn excluded_apps(cfg: &Config, id: ModuleId) -> &[String] {
     match id {
         ModuleId::PointerLocator => &cfg.pointer.excluded_apps,
@@ -61,6 +85,7 @@ fn excluded_apps(cfg: &Config, id: ModuleId) -> &[String] {
         ModuleId::HotCorner => &cfg.hot_corner.excluded_apps,
         ModuleId::WindowEnhance => &cfg.window_enhance.excluded_apps,
         ModuleId::ClipboardTools => &cfg.clipboard.excluded_apps,
+        ModuleId::LiveEcho if cfg.recording_privacy.is_some() => &cfg.clipboard.excluded_apps,
         ModuleId::RadialMenu
         | ModuleId::LiveEcho
         | ModuleId::BongoCat
@@ -120,6 +145,11 @@ impl Config {
     }
     pub fn set_enabled(&mut self, id: ModuleId, enabled: bool) -> Result<()> {
         self.require_installed(id)?;
+        if let Some(privacy) = &mut self.recording_privacy
+            && self.modules[&id] != enabled
+        {
+            privacy.restore.remove(&id);
+        }
         self.modules.insert(id, enabled);
         Ok(())
     }
@@ -131,6 +161,9 @@ impl Config {
         }
         self.modules.insert(id, false);
         self.uninstalled.insert(id);
+        if let Some(privacy) = &mut self.recording_privacy {
+            privacy.restore.remove(&id);
+        }
         self.tray_pins.retain(|pin| pin.module() != id);
         if id == ModuleId::BongoCat {
             self.pet_library.scenarios.clear();
@@ -145,8 +178,24 @@ impl Config {
         }
         Ok(())
     }
+    fn hidden_during_recording(&self, id: ModuleId) -> bool {
+        self.recording_privacy.is_some()
+            && matches!(
+                id,
+                ModuleId::ClipboardTools | ModuleId::SuperDrag | ModuleId::SelectionBar
+            )
+    }
+
+    pub(crate) fn listener_blocked_by_recording(&self, id: ModuleId) -> bool {
+        self.hidden_during_recording(id)
+            || (id == ModuleId::LiveEcho
+                && self.recording_privacy.is_some()
+                && (!self.live_echo.keyboard || self.demo_shortcuts.is_empty()))
+    }
+
     pub fn needs_listener(&self, id: ModuleId) -> bool {
         id.is_builtin()
+            && !self.listener_blocked_by_recording(id)
             && self.installed(id)
             && (self.modules[&id]
                 || self.app_profiles.values().any(|policy| {
@@ -172,12 +221,8 @@ impl Config {
     }
 
     pub fn module_policy(&self, id: ModuleId, name: &str) -> ModulePolicy {
-        let installed = self.installed(id);
         let builtin = id.is_builtin();
-        let global_enabled = self.modules[&id];
         let policy = crate::modules::context::policy(self, name).filter(|_| builtin);
-        let application_override = policy.and_then(|policy| policy.modules.get(&id).copied());
-        let scenario = policy.and_then(|policy| self.scenario_switch(policy, id));
         let unknown_process = name.is_empty()
             && builtin
             && (!excluded_apps(self, id).is_empty()
@@ -187,11 +232,28 @@ impl Config {
         let excluded = builtin
             && excluded_apps(self, id)
                 .iter()
-                .any(|excluded| excluded.eq_ignore_ascii_case(name));
+                .any(|app| app.eq_ignore_ascii_case(name));
+        self.resolve_policy(id, policy, unknown_process, excluded)
+    }
+
+    fn resolve_policy(
+        &self,
+        id: ModuleId,
+        policy: Option<&AppPolicy>,
+        unknown_process: bool,
+        excluded: bool,
+    ) -> ModulePolicy {
+        let installed = self.installed(id);
+        let builtin = id.is_builtin();
+        let global_enabled = self.modules[&id];
+        let application_override = policy.and_then(|policy| policy.modules.get(&id).copied());
+        let scenario = policy.and_then(|policy| self.scenario_switch(policy, id));
         let source = if !installed {
             ModulePolicySource::NotAdded
         } else if !builtin {
             ModulePolicySource::ExternalIntegration
+        } else if self.hidden_during_recording(id) {
+            ModulePolicySource::RecordingPrivacy
         } else if unknown_process {
             ModulePolicySource::UnknownProcess
         } else if excluded {
@@ -205,6 +267,7 @@ impl Config {
         };
         let effective = installed
             && builtin
+            && !self.hidden_during_recording(id)
             && !unknown_process
             && !excluded
             && application_override.or(scenario).unwrap_or(global_enabled);
@@ -221,30 +284,47 @@ impl Config {
     }
 
     pub fn application_policies(&self, id: ModuleId) -> Vec<(String, bool)> {
-        let mut names = Vec::<String>::new();
+        let excluded = excluded_apps(self, id);
+        let exclusions: HashSet<_> = excluded
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        let mut seen = HashSet::with_capacity(self.app_profiles.len() + excluded.len());
+        let mut results = Vec::with_capacity(self.app_profiles.len() + excluded.len() + 1);
         if self.module_policy(id, "").source == ModulePolicySource::UnknownProcess {
-            names.push(String::new());
+            seen.insert(String::new());
+            results.push((String::new(), false));
         }
-        for name in self
-            .app_profiles
-            .keys()
-            .map(String::as_str)
-            .chain(excluded_apps(self, id).iter().map(String::as_str))
-        {
-            if !names
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(name))
-            {
-                names.push(name.to_owned());
+        for (name, policy) in &self.app_profiles {
+            let key = name.to_ascii_lowercase();
+            let excluded = exclusions.contains(&key);
+            if seen.insert(key) {
+                let enabled = self
+                    .resolve_policy(id, Some(policy), false, excluded)
+                    .effective;
+                results.push((name.clone(), enabled));
             }
         }
-        names
+        for name in excluded {
+            if seen.insert(name.to_ascii_lowercase()) {
+                results.push((name.clone(), false));
+            }
+        }
+        results
+    }
+
+    pub(crate) fn listener_policy(&self, id: ModuleId) -> ListenerPolicy {
+        let global = self.modules[&id] && !self.hidden_during_recording(id);
+        let exceptions = self
+            .application_policies(id)
             .into_iter()
-            .map(|name| {
-                let effective = self.module_policy(id, &name).effective;
-                (name, effective)
+            .filter(|(_, enabled)| *enabled != global)
+            .map(|(mut name, _)| {
+                name.make_ascii_lowercase();
+                name
             })
-            .collect()
+            .collect();
+        ListenerPolicy { global, exceptions }
     }
 
     pub fn tray_pin_available(&self, pin: TrayPin) -> bool {
@@ -414,8 +494,48 @@ pub fn validate(cfg: &Config) -> Result<()> {
     ensure!(cfg.schema_version == 1, "schema_version 必须为 1");
     cfg.live_echo.validate()?;
     cfg.pet_library.validate(cfg)?;
+    if let Some(privacy) = &cfg.recording_privacy {
+        ensure!(
+            privacy
+                .restore
+                .keys()
+                .all(|id| id.is_builtin() && cfg.installed(*id)),
+            "录屏恢复配置含不可用模块"
+        );
+    }
     cfg.gesture.validate_triggers()?;
     cfg.window_enhance.snap.validate()?;
+    ensure!(cfg.window_layouts.len() <= 32, "最多可保存 32 个窗口布局");
+    for (name, slots) in &cfg.window_layouts {
+        ensure!(
+            !name.trim().is_empty()
+                && name.trim() == name
+                && name.chars().count() <= 64
+                && !name.chars().any(char::is_control),
+            "窗口布局名称无效"
+        );
+        ensure!(
+            (1..=64).contains(&slots.len()),
+            "布局「{name}」需包含 1 至 64 个窗口"
+        );
+        for slot in slots {
+            ensure!(
+                [&slot.program, &slot.class_name, &slot.monitor]
+                    .into_iter()
+                    .all(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
+                    && slot
+                        .work
+                        .iter()
+                        .chain(&slot.size)
+                        .all(|size| (1..=1_000_000).contains(size))
+                    && slot
+                        .offset
+                        .iter()
+                        .all(|offset| (-1_000_000..=1_000_000).contains(offset)),
+                "布局「{name}」的窗口信息无效"
+            );
+        }
+    }
     validate_wheel(&cfg.wheel_edge)?;
     validate_corners(&cfg.hot_corner)?;
     for (name, options) in &cfg.displays {
@@ -879,6 +999,52 @@ mod tests {
         assert!(!cfg.enabled_for(id, "msedge.exe"));
         assert!(!cfg.needs_listener(id));
         Ok(())
+    }
+
+    #[test]
+    fn large_rules_policy_batch_matches_individual_resolution() {
+        let mut cfg = Config::default();
+        let id = ModuleId::MouseGesture;
+        cfg.app_profiles.clear();
+        cfg.gesture.excluded_apps = vec!["Case.exe".into(), "alone.exe".into(), "ALONE.EXE".into()];
+        for index in 0..1000 {
+            let entry = cfg
+                .app_profiles
+                .entry(format!("editor-{index:04}.exe"))
+                .or_default();
+            entry.scenario = Some("工作".into());
+            if index % 3 == 0 {
+                entry.modules.insert(id, false);
+            }
+        }
+        for (name, on) in [
+            ("Case.exe", true),
+            ("case.EXE", false),
+            ("Foo.exe", true),
+            ("foo.EXE", false),
+        ] {
+            cfg.app_profiles
+                .entry(name.into())
+                .or_default()
+                .modules
+                .insert(id, on);
+        }
+        let start = std::time::Instant::now();
+        let results = cfg.application_policies(id);
+        eprintln!("policies: 1000 apps {:?}", start.elapsed());
+        assert_eq!(results.len(), 1004);
+        assert_eq!(results[0], (String::new(), false));
+        assert_eq!(results[1], ("Case.exe".into(), false));
+        assert_eq!(results[2], ("Foo.exe".into(), true));
+        assert_eq!(results.last().unwrap(), &("alone.exe".into(), false));
+        let policy = cfg.listener_policy(id);
+        assert!(!policy.allowed(""));
+        assert!(!policy.allowed("CASE.exe"));
+        assert!(policy.allowed("FOO.Exe"));
+        for (name, enabled) in results.iter().step_by(41) {
+            assert_eq!(*enabled, policy.allowed(name), "{name}");
+            assert_eq!(*enabled, cfg.enabled_for(id, name), "{name}");
+        }
     }
 
     #[test]

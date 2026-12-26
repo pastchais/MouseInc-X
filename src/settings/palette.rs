@@ -62,12 +62,27 @@ pub struct SearchPalette {
     field: Entity<InputState>,
     previous_focus: Option<FocusHandle>,
     index: search::Index,
+    text: String,
     matches: Vec<usize>,
     selected: usize,
     scroll: UniformListScrollHandle,
 }
 
 impl SearchPalette {
+    pub(super) fn reindex(&mut self, cfg: &Config) {
+        let selected = self
+            .matches
+            .get(self.selected)
+            .map(|&index| self.index.entries[index].target.clone());
+        self.index = search::Index::new(cfg);
+        self.matches = self.index.matches(cfg, &self.text);
+        let position = self
+            .matches
+            .iter()
+            .position(|&index| Some(&self.index.entries[index].target) == selected.as_ref());
+        self.select(position.unwrap_or(0));
+    }
+
     fn select(&mut self, index: usize) {
         self.selected = index.min(self.matches.len().saturating_sub(1));
         if !self.matches.is_empty() {
@@ -116,21 +131,24 @@ impl Settings {
     }
 
     pub(super) fn jump(&mut self, target: Target, win: &mut Window, cx: &mut Context<Self>) {
+        let app_match = self
+            .query
+            .as_ref()
+            .and_then(|palette| palette.index.matched_app(&palette.text));
+        self.close_search(win, cx);
         if let Target::Command(command) = target {
-            if let Some(palette) = self.query.take() {
-                win.focus(palette.previous_focus.as_ref().unwrap_or(&self.focus), cx);
-            }
             self.run_command(command, cx);
             cx.notify();
             return;
         }
-        self.query = None;
         self.go(target.view());
         match target {
             Target::Page(_) => {}
             Target::Setting(field) => {
                 if field == Setting::PetInstall {
                     self.extension_tab = 1;
+                } else if field == Setting::WindowLayouts {
+                    self.select_enhancement(3);
                 }
                 let focus = cx.focus_handle();
                 win.focus(&focus, cx);
@@ -153,11 +171,42 @@ impl Settings {
                 self.advanced = true;
                 self.page_scroll.scroll_to_bottom();
             }
-            Target::App(name) => self.app = name,
+            Target::App(name) => {
+                self.app = name;
+                win.focus(&self.app_focus, cx);
+                cx.notify();
+                return;
+            }
+            Target::AppTrial(name) => {
+                if let Err(error) = self.prepare_trial(&name) {
+                    self.error = format!("{error:#}");
+                }
+            }
+            Target::InheritedGesture { app, rule } => {
+                if let Err(error) = self.offer_app_gesture(&app, 0, rule) {
+                    self.error = format!("{error:#}");
+                }
+            }
             Target::Gesture { scope, rule } => {
-                self.trial_app = None;
-                self.gesture_groups_open = rule.is_none() && scope > 0;
-                self.open_gesture_rule(scope, rule);
+                let shared = scope
+                    .checked_sub(1)
+                    .and_then(|index| self.draft.gesture.app_groups.get(index))
+                    .filter(|group| group.match_apps.len() > 1);
+                if let (Some(app), Some(index), Some(group)) = (app_match, rule, shared)
+                    && group
+                        .match_apps
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&app))
+                    && group.rules.get(index).is_some_and(|binding| binding.valid)
+                {
+                    if let Err(error) = self.offer_app_gesture(&app, scope, index) {
+                        self.error = format!("{error:#}");
+                    }
+                } else {
+                    self.trial_app = None;
+                    self.gesture_groups_open = rule.is_none() && scope > 0;
+                    self.open_gesture_rule(scope, rule);
+                }
             }
             Target::Template(index) => {
                 self.trial_app = None;
@@ -175,7 +224,11 @@ impl Settings {
             Target::AvailableExtensions => self.extension_tab = 1,
             Target::CustomExtensions => self.select_extension(0),
             Target::Extension(index) => self.select_extension(index),
-            Target::Json => self.json = true,
+            Target::Json => {
+                self.config_advanced = true;
+                self.json = true;
+                self.page_scroll.scroll_to_bottom();
+            }
             Target::Command(_) => {}
         }
         win.focus(&self.focus, cx);
@@ -189,10 +242,7 @@ impl Settings {
         }
         match command {
             Command::ToggleModule(id) => self.toggle_module_from_search(id, cx),
-            Command::CoreStart => match self.start_core() {
-                Ok(()) => self.toast("正在启动常驻核心"),
-                Err(error) => self.error = format!("{error:#}"),
-            },
+            Command::CoreStart => self.start_core(),
             Command::CorePause => self.set_core_paused(true),
             Command::CoreResume => self.set_core_paused(false),
             Command::Appearance(appearance) => {
@@ -235,6 +285,7 @@ impl Settings {
     fn close_search(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         if let Some(palette) = self.query.take() {
             win.focus(palette.previous_focus.as_ref().unwrap_or(&self.focus), cx);
+            self.search_cache = Some((palette.index, Instant::now()));
             cx.notify();
         }
     }
@@ -247,11 +298,16 @@ impl Settings {
         self.recording_hotkey = None;
         let field =
             cx.new(|cx| InputState::new(win, cx).placeholder("搜索设置、手势、快捷键或应用名"));
-        let index = search::Index::new(&self.draft);
+        self.finish_slider();
+        let mut index = self
+            .search_cache
+            .take()
+            .map_or_else(|| search::Index::new(&self.draft), |(index, _)| index);
         self.query = Some(SearchPalette {
+            text: String::new(),
             field: field.clone(),
             previous_focus: win.focused(cx),
-            matches: index.matches(""),
+            matches: index.matches(&self.draft, ""),
             selected: 0,
             index,
             scroll: UniformListScrollHandle::new(),
@@ -263,7 +319,8 @@ impl Settings {
             }
             match event {
                 InputEvent::Change => {
-                    p.matches = p.index.matches(&field.read(cx).value());
+                    p.text = field.read(cx).value().to_string();
+                    p.matches = p.index.matches(&s.draft, &p.text);
                     p.select(0);
                     cx.notify();
                 }
@@ -290,6 +347,8 @@ impl Settings {
             }
             "up" => p.select(p.selected.saturating_sub(1)),
             "down" => p.select(p.selected + 1),
+            "pageup" => p.select(p.selected.saturating_sub(8)),
+            "pagedown" => p.select(p.selected + 8),
             "tab" => {
                 let Some(&i) = p.matches.get(p.selected) else {
                     return;
@@ -327,16 +386,29 @@ impl Settings {
         let pal = crate::theme::active_palette()
             .unwrap_or_else(|| BrandPalette::for_theme(&self.draft.theme, cx.theme().is_dark()));
         let count = p.matches.len();
-        let selected_is_command = p
+        let selected = p
             .matches
             .get(p.selected)
-            .is_some_and(|&i| matches!(p.index.entries[i].target, Target::Command(_)));
+            .map(|&index| &p.index.entries[index]);
+        let selected_target = selected.map(|hit| &hit.target);
+        let trial_app = match selected_target {
+            Some(Target::AppTrial(name) | Target::InheritedGesture { app: name, .. }) => {
+                Some(name.as_str())
+            }
+            _ => None,
+        };
+        let scenario = match selected_target {
+            Some(Target::Command(search::Command::Scenario(name))) => Some(name.as_str()),
+            _ => None,
+        };
+        let selected_is_command = matches!(selected_target, Some(Target::Command(_)));
+        let can_toggle = selected.and_then(search::Hit::toggle_module).is_some();
         let results = uniform_list(
             "search-results",
             count,
             cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
                 let Some(p) = &s.query else { return vec![] };
-                let query = p.field.read(cx).value().to_string();
+                let query = &p.text;
                 let primary = cx.theme().primary;
                 range
                     .map(|i| {
@@ -347,9 +419,10 @@ impl Settings {
                         let selected = i == p.selected;
                         let toggle = hit.toggle_module();
                         let is_command = matches!(hit.target, Target::Command(_));
-                        let highlights = highlight_ranges(&hit.title, &query, primary);
+                        let highlights = highlight_ranges(&hit.title, query, primary);
                         row()
                             .id(("result", i))
+                            .w_full()
                             .aria_label(hit.title.clone())
                             .h(px(ROW_HEIGHT))
                             .px(px(12.))
@@ -411,7 +484,38 @@ impl Settings {
                     ),
             )
             .when(count > 0, |d| d.child(results))
-            .when(count == 0, |d| d.child(note("没有匹配的设置", cx).p_3()))
+            .when(count == 0, |dialog| {
+                dialog.child(
+                    row()
+                        .p_3()
+                        .child(note("没有匹配的设置", cx).flex_1())
+                        .child(
+                            Button::new("clear-query")
+                                .compact()
+                                .label("清空搜索")
+                                .on_click(cx.listener(|settings, _, window, cx| {
+                                    if let Some(query) = &settings.query {
+                                        query.field.update(cx, |field, cx| {
+                                            field.set_value("", window, cx);
+                                            field.focus(window, cx);
+                                        });
+                                    }
+                                })),
+                        ),
+                )
+            })
+            .when_some(scenario, |dialog, name| {
+                dialog.child(note(self.scenario_command_preview(name), cx).px_1())
+            })
+            .when_some(trial_app, |dialog, app| {
+                let policy = self.draft.module_policy(ModuleId::MouseGesture, app);
+                dialog.child(
+                    row()
+                        .px_1()
+                        .child(note(views::app_rules::rule_status(policy), cx).flex_1())
+                        .when_some(self.gesture_fix(app, cx), |line, fix| line.child(fix)),
+                )
+            })
             .child(
                 row()
                     .pt_2()
@@ -419,7 +523,7 @@ impl Settings {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .child(note(
-                        if p.field.read(cx).value().trim().is_empty() {
+                        if p.text.trim().is_empty() {
                             "快速前往".to_owned()
                         } else {
                             format!("{count} 个结果")
@@ -429,8 +533,9 @@ impl Settings {
                     .child(div().flex_1())
                     .child(kbd("↑ ↓", cx))
                     .child(note("选择", cx))
-                    .child(kbd("Tab", cx))
-                    .child(note("开关", cx))
+                    .when(can_toggle, |line| {
+                        line.child(kbd("Tab", cx)).child(note("开关", cx))
+                    })
                     .child(kbd("Enter", cx))
                     .child(note(
                         if selected_is_command {

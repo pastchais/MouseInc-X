@@ -35,6 +35,7 @@ fn merge_config(
         value["pet_library"] = serde_json::to_value(&config.pet_library)?;
         value["scenarios"] = serde_json::to_value(&config.scenarios)?;
         value["displays"] = serde_json::to_value(&config.displays)?;
+        value["window_layouts"] = serde_json::to_value(&config.window_layouts)?;
         Ok(value)
     };
     let merged = merge(
@@ -104,16 +105,46 @@ fn merge(
     bail!("配置冲突 · {path} 已在其他入口修改，请选择保留的版本")
 }
 
-fn keyed(rows: &[Value]) -> Result<BTreeMap<&str, &Value>> {
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct GestureKey {
+    sign: String,
+    occurrence: usize,
+}
+
+fn keyed(rows: &[Value]) -> Result<BTreeMap<GestureKey, &Value>> {
     let mut map = BTreeMap::new();
+    let mut occurrences = BTreeMap::<&str, usize>::new();
     for row in rows {
         let sign = row["sign"].as_str().unwrap_or_default();
-        ensure!(
-            !sign.is_empty() && map.insert(sign, row).is_none(),
-            "手势标识不唯一，无法合并"
+        ensure!(!sign.is_empty(), "手势标识为空，无法合并");
+        let occurrence = occurrences.entry(sign).or_default();
+        map.insert(
+            GestureKey {
+                sign: sign.to_owned(),
+                occurrence: *occurrence,
+            },
+            row,
         );
+        *occurrence += 1;
     }
     Ok(map)
+}
+
+fn ordered_keys(rows: &[Value]) -> Result<Vec<GestureKey>> {
+    let mut occurrences = BTreeMap::<&str, usize>::new();
+    rows.iter()
+        .map(|row| {
+            let sign = row["sign"].as_str().unwrap_or_default();
+            ensure!(!sign.is_empty(), "手势标识为空，无法合并");
+            let occurrence = occurrences.entry(sign).or_default();
+            let key = GestureKey {
+                sign: sign.to_owned(),
+                occurrence: *occurrence,
+            };
+            *occurrence += 1;
+            Ok(key)
+        })
+        .collect()
 }
 
 fn merge_gestures(
@@ -126,18 +157,24 @@ fn merge_gestures(
     let old = keyed(base)?;
     let local = keyed(edited)?;
     let remote = keyed(current)?;
-    let order = |rows: &[Value]| {
-        rows.iter()
-            .filter_map(|row| {
-                let sign = row["sign"].as_str()?;
-                (old.contains_key(sign) && local.contains_key(sign) && remote.contains_key(sign))
-                    .then(|| sign.to_owned())
-            })
-            .collect::<Vec<_>>()
+    let previous = ordered_keys(base)?;
+    let shared: BTreeSet<_> = previous
+        .iter()
+        .filter(|key| local.contains_key(*key) && remote.contains_key(*key))
+        .cloned()
+        .collect();
+    let order = |rows: &[Value]| -> Result<Vec<GestureKey>> {
+        Ok(ordered_keys(rows)?
+            .into_iter()
+            .filter(|key| shared.contains(key))
+            .collect())
     };
-    let previous = order(base);
-    let ours = order(edited);
-    let theirs = order(current);
+    let previous = previous
+        .into_iter()
+        .filter(|key| shared.contains(key))
+        .collect::<Vec<_>>();
+    let ours = order(edited)?;
+    let theirs = order(current)?;
     let order_conflict = ours != previous && theirs != previous && ours != theirs;
     ensure!(
         !order_conflict || preference.is_some(),
@@ -148,28 +185,63 @@ fn merge_gestures(
     } else {
         ours != previous
     };
-    let sequence = if local_order {
-        edited.iter().chain(current)
+    let (primary, secondary) = if local_order {
+        (edited, current)
     } else {
-        current.iter().chain(edited)
+        (current, edited)
     };
-    let mut seen = BTreeSet::new();
-    let mut rows = Vec::new();
-    for row in sequence {
-        let sign = row["sign"].as_str().unwrap_or_default();
-        if seen.insert(sign)
-            && let Some(value) = merge(
-                &format!("{path}.{sign}"),
-                old.get(sign).copied(),
-                local.get(sign).copied(),
-                remote.get(sign).copied(),
-                preference,
-            )?
-        {
-            rows.push(value);
+    let primary_keys = ordered_keys(primary)?;
+    let secondary_keys = ordered_keys(secondary)?;
+    let mut merged = BTreeMap::new();
+    for (key, _) in primary_keys
+        .iter()
+        .cloned()
+        .zip(primary)
+        .chain(secondary_keys.iter().cloned().zip(secondary))
+    {
+        if merged.contains_key(&key) {
+            continue;
+        }
+        if let Some(value) = merge(
+            &format!("{path}.{}.{}", key.sign, key.occurrence),
+            old.get(&key).copied(),
+            local.get(&key).copied(),
+            remote.get(&key).copied(),
+            preference,
+        )? {
+            merged.insert(key, value);
         }
     }
-    Ok(Value::Array(rows))
+    let mut result: Vec<GestureKey> = primary_keys
+        .into_iter()
+        .filter(|key| merged.contains_key(key))
+        .collect();
+    for (index, key) in secondary_keys.iter().enumerate() {
+        if result.contains(key) || !merged.contains_key(key) {
+            continue;
+        }
+        let next = secondary_keys[index + 1..]
+            .iter()
+            .find_map(|next| result.iter().position(|existing| existing == next));
+        let insertion = next.or_else(|| {
+            secondary_keys[..index]
+                .iter()
+                .rev()
+                .find_map(|previous| result.iter().position(|existing| existing == previous))
+                .map(|previous| previous + 1)
+        });
+        if let Some(index) = insertion {
+            result.insert(index, key.clone());
+        } else {
+            result.push(key.clone());
+        }
+    }
+    Ok(Value::Array(
+        result
+            .into_iter()
+            .filter_map(|key| merged.remove(&key))
+            .collect(),
+    ))
 }
 
 #[cfg(test)]
@@ -206,6 +278,63 @@ mod tests {
             assert_eq!(merged.theme.appearance, ThemeAppearance::Dark);
         }
         assert!(load(&path)? == saved);
+        Ok(())
+    }
+
+    #[test]
+    fn conflict_resolution_handles_disabled_rules_with_duplicate_signs() -> Result<()> {
+        let mut base = Config::default();
+        base.gesture.global_rules[0].valid = false;
+        let mut duplicate = base.gesture.global_rules[0].clone();
+        duplicate.name = "停用的重复手势".into();
+        base.gesture.global_rules.push(duplicate);
+
+        let mut local = base.clone();
+        local.gesture.global_rules[0].name = "本地手势".into();
+        let mut remote = base.clone();
+        remote.gesture.global_rules[0].name = "外部手势".into();
+        remote.theme.appearance = ThemeAppearance::Dark;
+
+        let mut unrelated = base.clone();
+        unrelated.gesture.global_rules[1].name = "更新停用规则".into();
+        let merged = merge_changes(&base, &unrelated, &remote)?;
+        assert_eq!(merged.gesture.global_rules[0].name, "外部手势");
+        assert_eq!(merged.gesture.global_rules[1].name, "更新停用规则");
+
+        assert!(merge_changes(&base, &local, &remote).is_err());
+        for (prefer_local, name) in [(true, "本地手势"), (false, "外部手势")] {
+            let resolved = super::super::resolve_changes(&base, &local, &remote, prefer_local)?;
+            assert_eq!(resolved.gesture.global_rules[0].name, name);
+            assert_eq!(
+                resolved.gesture.global_rules[1],
+                base.gesture.global_rules[1]
+            );
+            assert_eq!(resolved.theme.appearance, ThemeAppearance::Dark);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn independent_rule_edits_keep_their_order_during_merge() -> Result<()> {
+        let base = Config::default();
+        let mut local = base.clone();
+        local.gesture.global_rules.remove(1);
+        let mut remote = base.clone();
+        remote.gesture.global_rules[0].name = "外部名称".into();
+        remote
+            .gesture
+            .global_rules
+            .push(crate::config::GestureRule {
+                sign: "LEFT-RIGHT".into(),
+                name: "外部新增".into(),
+                valid: false,
+                actions: vec![],
+            });
+
+        let merged = merge_changes(&base, &local, &remote)?;
+        let mut expected = remote;
+        expected.gesture.global_rules.remove(1);
+        assert_eq!(merged.gesture.global_rules, expected.gesture.global_rules);
         Ok(())
     }
 }

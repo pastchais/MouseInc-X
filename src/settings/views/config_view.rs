@@ -3,7 +3,6 @@ use crate::config::{
     ThemeAppearance, ThemePreset,
     storage::{self, StorageMode, StorageSwitchMode},
 };
-use anyhow::Context as _;
 use gpui_kit::component::Disableable;
 
 // 路径过长时保留首尾，避免单行卡片被撑开或截掉盘符/末级目录。
@@ -20,63 +19,6 @@ fn short_path(path: &std::path::Path, max_chars: usize) -> String {
     out.push('…');
     out.extend(chars[chars.len() - tail..].iter());
     out
-}
-
-pub(super) fn choose_folder(owner: isize) -> Result<Option<PathBuf>> {
-    std::thread::Builder::new()
-        .name("MouseInc-X folder picker".into())
-        .spawn(move || choose_folder_sta(owner))?
-        .join()
-        .map_err(|_| anyhow::anyhow!("文件夹选择线程异常退出"))?
-}
-
-fn choose_folder_sta(owner: isize) -> Result<Option<PathBuf>> {
-    use windows::{
-        Win32::{
-            Foundation::ERROR_CANCELLED,
-            System::Com::{
-                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-                CoTaskMemFree, CoUninitialize,
-            },
-            UI::Shell::{
-                FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
-                IFileDialog, SIGDN_FILESYSPATH,
-            },
-        },
-        core::HRESULT,
-    };
-    struct ComGuard;
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            unsafe { CoUninitialize() };
-        }
-    }
-    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
-        .ok()
-        .context("初始化文件夹选择对话框失败")?;
-    let _guard = ComGuard;
-    unsafe {
-        let dialog: IFileDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
-            .context("创建文件夹选择对话框失败")?;
-        let options = dialog.GetOptions().context("读取文件夹选择选项失败")?;
-        dialog
-            .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
-            .context("设置文件夹选择选项失败")?;
-        if let Err(error) = dialog.Show(Some(windows::Win32::Foundation::HWND(owner as _))) {
-            if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
-                return Ok(None);
-            }
-            return Err(error).context("打开文件夹选择对话框失败");
-        }
-        let item = dialog.GetResult().context("读取文件夹选择结果失败")?;
-        let raw = item
-            .GetDisplayName(SIGDN_FILESYSPATH)
-            .context("读取文件夹路径失败")?;
-        let path = raw.to_string();
-        CoTaskMemFree(Some(raw.0.cast()));
-        let path = path.context("解析文件夹路径失败")?;
-        Ok(Some(PathBuf::from(path)))
-    }
 }
 
 fn mode_badge(text: impl Into<SharedString>, cx: &App) -> Div {
@@ -453,18 +395,23 @@ impl Settings {
                 .compact()
                 .label("更改位置…")
                 .disabled(blocked)
-                .on_click(cx.listener(|s, _, _, cx| {
+                .on_click(cx.listener(|s, _, window, cx| {
                     if s.busy || s.storage_busy || s.dirty() {
                         return;
                     }
+                    let Some(owner) = window_hwnd(window) else {
+                        s.storage_error = Some("无法获取设置窗口".into());
+                        cx.notify();
+                        return;
+                    };
+                    let owner = owner.0 as isize;
                     s.storage_error = None;
                     s.storage_busy = true;
-                    let owner = unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize
-                    };
                     cx.spawn(async move |this, cx| {
                         let result = cx
-                            .background_spawn(async move { choose_folder(owner) })
+                            .background_spawn(async move {
+                                dialogs::on_sta(move || dialogs::choose_folder(owner))
+                            })
                             .await;
                         let _ = this.update(cx, |s, cx| {
                             s.storage_busy = false;
@@ -694,107 +641,38 @@ impl Settings {
                 .child(self.review_panel(cx))
                 .child(self.draft_diff(cx));
         }
+        if let Some(plan) = self.import_plan.as_deref() {
+            return self.import_panel(plan, cx);
+        }
         let theme_card = self.theme_settings(cx);
         let fullscreen_card = self.fullscreen_card(w, cx);
         let storage_card = self.storage_card(cx);
 
-        let pending = self.needs_review() || self.draft != self.saved;
         let mut body = col()
             .gap(px(24.))
             .child(theme_card)
             .child(fullscreen_card)
             .child(storage_card)
             .child(self.scenario_panel(w, cx))
-            .child(self.share_panel(cx));
-        if pending {
-            body = body.child(self.review_panel(cx));
+            .child(self.anchor_setting(search::Setting::Sharing, self.share_panel(cx), cx))
+            .child(self.review_panel(cx));
+        if let Some(path) = self.legacy.clone() {
+            body = body.child(row().child(button(
+                cx,
+                "import-old-config",
+                "导入本机 2.13.4 配置",
+                move |s| {
+                    let suite = config::legacy_import::import_suite(&path)?;
+                    let mut cfg = s.draft.clone();
+                    let summary = setup::import_settings(&mut cfg, suite)?;
+                    s.review_changes(cfg)?;
+                    s.toast(summary);
+                    Ok(())
+                },
+            )));
         }
-        body = body.child(
-            row()
-                .flex_wrap()
-                .when_some(self.legacy.clone(), |row, path| {
-                    row.child(button(
-                        cx,
-                        "import-old-config",
-                        "导入本机 2.13.4 配置",
-                        move |s| {
-                            let suite = config::legacy_import::import_suite(&path)?;
-                            let mut cfg = s.draft.clone();
-                            let summary = setup::import_settings(&mut cfg, suite)?;
-                            s.review_changes(cfg)?;
-                            s.toast(summary);
-                            Ok(())
-                        },
-                    ))
-                })
-                .child(div().flex_1())
-                .child(button(cx, "open", "打开配置文件", |s| {
-                    crate::actions::launcher::shell(&s.path.to_string_lossy(), "", "", false)
-                }))
-                .child(button(cx, "reload", "重新加载", |s| {
-                    s.submit(Job::Reload);
-                    Ok(())
-                }))
-                .child(button(cx, "defaults", "恢复默认", |s| {
-                    s.reset = true;
-                    Ok(())
-                }))
-                .child(button(
-                    cx,
-                    "json",
-                    if self.json {
-                        "收起 JSON"
-                    } else {
-                        "预览 JSON"
-                    },
-                    |s| {
-                        s.json = !s.json;
-                        Ok(())
-                    },
-                )),
-        );
         if let Some(issue) = &self.legacy_error {
             body = body.child(note(issue.clone(), cx).text_color(cx.theme().danger));
-        }
-        if self.reset {
-            body = body.child(
-                card(cx).child("将当前配置替换为默认配置？").child(
-                    row()
-                        .child(
-                            button(cx, "reset-yes", "确认恢复默认", |s| {
-                                s.review_changes(Config::default())?;
-                                Ok(())
-                            })
-                            .primary(),
-                        )
-                        .child(button(cx, "reset-no", "取消", |s| {
-                            s.reset = false;
-                            Ok(())
-                        })),
-                ),
-            )
-        }
-        if self.json {
-            body = body.child(note(self.path.display().to_string(), cx));
-            match serde_json::to_string_pretty(&self.draft) {
-                Ok(json) => {
-                    body = body.child(
-                        div()
-                            .id("source")
-                            .p_3()
-                            .rounded(cx.theme().radius)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().sidebar)
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(12.))
-                            .max_h(px(310.))
-                            .overflow_y_scroll()
-                            .child(json),
-                    )
-                }
-                Err(e) => body = body.child(e.to_string()),
-            }
         }
         let mut history = settings_group(cx);
         if let Some(error) = &self.backup_error {
@@ -835,6 +713,96 @@ impl Settings {
             }
         }
         body = body.child(section("自动备份", history));
+        let mut advanced =
+            settings_group(cx).child(settings_row(cx).child("高级").child(link_btn(
+                cx,
+                "config-advanced",
+                if self.config_advanced {
+                    "收起"
+                } else {
+                    "展开"
+                },
+                |settings| {
+                    settings.config_advanced = !settings.config_advanced;
+                    settings.json = false;
+                    settings.json_cache = None;
+                    Ok(())
+                },
+            )));
+        if self.config_advanced {
+            advanced = advanced.child(
+                settings_row(cx)
+                    .border_t_1()
+                    .flex_wrap()
+                    .child(note(short_path(&self.path, 40), cx).flex_1())
+                    .child(button(cx, "open", "打开配置文件", |s| {
+                        crate::actions::launcher::shell(&s.path.to_string_lossy(), "", "", false)
+                    }))
+                    .child(button(cx, "reload", "重新加载", |s| {
+                        s.submit(Job::Reload);
+                        Ok(())
+                    }))
+                    .child(button(
+                        cx,
+                        "json",
+                        if self.json {
+                            "收起 JSON"
+                        } else {
+                            "预览草稿 JSON"
+                        },
+                        |s| {
+                            s.json = !s.json;
+                            s.json_cache = None;
+                            Ok(())
+                        },
+                    )),
+            );
+            if self.json {
+                let json = self.json_cache.get_or_insert_with(|| {
+                    serde_json::to_string_pretty(&self.draft)
+                        .unwrap_or_else(|error| format!("草稿预览失败：{error}"))
+                        .into()
+                });
+                advanced = advanced.child(
+                    div()
+                        .id("source")
+                        .p_3()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().sidebar)
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(px(12.))
+                        .max_h(px(310.))
+                        .overflow_y_scroll()
+                        .child(json.clone()),
+                );
+            }
+        }
+        body = body.child(advanced);
+        let reset = if self.reset {
+            settings_row(cx)
+                .flex_wrap()
+                .child("将当前配置替换为默认配置？")
+                .child(div().flex_1())
+                .child(button(cx, "reset-no", "取消", |s| {
+                    s.reset = false;
+                    Ok(())
+                }))
+                .child(
+                    button(cx, "reset-yes", "确认恢复默认", |s| {
+                        s.review_changes(Config::default())
+                    })
+                    .primary(),
+                )
+        } else {
+            settings_row(cx)
+                .child("重置配置")
+                .child(button(cx, "defaults", "恢复默认", |s| {
+                    s.reset = true;
+                    Ok(())
+                }))
+        };
+        body = body.child(settings_group(cx).child(reset));
         if self.draft != self.saved {
             body = body.child(self.draft_diff(cx));
         }

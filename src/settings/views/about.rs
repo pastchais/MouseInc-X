@@ -19,6 +19,19 @@ fn publication_date(timestamp: &str) -> Option<String> {
     Some(format!("{year} 年 {month} 月 {day} 日"))
 }
 
+fn last_checked(checked: u64, now: u64) -> Option<String> {
+    if checked == 0 || checked > now {
+        return None;
+    }
+    let elapsed = now - checked;
+    Some(match elapsed {
+        0..60 => "刚刚检查".into(),
+        60..3600 => format!("{} 分钟前检查", elapsed / 60),
+        3600..86400 => format!("{} 小时前检查", elapsed / 3600),
+        _ => format!("{} 天前检查", elapsed / 86400),
+    })
+}
+
 fn release_highlights(notes: &str) -> Vec<String> {
     let mut highlights = Vec::new();
     for line in notes.lines().map(str::trim) {
@@ -93,21 +106,25 @@ impl Settings {
         } else {
             if state.options.offline {
                 actions = actions.child(note("离线模式", cx));
-            } else if !state.working
-                && state.update_error().is_none()
-                && matches!(comparison, Ok(Some(false)))
-            {
-                actions = actions.child(
-                    row()
-                        .gap_1()
-                        .text_color(rgb(palette.ok))
-                        .child(
-                            Icon::empty()
-                                .data(icon!("M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M8 12l3 3 5-6"))
-                                .size(px(17.)),
-                        )
-                        .child("已是最新版本"),
-                );
+            } else if !state.working && state.update_error().is_none() {
+                if matches!(comparison, Ok(Some(false))) {
+                    actions = actions.child(
+                        row()
+                            .gap_1()
+                            .text_color(rgb(palette.ok))
+                            .child(
+                                Icon::empty()
+                                    .data(icon!(
+                                        "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M8 12l3 3 5-6"
+                                    ))
+                                    .size(px(17.)),
+                            )
+                            .child("已是最新版本"),
+                    );
+                }
+                if let Some(age) = last_checked(state.check.time, crate::diagnostics::now()) {
+                    actions = actions.child(note(age, cx));
+                }
             }
             actions = actions.child(self.update_task(false, cx));
         }
@@ -207,10 +224,59 @@ impl Settings {
             )
     }
 
+    fn startup_row(&self, cx: &Context<Self>) -> Div {
+        use startup::Status;
+        let status = &self.maintenance.startup;
+        let mut line = settings_row(cx)
+            .flex_wrap()
+            .child(
+                Icon::empty()
+                    .data(icon!("M12 3v9M6 6a9 9 0 1 0 12 0"))
+                    .size(px(18.))
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(div().flex_1().child("开机自启"))
+            .child(external_link(
+                cx,
+                "windows-startup",
+                "系统启动项",
+                "ms-settings:startupapps",
+            ));
+        if let Status::Failed(error) = status {
+            line = line
+                .child(note(error.clone(), cx).text_color(cx.theme().danger))
+                .child(button(cx, "startup-retry", "重新检测", |settings| {
+                    settings.maintenance.startup = startup::inspect(&settings.path);
+                    Ok(())
+                }));
+        } else {
+            if let Status::Different(_) = status {
+                line = line
+                    .child(note("启动目标已变化", cx).text_color(cx.theme().warning))
+                    .child(button(
+                        cx,
+                        "startup-rebind",
+                        "改用当前程序",
+                        |settings| settings.change_startup(true),
+                    ));
+            }
+            line = line.child(
+                Switch::new("startup-switch")
+                    .accessibility_label("开机自启")
+                    .checked(*status != Status::Off)
+                    .on_change(cx.listener(|settings, enabled, _, cx| {
+                        settings.run_control(|settings| settings.change_startup(*enabled), cx);
+                    })),
+            );
+        }
+        self.anchor_setting(search::Setting::Startup, line, cx)
+    }
+
     fn maintenance_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         use MaintenanceSection::{Diagnostics, Rollback, Updates};
-        let mut list = settings_group(cx).overflow_hidden();
-        let mut first = true;
+        let mut list = settings_group(cx)
+            .overflow_hidden()
+            .child(self.startup_row(cx));
         for (entry, label, icon) in [
             (
                 Updates,
@@ -236,7 +302,7 @@ impl Settings {
             let hover = cx.theme().accent;
             let muted = cx.theme().muted_foreground;
             let trigger = settings_row(cx)
-                .when(!first, |line| line.border_t_1())
+                .border_t_1()
                 .id(label)
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
@@ -264,7 +330,6 @@ impl Settings {
                     cx.notify();
                 }));
             list = list.child(trigger);
-            first = false;
             if expanded {
                 let panel = match entry {
                     Updates => self.update_options(window, cx),
@@ -373,6 +438,26 @@ mod tests {
             ["音量提示音", "全屏暂停"]
         );
         assert!(release_highlights("  ").is_empty());
+    }
+
+    #[test]
+    fn last_check_label_skips_missing_or_future_values() {
+        let now = 1_800_000_000;
+        assert_eq!(super::last_checked(0, now), None);
+        assert_eq!(super::last_checked(now + 1, now), None);
+        assert_eq!(super::last_checked(now, now).as_deref(), Some("刚刚检查"));
+        assert_eq!(
+            super::last_checked(now - 60, now).as_deref(),
+            Some("1 分钟前检查")
+        );
+        assert_eq!(
+            super::last_checked(now - 3600, now).as_deref(),
+            Some("1 小时前检查")
+        );
+        assert_eq!(
+            super::last_checked(now - 86400, now).as_deref(),
+            Some("1 天前检查")
+        );
     }
 
     #[test]

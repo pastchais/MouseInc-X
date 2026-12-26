@@ -1,3 +1,5 @@
+param([switch]$Portable)
+
 $ErrorActionPreference = 'Stop'
 $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
@@ -11,18 +13,26 @@ $notes = Get-Content -LiteralPath "docs/releases/$tag.md" -Raw
 if ([string]::IsNullOrWhiteSpace($notes)) { throw "Missing notes for $tag" }
 $binary = Get-Item -LiteralPath (Join-Path $metadata.target_directory 'release/MouseInc-X.exe')
 if ($binary.Length -le 0 -or $binary.Length -gt 256MB) { throw 'Unexpected executable size' }
+if ($binary.VersionInfo.ProductName -cne 'MouseInc-X' -or
+    "v$($binary.VersionInfo.ProductVersion)" -cne $tag -or "v$($binary.VersionInfo.FileVersion)" -cne $tag) {
+    throw "Executable version does not match $tag. Rebuild with cargo build --locked --release."
+}
 
 $name = "MouseInc-X-$tag-windows-x86_64.exe"
-New-Item -ItemType Directory -Path dist -Force | Out-Null
-Copy-Item -LiteralPath $binary.FullName -Destination "dist/$name"
-$hash = (Get-FileHash -LiteralPath "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
-"$hash  $name" | Set-Content "dist/$name.sha256" -Encoding utf8NoBOM
-"$($notes.Trim())`n`nSHA-256 ``$hash``" | Set-Content dist/release-notes.md -Encoding utf8NoBOM
+$out = 'dist'
+if ($Portable) {
+    if (Test-Path -LiteralPath "dist/$tag") { throw "Refusing to overwrite an existing release: dist/$tag" }
+    $out = "dist/.stage-$tag-$([guid]::NewGuid().ToString('N'))"
+}
+New-Item -ItemType Directory -Path $out -Force | Out-Null
+Copy-Item -LiteralPath $binary.FullName -Destination "$out/$name"
+$hash = (Get-FileHash -LiteralPath "$out/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+"$hash  $name`n" | Set-Content "$out/$name.sha256" -Encoding utf8NoBOM -NoNewline
 
 $repo = if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'pastchais/MouseInc-X' }
 $baseUrl = "https://github.com/$repo/releases/download/$tag"
 $shaName = "$name.sha256"
-$shaHash = (Get-FileHash -LiteralPath "dist/$shaName" -Algorithm SHA256).Hash.ToLowerInvariant()
+$shaHash = (Get-FileHash -LiteralPath "$out/$shaName" -Algorithm SHA256).Hash.ToLowerInvariant()
 $manifest = [ordered]@{
     tag_name = $tag
     published_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -32,16 +42,33 @@ $manifest = [ordered]@{
     assets = @(
         [ordered]@{
             name = $name
-            size = (Get-Item -LiteralPath "dist/$name").Length
+            size = (Get-Item -LiteralPath "$out/$name").Length
             sha256 = $hash
             browser_download_url = "$baseUrl/$name"
         },
         [ordered]@{
             name = $shaName
-            size = (Get-Item -LiteralPath "dist/$shaName").Length
+            size = (Get-Item -LiteralPath "$out/$shaName").Length
             sha256 = $shaHash
             browser_download_url = "$baseUrl/$shaName"
         }
     )
 }
-$manifest | ConvertTo-Json -Depth 5 | Set-Content dist/latest-manifest.json -Encoding utf8NoBOM
+$manifest | ConvertTo-Json -Depth 5 | Set-Content "$out/latest-manifest.json" -Encoding utf8NoBOM
+
+if ($Portable) {
+    $zip = & "$PSScriptRoot/portable.ps1" -Binary (Get-Item -LiteralPath "$out/$name") -Tag $tag
+    @(
+        "[下载 Windows x64 便携版]($baseUrl/$($zip.Name))"
+        ""
+        $notes.Trim()
+        ""
+        "- ZIP SHA-256 ``$($zip.Hash)``"
+        "- EXE SHA-256 ``$hash``"
+    ) | Set-Content "$out/release-notes.md" -Encoding utf8NoBOM
+    Rename-Item -LiteralPath $out -NewName $tag
+    if ($env:GITHUB_OUTPUT) { "asset_dir=dist/$tag" >> $env:GITHUB_OUTPUT }
+    Write-Host "Portable release: dist/$tag"
+} else {
+    "$($notes.Trim())`n`nSHA-256 ``$hash``" | Set-Content "$out/release-notes.md" -Encoding utf8NoBOM
+}

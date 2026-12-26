@@ -392,8 +392,18 @@ impl ItemList {
         stage: &'stage Stage,
         row: Option<u64>,
     ) -> Vec<&'stage StagedItem> {
+        self.transfer(stage, row).0
+    }
+
+    pub fn transfer<'stage>(
+        &self,
+        stage: &'stage Stage,
+        row: Option<u64>,
+    ) -> (Vec<&'stage StagedItem>, Option<u64>) {
+        let mut missing = None;
         let single = row.filter(|id| !self.selected.contains(id));
-        self.visible
+        let items = self
+            .visible
             .iter()
             .copied()
             .filter(|id| match single {
@@ -401,8 +411,14 @@ impl ItemList {
                 None => self.selected.is_empty() || self.selected.contains(id),
             })
             .filter_map(|id| stage.get(id))
-            .filter(|item| !item.missing)
-            .collect()
+            .filter(|item| {
+                if item.missing {
+                    missing.get_or_insert(item.id);
+                }
+                !item.missing
+            })
+            .collect();
+        (items, missing)
     }
 }
 
@@ -481,6 +497,14 @@ mod tests {
         assert!(stage.apply_missing(&[(ids[0], true)]));
         assert!(list.targets(&stage, None).is_empty());
         assert!(list.targets(&stage, Some(ids[0])).is_empty());
+        assert_eq!(list.transfer(&stage, None).1, Some(ids[0]));
+        assert_eq!(list.transfer(&stage, Some(ids[1])).1, None);
+        list.select(ids[1], true, false);
+        let (live, missing) = list.transfer(&stage, None);
+        assert_eq!(missing, Some(ids[0]));
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].id, ids[1]);
+        list.select(ids[1], true, false);
         assert_eq!(list.targets(&stage, Some(ids[1]))[0].id, ids[1]);
         assert!(stage.apply_missing(&[(ids[0], false)]));
         assert_eq!(list.targets(&stage, None)[0].id, ids[0]);

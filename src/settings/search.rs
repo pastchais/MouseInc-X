@@ -2,6 +2,14 @@ use crate::{
     config::{Config, Page, RadialItem, ThemeAppearance, ThemePreset},
     modules::ModuleId,
 };
+pub(crate) fn process_key(name: &str) -> Option<String> {
+    let name = name.trim().to_lowercase();
+    (name.len() > 4
+        && name.ends_with(".exe")
+        && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']))
+    .then_some(name)
+}
+
 pub const PAGES: [&str; 15] = [
     "模块总览",
     ModuleId::RadialMenu.label(),
@@ -202,6 +210,11 @@ pub struct Position {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
+    PathCheck,
+    WindowLayouts,
+    RecordingPrivacy,
+    Sharing,
+    Startup,
     Volume,
     PetInstall,
     PetModels,
@@ -235,6 +248,8 @@ pub enum Target {
     PointerAdvanced,
     NewProfile,
     App(String),
+    AppTrial(String),
+    InheritedGesture { app: String, rule: usize },
     Gesture { scope: usize, rule: Option<usize> },
     Template(Option<usize>),
     GestureTriggers,
@@ -250,7 +265,9 @@ impl Target {
     pub fn view(&self) -> usize {
         match self {
             Self::Page(view) => *view,
-            Self::Setting(Setting::Volume) => 5,
+            Self::Setting(Setting::PathCheck | Setting::RecordingPrivacy | Setting::Sharing) => 6,
+            Self::Setting(Setting::Startup) => ABOUT,
+            Self::Setting(Setting::Volume | Setting::WindowLayouts) => 5,
             Self::Setting(Setting::PetInstall) => 9,
             Self::Setting(_) => BONGOCAT,
             Self::Command(Command::ToggleModule(id)) => module_target(*id).view(),
@@ -261,7 +278,9 @@ impl Target {
             Self::Radial(_) | Self::RadialOptions | Self::NewProfile => 1,
             Self::PointerAdvanced => 2,
             Self::App(_) => 3,
-            Self::Gesture { .. }
+            Self::AppTrial(_)
+            | Self::InheritedGesture { .. }
+            | Self::Gesture { .. }
             | Self::Template(_)
             | Self::GestureTriggers
             | Self::GestureAdvanced => 4,
@@ -323,6 +342,8 @@ fn module_pinyin(id: ModuleId) -> &'static str {
 pub struct Index {
     pub entries: Vec<Hit>,
     shortcuts: usize,
+    applications: std::ops::Range<usize>,
+    fixed: usize,
 }
 
 impl Index {
@@ -392,7 +413,7 @@ impl Index {
                         "应用方案 复制 共享 自动场景 应用规则诊断 生效来源 yingyong guize yy gz yingyong"
                     }
                     6 => {
-                        "外观与配置 保存前检查 冲突 场景 工作 游戏 录屏 模块导入导出 分享 强调色 waiguan peizhi wgpz waiguan zhuti wgzt zhuti luping lp"
+                        "外观与配置 保存前检查 冲突 场景 工作 游戏 录屏隐私保护 模块导入导出 分享 强调色 waiguan peizhi wgpz waiguan zhuti wgzt zhuti luping lp"
                     }
                     BONGOCAT => {
                         "桌宠 Live2D 模型 键鼠 键盘 手柄 大小 位置 不透明度 帧率 置顶 窗口置顶 鼠标穿透 跟随指针 镜像 空闲隐藏 全屏时隐藏桌宠 zhuochong zc zhuo chong zhiding zd"
@@ -415,6 +436,11 @@ impl Index {
             }
         }
         index.shortcuts = index.entries.len();
+        index.add(
+            "开机自启",
+            Setting(Field::Startup),
+            "开机启动 登录时启动 自动启动 自启动 系统启动项 Windows startup autostart kaiji ziqi kjzq",
+        );
         if cfg.installed(ModuleId::WheelEdge) {
             index.add("音量反馈", Setting(Field::Volume),
                 "试听 音量调节提示音 音量提示音 音效 每格音量 步长 显示方式 系统原生 紧凑浮层 变化提示音 泡泡 清脆 系统默认 自定义提示音 WAV 静音时播放提示音 解除静音时提示 冷启动前导 声音 首声 yinliang fankui yl ylfk");
@@ -492,7 +518,29 @@ impl Index {
             Page(6),
             "更改位置 自定义目录 便携目录 默认目录 清理缓存 恢复默认位置 打开目录 shuju cunchu sjcc",
         );
-        index.add("JSON 预览", Json, "预览 JSON json yulan");
+        if cfg.installed(ModuleId::WindowEnhance) {
+            index.add(
+                "窗口布局快照",
+                Setting(Field::WindowLayouts),
+                "保存布局 恢复布局 多屏 窗口位置 kuai zhao",
+            );
+        }
+        index.add(
+            "配置体检",
+            Setting(Field::PathCheck),
+            "检查路径 失效 程序路径 重定位 修复 tijian",
+        );
+        index.add(
+            "录屏隐私保护",
+            Setting(Field::RecordingPrivacy),
+            "保护名单 允许的快捷键 隐私模式",
+        );
+        index.add(
+            "分享功能包",
+            Setting(Field::Sharing),
+            "逐项合并 导出 分享包 导入",
+        );
+        index.add("JSON 预览", Json, "预览 JSON json yulan 高级配置 草稿");
         index.add("可用扩展", AvailableExtensions, "安装扩展 kuozhan kz");
         index.add(
             "自定义扩展",
@@ -594,6 +642,15 @@ impl Index {
             for (i, group) in cfg.gesture.app_groups.iter().enumerate() {
                 let scope = i + 1;
                 let apps = group.match_apps.join(" ");
+                let scope_label = match group.match_apps.as_slice() {
+                    [] => group.name.clone(),
+                    [only] => format!("{} · {only}", group.name),
+                    [first, ..] => format!(
+                        "{} · {first} 等 {} 个应用",
+                        group.name,
+                        group.match_apps.len()
+                    ),
+                };
                 index.add(
                     format!("{} · 应用组", group.name),
                     Gesture { scope, rule: None },
@@ -601,7 +658,7 @@ impl Index {
                 );
                 for (j, rule) in group.rules.iter().enumerate() {
                     index.add(
-                        format!("{} · {} · {}", rule.name, rule.sign, group.name),
+                        format!("{} · {} · {scope_label}", rule.name, rule.sign),
                         Gesture {
                             scope,
                             rule: Some(j),
@@ -610,6 +667,30 @@ impl Index {
                     );
                 }
             }
+            let mut indexed = std::collections::HashSet::new();
+            let first_app = index.entries.len();
+            for app in cfg
+                .app_profiles
+                .keys()
+                .chain(&cfg.gesture.excluded_apps)
+                .chain(
+                    cfg.gesture
+                        .app_groups
+                        .iter()
+                        .flat_map(|group| &group.match_apps),
+                )
+            {
+                if let Some(key) = process_key(app)
+                    && indexed.insert(key.clone())
+                {
+                    index.add(
+                        format!("{app} · 手势试画"),
+                        AppTrial(key),
+                        "按应用 失效 排除 诊断 修复 滑动 shoushi",
+                    );
+                }
+            }
+            index.applications = first_app..index.entries.len();
         }
         for navigation in MODULE_NAVIGATION {
             let ModuleRoute::Enhancement(tab) = navigation.route else {
@@ -779,15 +860,89 @@ impl Index {
                 ),
             );
         }
+        index.fixed = index.entries.len();
         index
     }
 
-    pub fn matches(&self, query: &str) -> Vec<usize> {
+    pub(crate) fn matched_app(&self, query: &str) -> Option<String> {
+        let query = query.to_lowercase();
+        let words: Vec<_> = query.split_whitespace().collect();
+        let mut exact = words.iter().filter_map(|word| process_key(word));
+        if let Some(app) = exact.next() {
+            return exact.next().is_none().then_some(app);
+        }
+        let mut apps = self.entries[self.applications.clone()]
+            .iter()
+            .filter_map(|hit| {
+                let Target::AppTrial(app) = &hit.target else {
+                    return None;
+                };
+                let stem = app.strip_suffix(".exe").unwrap_or(app);
+                words.iter().any(|word| stem.contains(word)).then_some(app)
+            });
+        let app = apps.next()?;
+        apps.next().is_none().then(|| app.clone())
+    }
+
+    fn inherited_gestures(&mut self, cfg: &Config, query: &str, words: &[&str]) {
+        if words.len() < 2 || !cfg.installed(ModuleId::MouseGesture) || words.contains(&"试画") {
+            return;
+        }
+        let Some(app) = self.matched_app(query) else {
+            return;
+        };
+        let terms: Vec<_> = words
+            .iter()
+            .copied()
+            .filter(|word| !app.contains(word) && !matches!(*word, "手势" | "鼠标手势"))
+            .collect();
+        if terms.is_empty() {
+            return;
+        }
+        let mut actions = cfg
+            .gesture
+            .global_rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| {
+                if !rule.valid {
+                    return false;
+                }
+                let name = rule.name.to_lowercase();
+                let sign = rule.sign.to_lowercase();
+                terms
+                    .iter()
+                    .all(|term| name.contains(term) || sign.contains(term))
+            })
+            .peekable();
+        if actions.peek().is_none() {
+            return;
+        }
+        let configured = crate::gesture::resolver::configured(cfg, &app);
+        for (index, rule) in actions {
+            if crate::gesture::resolver::get_rule(&configured, &rule.sign)
+                .is_some_and(|binding| binding.scope == 0 && binding.index == index)
+            {
+                self.add(
+                    format!("{app} · {} · {} · 继承全局", rule.name, rule.sign),
+                    Target::InheritedGesture {
+                        app: app.clone(),
+                        rule: index,
+                    },
+                    "",
+                );
+            }
+        }
+    }
+
+    pub fn matches(&mut self, cfg: &Config, query: &str) -> Vec<usize> {
+        self.entries.truncate(self.fixed);
         let query = query.trim().to_lowercase();
         if query.is_empty() {
             return (0..self.shortcuts).collect();
         }
         let words: Vec<_> = query.split_whitespace().collect();
+        self.inherited_gestures(cfg, &query, &words);
         let mut starts = Vec::new();
         let mut controls = Vec::new();
         let mut rest = Vec::new();
@@ -810,13 +965,37 @@ impl Index {
 
 #[cfg(test)]
 fn search(cfg: &Config, query: &str) -> Vec<Hit> {
-    let index = Index::new(cfg);
+    let mut index = Index::new(cfg);
     index
-        .matches(query)
+        .matches(cfg, query)
         .into_iter()
         .map(|i| index.entries[i].clone())
         .collect()
 }
+#[test]
+fn large_rules_search_keeps_one_trial_per_app() {
+    let cfg = Config {
+        app_profiles: (0..1000)
+            .map(|index| (format!("app-{index:04}.exe"), Default::default()))
+            .collect(),
+        ..Default::default()
+    };
+    let start = std::time::Instant::now();
+    let mut index = Index::new(&cfg);
+    let build = start.elapsed();
+    let start = std::time::Instant::now();
+    for item in 0..30 {
+        let process = format!("app-{item:04}.exe");
+        let matches = index.matches(&cfg, &format!("{process} 试画"));
+        assert_eq!(matches.len(), 1);
+        assert_eq!(index.entries[matches[0]].target, Target::AppTrial(process));
+    }
+    eprintln!(
+        "search: 1000 apps build {build:?}, 30 queries {:?}",
+        start.elapsed()
+    );
+}
+
 #[test]
 fn grouped_pages_keep_their_ids_and_search_targets() {
     let mut cfg = Config::default();
@@ -859,6 +1038,67 @@ fn grouped_pages_keep_their_ids_and_search_targets() {
     for obsolete in ["Keycast", "像素猫", "翻译"] {
         assert!(search(&cfg, obsolete).is_empty());
     }
+}
+
+#[test]
+fn search_uses_unambiguous_app_and_can_target_a_new_executable() {
+    let mut cfg = Config::default();
+    cfg.gesture.excluded_apps = vec!["editor.exe".into(), "editor-pro.exe".into()];
+    let index = Index::new(&cfg);
+    assert_eq!(index.matched_app("editor 后退"), None);
+    assert_eq!(
+        index.matched_app("EDITOR.EXE 后退").as_deref(),
+        Some("editor.exe")
+    );
+    assert!(matches!(&search(&cfg, "edge.exe 后退")[0].target,
+        Target::InheritedGesture { app, .. } if app == "edge.exe"));
+}
+
+#[test]
+fn application_trials_include_excluded_and_group_only_processes() -> anyhow::Result<()> {
+    let mut cfg = Config::default();
+    cfg.gesture.excluded_apps = vec!["blocked.exe".into(), "BLOCKED.exe".into()];
+    cfg.gesture.app_groups.push(crate::config::GestureAppGroup {
+        name: "编辑".into(),
+        match_apps: vec!["note.exe".into()],
+        ignore_global: false,
+        rules: vec![crate::config::GestureRule {
+            name: "后退".into(),
+            sign: "LEFT".into(),
+            valid: true,
+            actions: vec![],
+        }],
+    });
+    let hits = search(&cfg, "BLOCKED 后退");
+    assert_eq!(hits.len(), 1);
+    assert!(
+        matches!(&hits[0].target, Target::InheritedGesture { app, rule } if app == "blocked.exe" && cfg.gesture.global_rules[*rule].name == "后退")
+    );
+    let mut index = Index::new(&cfg);
+    let fixed = index.entries.len();
+    assert_eq!(index.matches(&cfg, "blocked 后退").len(), 1);
+    assert_eq!(index.entries.len(), fixed + 1);
+    assert_eq!(index.matches(&cfg, "blocked 试画").len(), 1);
+    assert_eq!(index.entries.len(), fixed);
+    assert!(
+        search(&cfg, "手势 后退")
+            .iter()
+            .all(|hit| !matches!(hit.target, Target::AppTrial(_)))
+    );
+    let action = &search(&cfg, "note.exe 后退")[0];
+    assert!(action.title.contains("note.exe"));
+    assert!(
+        matches!(action.target, Target::Gesture { scope, rule: Some(0) } if scope == cfg.gesture.app_groups.len())
+    );
+    assert_eq!(
+        search(&cfg, "note 试画")[0].target,
+        Target::AppTrial("note.exe".into())
+    );
+    cfg.gesture.app_groups.last_mut().unwrap().ignore_global = true;
+    assert!(search(&cfg, "note.exe 前进").is_empty());
+    cfg.set_installed(ModuleId::MouseGesture, false)?;
+    assert!(search(&cfg, "blocked 后退").is_empty());
+    Ok(())
 }
 
 #[test]
@@ -1024,6 +1264,9 @@ fn settings_search_targets_the_matching_group() {
     let mut cfg = Config::default();
     cfg.set_installed(ModuleId::BongoCat, true).unwrap();
     for (query, expected) in [
+        ("开机自启", Setting::Startup),
+        ("登录时启动", Setting::Startup),
+        ("kjzq", Setting::Startup),
         ("音量反馈", Setting::Volume),
         ("试听", Setting::Volume),
         ("泡泡", Setting::Volume),

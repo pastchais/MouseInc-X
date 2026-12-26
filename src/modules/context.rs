@@ -75,7 +75,49 @@ pub fn cursor_pos() -> Result<POINT> {
     Ok(p)
 }
 
-fn query_process_path_by_pid(pid: u32) -> Result<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct ProcessStamp {
+    pub pid: u32,
+    created: u64,
+}
+
+impl ProcessStamp {
+    pub fn read(pid: u32) -> Result<Self> {
+        anyhow::ensure!(pid != 0, "无效进程 ID");
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe {
+            let handle = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )?;
+            let result = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+            let running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+            let _ = CloseHandle(handle);
+            result?;
+            anyhow::ensure!(running, "目标程序已退出");
+        }
+        Ok(Self {
+            pid,
+            created: (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime),
+        })
+    }
+
+    pub fn current(self) -> bool {
+        Self::read(self.pid).is_ok_and(|live| live == self)
+    }
+}
+
+pub(crate) fn window_pid(window: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    pid
+}
+
+pub(crate) fn query_process_path_by_pid(pid: u32) -> Result<String> {
     anyhow::ensure!(pid != 0, "无效进程 ID");
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;

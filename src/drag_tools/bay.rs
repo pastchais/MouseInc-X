@@ -575,9 +575,11 @@ fn dragged_ids_to_remove_with_mask(
     ids.iter()
         .copied()
         .filter(|id| {
-            stage
-                .get(*id)
-                .is_some_and(|item| delivered_mask & item.kind.category().content_mask() != 0)
+            stage.get(*id).is_some_and(|item| {
+                !item.missing
+                    && !item.locked
+                    && delivered_mask & item.kind.category().content_mask() != 0
+            })
         })
         .collect()
 }
@@ -1685,12 +1687,32 @@ impl Bay {
         Ok(())
     }
 
+    pub fn drag_targets<'stage>(
+        &self,
+        stage: &'stage Stage,
+        row: Option<u64>,
+    ) -> (Vec<&'stage StagedItem>, Option<u64>) {
+        self.list.transfer(stage, row)
+    }
+
+    pub fn reveal_missing(&mut self, stage: &Stage, id: u64) {
+        let Some(index) = self.list.visible.iter().position(|&item| item == id) else {
+            return;
+        };
+        if index < self.scroll || index >= self.scroll + MAX_ROWS {
+            self.scroll = index.min(self.max_scroll());
+        }
+        self.set_drop_feedback("源文件失效 · 右键重新检测".into());
+        self.request_missing_check(stage);
+    }
+
     pub fn finish_drag_out(
         &mut self,
         stage: &mut Stage,
         effect: DROPEFFECT,
         ids: &[u64],
         delivered_mask: u8,
+        missing: Option<u64>,
         cfg: &Config,
     ) -> Result<()> {
         self.dragging_out = false;
@@ -1704,6 +1726,9 @@ impl Bay {
         );
         if !remove_ids.is_empty() {
             self.remove_items(stage, &remove_ids);
+        }
+        if let Some(id) = missing {
+            self.reveal_missing(stage, id);
         }
         self.request_missing_check(stage);
         let floating = matches!(self.mode, Mode::Floating { .. });
@@ -3044,6 +3069,29 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn missing_and_locked_files_survive_successful_transfers() {
+        let mut stage = Stage::new();
+        let ids = stage
+            .push_many_unchecked(["gone", "locked", "ok"].map(|file| ItemKind::File(file.into())))
+            .added;
+        stage.apply_missing(&[(ids[0], true)]);
+        stage.toggle_lock(ids[1]);
+        for effect in [DROPEFFECT_COPY, DROPEFFECT_MOVE] {
+            assert_eq!(
+                dragged_ids_to_remove_with_mask(
+                    &stage,
+                    &ids,
+                    effect,
+                    false,
+                    true,
+                    Filter::Files.content_mask()
+                ),
+                [ids[2]]
+            );
+        }
     }
 
     #[test]

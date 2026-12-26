@@ -127,14 +127,37 @@ fn restore(hwnd: HWND, mut previous: WINDOWPLACEMENT) -> Result<()> {
     Ok(())
 }
 
-fn move_to(hwnd: HWND, dest: RECT, maximized: bool) -> Result<()> {
+#[cfg(feature = "settings-ui")]
+pub(crate) fn window_frame_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    let dwm = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    if dwm.is_err() || rect.right <= rect.left || rect.bottom <= rect.top {
+        rect = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rect).ok()? };
+    }
+    (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+}
+
+fn normalize_window(hwnd: HWND) -> Result<()> {
     unsafe {
-        if maximized {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            ensure!(!IsZoomed(hwnd).as_bool(), "窗口无法退出最大化");
-        }
-        let insets = FrameInsets::for_window(hwnd);
-        let outer = insets.expand(dest);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        ensure!(
+            !IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool(),
+            "窗口无法还原"
+        );
+    }
+    Ok(())
+}
+
+fn position_outer(hwnd: HWND, outer: RECT) -> Result<RECT> {
+    unsafe {
         SetWindowPos(
             hwnd,
             None,
@@ -146,20 +169,47 @@ fn move_to(hwnd: HWND, dest: RECT, maximized: bool) -> Result<()> {
         )?;
         let mut actual = RECT::default();
         GetWindowRect(hwnd, &mut actual)?;
-        let mut visible = actual;
-        let _ = DwmGetWindowAttribute(
+        Ok(actual)
+    }
+}
+
+#[cfg(feature = "settings-ui")]
+pub(super) fn restore_outer(hwnd: HWND, outer: RECT) -> Result<()> {
+    if unsafe { IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
+        normalize_window(hwnd)?;
+    }
+    let actual = position_outer(hwnd, outer)?;
+    ensure!(
+        rect_within_tolerance(actual, outer, DWM_TOLERANCE_PX),
+        "目标应用限制了窗口位置或尺寸"
+    );
+    Ok(())
+}
+
+fn move_to(hwnd: HWND, dest: RECT, maximized: bool) -> Result<()> {
+    if maximized {
+        normalize_window(hwnd)?;
+    }
+    let outer = FrameInsets::for_window(hwnd).expand(dest);
+    let actual = position_outer(hwnd, outer)?;
+    if rect_within_tolerance(actual, outer, DWM_TOLERANCE_PX)
+        || rect_within_tolerance(actual, dest, DWM_TOLERANCE_PX)
+    {
+        return Ok(());
+    }
+    let mut visible = actual;
+    unsafe {
+        DwmGetWindowAttribute(
             hwnd,
             DWMWA_EXTENDED_FRAME_BOUNDS,
             (&raw mut visible).cast(),
             size_of::<RECT>() as u32,
-        );
-        ensure!(
-            rect_within_tolerance(visible, dest, DWM_TOLERANCE_PX)
-                || rect_within_tolerance(actual, outer, DWM_TOLERANCE_PX)
-                || rect_within_tolerance(actual, dest, DWM_TOLERANCE_PX),
-            "目标应用限制了窗口位置或尺寸"
-        );
+        )?;
     }
+    ensure!(
+        rect_within_tolerance(visible, dest, DWM_TOLERANCE_PX),
+        "目标应用限制了窗口位置或尺寸"
+    );
     Ok(())
 }
 

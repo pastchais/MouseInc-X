@@ -109,6 +109,9 @@ impl Cache {
             cursor
         };
         let key = (cursor.0 as usize, dpi);
+        if self.0.front().is_some_and(|entry| entry.0 == key) {
+            return Ok(&self.0[0].1);
+        }
         let entry = if let Some(i) = self.0.iter().position(|e| e.0 == key) {
             self.0.remove(i).unwrap()
         } else {

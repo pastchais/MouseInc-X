@@ -1,0 +1,25 @@
+#include <winver.h>
+
+1 VERSIONINFO
+FILEVERSION MX_MAJOR,MX_MINOR,MX_PATCH,0
+PRODUCTVERSION MX_MAJOR,MX_MINOR,MX_PATCH,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "MouseInc-X"
+            VALUE "FileVersion", MX_VERSION
+            VALUE "InternalName", "MouseInc-X"
+            VALUE "OriginalFilename", "MouseInc-X.exe"
+            VALUE "ProductName", "MouseInc-X"
+            VALUE "ProductVersion", MX_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

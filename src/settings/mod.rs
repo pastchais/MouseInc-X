@@ -18,6 +18,7 @@ mod radial_canvas;
 mod schemes;
 mod setup;
 mod shell;
+mod startup;
 mod state;
 mod views;
 use crate::{
@@ -265,6 +266,7 @@ pub fn run(path: PathBuf, module: Option<ModuleId>) -> Result<()> {
         }
         bail!("已有设置中心正在启动，请稍后重试")
     }
+    let foreground = views::app_rules::foreground_app();
     let cfg = config::load(&path)?;
     let name = ipc::pipe_name(&path)?;
     let failure = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -295,7 +297,7 @@ pub fn run(path: PathBuf, module: Option<ModuleId>) -> Result<()> {
                     cx.quit();
                 }
                 cx.new(|cx| {
-                    let mut settings = Settings::new(path, name, cfg, win, cx);
+                    let mut settings = Settings::new(path, name, cfg, foreground, win, cx);
                     if let Some(id) = module {
                         settings.open_module(id);
                     }

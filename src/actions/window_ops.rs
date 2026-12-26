@@ -9,6 +9,8 @@ use windows::{
 };
 
 pub(crate) mod layout;
+#[cfg(feature = "settings-ui")]
+pub(crate) mod snapshot;
 
 unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
     unsafe {

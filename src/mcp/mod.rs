@@ -521,7 +521,11 @@ fn call_tool(cfg_path: &Path, name: &str, args: &Value) -> Result<Value> {
             );
             let action: Action = serde_json::from_value(args["action"].clone())
                 .context("action JSON 格式不符合 MouseInc-X Action 结构")?;
-            cfg.radial.pages[page_idx].items[slot_idx] = RadialItem::Action { label, action };
+            cfg.radial.pages[page_idx].items[slot_idx] = RadialItem::Action {
+                label,
+                action,
+                disabled: false,
+            };
             let applied_live = persist_config(cfg_path, &base, &mut cfg)?;
             Ok(json!({ "ok": true, "applied_live": applied_live }))
         }
@@ -855,6 +859,7 @@ mod tests {
             .map(|_| RadialItem::Action {
                 label: "空槽".into(),
                 action: Action::Delay { ms: 1 },
+                disabled: false,
             })
             .collect();
         cfg.radial.pages.truncate(1);
@@ -941,7 +946,7 @@ mod tests {
             assert_eq!(updated.radial.pages[0].sectors, sectors);
             assert!(matches!(
                 &updated.radial.pages[0].items[slot],
-                RadialItem::Action { label, action: Action::Delay { ms: 10 } } if label == "目标槽位"
+                RadialItem::Action { label, action: Action::Delay { ms: 10 }, disabled: false } if label == "目标槽位"
             ));
             assert!(matches!(
                 &updated.radial.pages[0].items[0],

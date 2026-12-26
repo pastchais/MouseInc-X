@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::cell::RefCell;
 use tiny_skia::Pixmap;
 use windows::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
@@ -81,7 +81,7 @@ impl Dib {
     }
 }
 
-fn copy_rgba_to_bgra(destination: &mut [u8], source: &[u8]) {
+pub(crate) fn copy_rgba_to_bgra(destination: &mut [u8], source: &[u8]) {
     let (source_blocks, source_tail) = source.as_chunks::<16>();
     let (destination_blocks, destination_tail) = destination.as_chunks_mut::<16>();
     for (source, destination) in source_blocks.iter().zip(destination_blocks) {
@@ -125,6 +125,7 @@ impl Drop for Dib {
 struct OverlayBuffer {
     dib: Option<Dib>,
     content: SIZE,
+    direct: bool,
     grow_step: i32,
 }
 
@@ -133,6 +134,7 @@ impl OverlayBuffer {
         Self {
             dib: None,
             content: SIZE::default(),
+            direct: false,
             grow_step,
         }
     }
@@ -218,6 +220,7 @@ impl Overlay {
             let _ = ShowWindow(self.0, SW_HIDE);
         }
         let mut buffer = self.1.borrow_mut();
+        buffer.direct = false;
         if buffer
             .dib
             .as_ref()
@@ -230,8 +233,44 @@ impl Overlay {
     pub fn release_buffer(&self) {
         let mut buffer = self.1.borrow_mut();
         buffer.dib = None;
+        buffer.direct = false;
         buffer.content = SIZE::default();
     }
+    pub(crate) fn paint_bgra<T>(
+        &self,
+        size: SIZE,
+        paint: impl FnOnce(tiny_skia::PixmapMut<'_>, bool) -> Result<T>,
+    ) -> Result<T> {
+        let mut buffer = self.1.borrow_mut();
+        let resized = buffer
+            .dib
+            .as_ref()
+            .is_none_or(|dib| dib.width != size.cx || dib.height != size.cy);
+        let reset = resized || !buffer.direct;
+        buffer.direct = false;
+        buffer.content = SIZE::default();
+        if resized {
+            buffer.dib = Some(Dib::new(size.cx, size.cy)?);
+        }
+        let dib = buffer.dib.as_mut().context("缺少分层位图")?;
+        let target = tiny_skia::PixmapMut::from_bytes(dib.pixels(), size.cx as u32, size.cy as u32)
+            .context("无法映射分层位图")?;
+        let result = paint(target, reset)?;
+        buffer.content = size;
+        buffer.direct = true;
+        Ok(result)
+    }
+
+    pub(crate) fn alpha_at(&self, column: u32, row: u32) -> Option<u8> {
+        let mut buffer = self.1.borrow_mut();
+        if column >= buffer.content.cx as u32 || row >= buffer.content.cy as u32 {
+            return None;
+        }
+        let dib = buffer.dib.as_mut()?;
+        let offset = (row as usize * dib.width as usize + column as usize) * 4 + 3;
+        dib.pixels().get(offset).copied()
+    }
+
     pub fn allocated_bytes(&self) -> usize {
         self.1.borrow().dib.as_ref().map_or(0, |dib| dib.len)
     }
@@ -251,11 +290,22 @@ impl Overlay {
         let mut buffer = self.1.borrow_mut();
         let dib = buffer.ensure_capacity(size)?;
         dib.copy_pixmap(pix, width as usize, height as usize);
+        buffer.direct = false;
         buffer.content = size;
         Ok(())
     }
     /// 仅更新分层窗口位置与全局不透明度，零像素拷贝与重绘。
     pub fn present(&self, x: i32, y: i32, alpha: u8) -> Result<()> {
+        self.present_region(x, y, alpha, None)
+    }
+
+    pub(crate) fn present_region(
+        &self,
+        x: i32,
+        y: i32,
+        alpha: u8,
+        dirty: Option<RECT>,
+    ) -> Result<()> {
         let buffer = self.1.borrow();
         let Some(dib) = buffer.dib.as_ref() else {
             return Ok(());
@@ -271,17 +321,45 @@ impl Overlay {
             BlendFlags: 0,
         };
         unsafe {
-            UpdateLayeredWindow(
-                self.0,
-                None,
-                Some(&POINT { x, y }),
-                Some(&size),
-                Some(dib.dc),
-                Some(&POINT::default()),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            )?;
+            let destination = POINT { x, y };
+            let source = POINT::default();
+            if let Some(rect) = dirty {
+                ensure!(
+                    rect.left >= 0
+                        && rect.top >= 0
+                        && rect.right <= size.cx
+                        && rect.bottom <= size.cy
+                        && rect.left < rect.right
+                        && rect.top < rect.bottom,
+                    "无效分层窗口更新范围"
+                );
+                let update = UPDATELAYEREDWINDOWINFO {
+                    cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                    pptDst: &destination,
+                    psize: &size,
+                    hdcSrc: dib.dc,
+                    pptSrc: &source,
+                    pblend: &blend,
+                    dwFlags: ULW_ALPHA,
+                    prcDirty: &rect,
+                    ..Default::default()
+                };
+                UpdateLayeredWindowIndirect(self.0, &update)
+                    .ok()
+                    .context("局部更新分层窗口")?;
+            } else {
+                UpdateLayeredWindow(
+                    self.0,
+                    None,
+                    Some(&destination),
+                    Some(&size),
+                    Some(dib.dc),
+                    Some(&source),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )?;
+            }
             raise_topmost(self.0)?;
             if !IsWindowVisible(self.0).as_bool() {
                 let _ = ShowWindow(self.0, SW_SHOWNOACTIVATE);

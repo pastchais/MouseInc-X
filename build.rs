@@ -323,6 +323,17 @@ fn main() {
         return;
     }
 
+    println!("cargo:rerun-if-changed=version.rc");
+    let version = [
+        concat!("MX_VERSION=\"", env!("CARGO_PKG_VERSION"), "\""),
+        concat!("MX_MAJOR=", env!("CARGO_PKG_VERSION_MAJOR")),
+        concat!("MX_MINOR=", env!("CARGO_PKG_VERSION_MINOR")),
+        concat!("MX_PATCH=", env!("CARGO_PKG_VERSION_PATCH")),
+    ];
+    embed_resource::compile_for("version.rc", ["MouseInc-X"], version)
+        .manifest_required()
+        .expect("failed to embed Windows file version");
+
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-lib=delayimp");
         if env::var_os("CARGO_FEATURE_SETTINGS_UI").is_some() {

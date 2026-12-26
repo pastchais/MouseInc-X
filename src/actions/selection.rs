@@ -137,6 +137,18 @@ impl Drop for Clipboard {
         }
     }
 }
+
+fn restore_selection_clipboard(
+    clipboard: &Clipboard,
+    copied_sequence: u32,
+    backup: Vec<Format>,
+) -> Result<()> {
+    if sequence() == copied_sequence {
+        clipboard.restore(backup)?;
+    }
+    Ok(())
+}
+
 struct Format {
     id: u32,
     data: HANDLE,
@@ -179,9 +191,7 @@ fn selected(owner: HWND, target: HWND) -> Result<String> {
     let copied_seq = sequence();
     let clipboard = Clipboard::open(owner)?;
     let text = clipboard.text();
-    if sequence() == copied_seq && !backup.is_empty() {
-        let _ = clipboard.restore(backup);
-    }
+    restore_selection_clipboard(&clipboard, copied_seq, backup)?;
     text.context("选区没有文本")
 }
 pub fn selected_text(owner: HWND, target: HWND) -> Result<String> {
@@ -228,9 +238,7 @@ mod tests {
         config::{Action, Config},
         modules::context::InvocationContext,
     };
-    use std::{fs, path::Path, sync::Mutex, thread, time::Instant};
-
-    static CLIPBOARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+    use std::{fs, path::Path, thread, time::Instant};
 
     struct ClipboardOwner(HWND);
 
@@ -265,13 +273,13 @@ mod tests {
     }
 
     fn execute_with_clipboard(command: String, text: &str) -> Result<()> {
-        let _lock = CLIPBOARD_TEST_LOCK.lock().unwrap();
         let completion_directory = tempfile::tempdir()?;
         let completion = completion_directory.path().join("completed");
+        let _resource_lock = crate::audit_windows_tests::resource_test_lock();
+        let lock = crate::audit_windows_tests::clipboard_test_lock();
         let owner = ClipboardOwner::new()?;
         let clipboard = Clipboard::open(owner.0)?;
-        let backup = clipboard.snapshot()?;
-        clipboard.write_text(text)?;
+        let backup = clipboard.write_text(text)?;
         let written = sequence();
         drop(clipboard);
 
@@ -289,6 +297,8 @@ mod tests {
         if sequence() == written {
             clipboard.restore(backup)?;
         }
+        drop(clipboard);
+        drop(lock);
         result?;
         let deadline = Instant::now() + Duration::from_secs(2);
         while !completion.exists() && Instant::now() < deadline {
@@ -336,6 +346,38 @@ mod tests {
     }
 
     #[test]
+    fn failed_empty_selection_restores_an_initially_empty_clipboard() -> Result<()> {
+        let _resource_lock = crate::audit_windows_tests::resource_test_lock();
+        let _lock = crate::audit_windows_tests::clipboard_test_lock();
+        let owner = ClipboardOwner::new()?;
+        let clipboard = Clipboard::open(owner.0)?;
+        let original = clipboard.snapshot()?;
+        let result = (|| {
+            clipboard.restore(Vec::new())?;
+            let backup = clipboard.snapshot()?;
+            unsafe { EmptyClipboard()? };
+            let copied_sequence = sequence();
+            ensure!(
+                clipboard.text().is_err(),
+                "复制空选区应留下没有文本的剪贴板"
+            );
+            restore_selection_clipboard(&clipboard, copied_sequence, backup)?;
+            ensure!(clipboard.text().is_err(), "空剪贴板应保持为空");
+            clipboard.write_text("新复制的文本")?;
+            let newer_sequence = sequence();
+            let newer_backup = clipboard.snapshot()?;
+            restore_selection_clipboard(&clipboard, copied_sequence, newer_backup)?;
+            ensure!(sequence() == newer_sequence, "恢复旧选区不得覆盖后续复制");
+            ensure!(clipboard.text()? == "新复制的文本", "应保留后续复制的内容");
+            Ok(())
+        })();
+        let restore = clipboard.restore(original);
+        result?;
+        restore?;
+        Ok(())
+    }
+
+    #[test]
     fn control_clipboard_value_is_rejected_instead_of_reported_success() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let output = dir.path().join("unicode.txt");
@@ -343,10 +385,8 @@ mod tests {
             format!("echo %clipboard% > \"{}\"", output.display()),
             concat!("line", "\r", "\n", "next"),
         );
-        assert!(
-            result.is_err(),
-            "control characters must be rejected explicitly"
-        );
+        let error = result.expect_err("control characters must be rejected explicitly");
+        assert!(error.to_string().contains("控制字符"), "{error:#}");
         Ok(())
     }
 
