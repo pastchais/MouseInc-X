@@ -358,24 +358,32 @@ pub fn run() -> Result<()> {
         spotlight_window.alpha_at(1920 + (spotlight_inner * 0.75) as u32, 1080) == Some(0),
         "聚光灯首帧中心透明区出现暗环"
     );
-    let spotlight_hot_start = std::time::Instant::now();
-    crate::pointer::overlay::draw_buffered(
-        &spotlight_window,
-        &image,
-        windows::Win32::Foundation::POINT { x: 2520, y: 1080 },
-        1.0,
-        192,
-        crate::config::Style::Spotlight,
-        [24, 184, 155, 255],
-        crate::pointer::detector::PointerEffect {
-            scale: 1.0,
-            fade: 1.0,
-            ripple: 0.0,
-        },
-        monitor_4k,
-        &mut spotlight,
-    )?;
-    let spotlight_hot_ms = spotlight_hot_start.elapsed().as_secs_f64() * 1000.0;
+    let mut hot_times = [0.0f64; 100];
+    for (frame, elapsed) in hot_times.iter_mut().enumerate() {
+        let spotlight_hot_start = std::time::Instant::now();
+        crate::pointer::overlay::draw_buffered(
+            &spotlight_window,
+            &image,
+            windows::Win32::Foundation::POINT {
+                x: if frame % 2 == 0 { 1920 } else { 2520 },
+                y: 1080,
+            },
+            1.0,
+            192,
+            crate::config::Style::Spotlight,
+            [24, 184, 155, 255],
+            crate::pointer::detector::PointerEffect {
+                scale: 1.0,
+                fade: 1.0,
+                ripple: 0.0,
+            },
+            monitor_4k,
+            &mut spotlight,
+        )?;
+        *elapsed = spotlight_hot_start.elapsed().as_secs_f64() * 1000.0;
+    }
+    hot_times.sort_unstable_by(f64::total_cmp);
+    let spotlight_hot_ms = hot_times[94];
     let hot_buffer = spotlight.as_ref().context("聚光灯热帧缓冲为空")?;
     ensure!(
         spotlight_window.alpha_at(1920 + 200, 1080) == Some(208),
@@ -405,7 +413,7 @@ pub fn run() -> Result<()> {
     );
     drop(spotlight);
     println!(
-        "[OK] 4K spotlight first {:.3} ms, hot {:.3} ms, no dark ring, DIB released",
+        "[OK] 4K spotlight first {:.3} ms, hot P95 {:.3} ms (100 frames), no dark ring, DIB released",
         spotlight_first_ms, spotlight_hot_ms
     );
 

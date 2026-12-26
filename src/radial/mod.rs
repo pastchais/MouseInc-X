@@ -269,7 +269,7 @@ pub struct Radial {
     temporary_raw: bool,
     chord: Option<Chord>,
     registered: bool,
-    clipboard_snapshot: Vec<String>,
+    clipboard_snapshot: Vec<Arc<String>>,
     clipboard_enabled: bool,
 }
 impl Radial {
@@ -287,7 +287,7 @@ impl Radial {
             clipboard_enabled: false,
         })
     }
-    pub fn set_clipboard_context(&mut self, items: Vec<String>, enabled: bool) {
+    pub fn set_clipboard_context(&mut self, items: Vec<Arc<String>>, enabled: bool) {
         self.clipboard_snapshot = items;
         self.clipboard_enabled = enabled;
     }
@@ -334,18 +334,10 @@ impl Radial {
         DEST.set(HWND::default());
         if let Some(session) = self.session.take() {
             self.window.hide();
-            // PageKey 会克隆当前页的粘贴内容，关闭历史子盘时一并释放。
-            if !self.clipboard_snapshot.is_empty()
-                && session.nav.page().items.iter().any(|item| {
-                    matches!(
-                        item,
-                        RadialItem::Action {
-                            action: Action::PasteSnippet { .. },
-                            ..
-                        }
-                    )
-                })
-            {
+            if matches!(
+                session.nav.page().items.first(),
+                Some(RadialItem::Clipboard { .. })
+            ) {
                 self.renderer = None;
             }
         }
@@ -565,6 +557,20 @@ impl Radial {
                 self.close()?;
                 return Ok(Some((ctx, Action::Switch { hwnd })));
             }
+            RadialItem::Clipboard { index, .. } => {
+                let ctx = s.ctx.clone();
+                let entry = self.clipboard_snapshot.get(index).cloned();
+                self.close()?;
+                ensure!(cfg.recording_privacy.is_none(), "录屏保护期间不能粘贴历史");
+                cfg.require_installed(crate::modules::ModuleId::ClipboardTools)?;
+                let text = entry.ok_or_else(|| anyhow::anyhow!("剪贴板条目已失效"))?;
+                return Ok(Some((
+                    ctx,
+                    Action::PasteSnippet {
+                        text: Arc::unwrap_or_clone(text),
+                    },
+                )));
+            }
             RadialItem::SubMenu { pages, .. } => pages,
             RadialItem::DynamicSubMenu { kind, .. } => {
                 actions::dynamic(kind, cfg, &self.clipboard_snapshot, self.clipboard_enabled)?
@@ -635,7 +641,19 @@ impl Radial {
         };
         let steps = s.wheel.push(delta, time, raw);
         if steps != 0 {
+            let history = matches!(
+                s.nav.page().items.first(),
+                Some(RadialItem::Clipboard { .. })
+            );
             s.nav.wheel(steps);
+            if history {
+                let index = s.nav.index;
+                crate::clipboard::fill_page(
+                    &mut s.nav.pages[index],
+                    index,
+                    &self.clipboard_snapshot,
+                );
+            }
             s.holding = false;
             s.hover = None;
             self.repaint(cfg)?;

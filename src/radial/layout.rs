@@ -89,6 +89,7 @@ pub fn clamp(pos: i32, low: i32, high: i32, scale: f32) -> i32 {
 pub fn item_summary(item: &RadialItem) -> String {
     match item {
         RadialItem::Window { .. } => "切换窗口".into(),
+        RadialItem::Clipboard { .. } => "粘贴片段".into(),
         RadialItem::SubMenu { .. } => "子圆盘".into(),
         RadialItem::DynamicSubMenu { kind, .. } => match kind {
             DynamicMenuKind::ActiveWindows => "活跃窗口".into(),

@@ -4,7 +4,7 @@ use crate::{
     modules::{ModuleId, context},
 };
 use anyhow::Result;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 use windows::Win32::{
     Foundation::HWND,
     System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener},
@@ -14,7 +14,7 @@ use windows::Win32::{
 pub struct ClipboardHistory {
     hwnd: HWND,
     listening: bool,
-    entries: VecDeque<String>,
+    entries: VecDeque<Arc<String>>,
 }
 
 impl ClipboardHistory {
@@ -68,6 +68,16 @@ impl ClipboardHistory {
         if cfg.recording_privacy.is_some() {
             return Vec::new();
         }
+        self.entries
+            .iter()
+            .map(|entry| entry.as_ref().clone())
+            .collect()
+    }
+
+    pub fn snapshot(&self, cfg: &Config) -> Vec<Arc<String>> {
+        if cfg.recording_privacy.is_some() {
+            return Vec::new();
+        }
         self.entries.iter().cloned().collect()
     }
 
@@ -79,10 +89,13 @@ impl ClipboardHistory {
         if text.trim().is_empty() || text.chars().count() > max_chars {
             return false;
         }
-        if let Some(pos) = self.entries.iter().position(|e| e == &text) {
-            self.entries.remove(pos);
-        }
-        self.entries.push_front(text);
+        let entry = self
+            .entries
+            .iter()
+            .position(|entry| entry.as_ref() == &text)
+            .and_then(|index| self.entries.remove(index))
+            .unwrap_or_else(|| Arc::new(text));
+        self.entries.push_front(entry);
         self.entries.truncate(max_items);
         true
     }
@@ -103,7 +116,9 @@ impl ClipboardHistory {
         {
             return;
         }
-        if let Ok(text) = selection::clipboard_text(self.hwnd) {
+        if let Ok(Some(text)) =
+            selection::clipboard_history_candidate(self.hwnd, cfg.clipboard.max_chars)
+        {
             self.push_text(text, cfg.clipboard.max_items, cfg.clipboard.max_chars);
         }
     }
@@ -116,19 +131,48 @@ impl Drop for ClipboardHistory {
 }
 
 fn preview_label(index: usize, text: &str) -> String {
-    let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = format!("#{} ", index + 1);
-    for (n, ch) in compact.chars().enumerate() {
-        if n >= 12 {
+    let mut printed = 0;
+    let mut space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            space = printed > 0;
+            continue;
+        }
+        if space && printed < 12 {
+            out.push(' ');
+            printed += 1;
+        }
+        if printed == 12 {
             out.push('…');
             break;
         }
         out.push(ch);
+        printed += 1;
+        space = false;
     }
     out
 }
 
-pub fn to_radial_pages(entries: &[String], enabled: bool) -> Vec<Page> {
+const PAGE_SIZE: usize = 6;
+
+pub fn fill_page(page: &mut Page, number: usize, entries: &[Arc<String>]) {
+    if !page.items.is_empty() {
+        return;
+    }
+    page.items = entries
+        .iter()
+        .enumerate()
+        .skip(number * PAGE_SIZE)
+        .take(PAGE_SIZE)
+        .map(|(index, text)| RadialItem::Clipboard {
+            label: preview_label(index, text),
+            index,
+        })
+        .collect();
+}
+
+pub fn to_radial_pages(entries: &[Arc<String>], enabled: bool) -> Vec<Page> {
     if entries.is_empty() {
         let hint = if !enabled {
             item(
@@ -151,35 +195,33 @@ pub fn to_radial_pages(entries: &[String], enabled: bool) -> Vec<Page> {
             items: vec![hint],
         }];
     }
-    let items: Vec<RadialItem> = entries
-        .iter()
-        .enumerate()
-        .map(|(i, text)| {
-            item(
-                &preview_label(i, text),
-                Action::PasteSnippet { text: text.clone() },
-            )
-        })
-        .collect();
-    let total = items.len().div_ceil(6);
-    items
-        .chunks(6)
-        .enumerate()
-        .map(|(idx, chunk)| Page {
-            sectors: 6,
+    let total = entries.len().div_ceil(PAGE_SIZE);
+    let mut pages: Vec<_> = (0..total)
+        .map(|index| Page {
+            sectors: PAGE_SIZE as u8,
             name: if total > 1 {
-                format!("剪贴板 {}/{total}", idx + 1)
+                format!("剪贴板 {}/{total}", index + 1)
             } else {
                 "剪贴板历史".into()
             },
-            items: chunk.to_vec(),
+            items: Vec::new(),
         })
-        .collect()
+        .collect();
+    fill_page(&mut pages[0], 0, entries);
+    pages
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_normalizes_only_the_visible_prefix() {
+        assert_eq!(preview_label(2, "  一\n 二\t  三 "), "#3 一 二 三");
+        assert_eq!(preview_label(0, "123456789012  "), "#1 123456789012");
+        assert_eq!(preview_label(0, "12345678901  后续"), "#1 12345678901 …");
+        assert_eq!(preview_label(0, "12345678901😺猫"), "#1 12345678901😺…");
+    }
 
     #[test]
     fn recording_privacy_hides_without_erasing_clipboard() -> Result<()> {
@@ -189,12 +231,13 @@ mod tests {
         history.suspend()?;
         config.recording_privacy = Some(Default::default());
         history.on_update(&config);
+        assert!(history.snapshot(&config).is_empty());
         assert!(history.items(&config).is_empty());
         assert!(
             crate::actions::dynamic(
                 crate::config::DynamicMenuKind::ClipboardHistory,
                 &config,
-                &["隐藏".into()],
+                &[Arc::new("隐藏".into())],
                 true
             )
             .is_err()
@@ -223,10 +266,20 @@ mod tests {
         assert_eq!(hist.items(&cfg).len(), 7);
         assert_eq!(hist.items(&cfg)[0], "条目 3");
 
-        let pages = to_radial_pages(&hist.items(&cfg), true);
+        let snapshot = hist.snapshot(&cfg);
+        let mut pages = to_radial_pages(&snapshot, true);
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].items.len(), 6);
+        assert!(pages[1].items.is_empty());
+        assert!(Arc::ptr_eq(&snapshot[0], &hist.entries[0]));
+        hist.push_text("另一条".into(), 7, 100);
+        fill_page(&mut pages[1], 1, &snapshot);
         assert_eq!(pages[1].items.len(), 1);
+        assert_eq!(pages[1].items[0].label(), "#7 条目 2");
+        assert!(matches!(
+            pages[1].items[0],
+            RadialItem::Clipboard { index: 6, .. }
+        ));
         assert!(pages[0].items[0].label().contains("条目 3"));
 
         // Empty disabled hint offers toggle

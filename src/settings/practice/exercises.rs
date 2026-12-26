@@ -96,7 +96,15 @@ fn gesture(desktop: &mut Desktop, cfg: &Config, scope: usize) -> Result<()> {
             .context("练习的应用组已删除")?
             .name
     };
-    let prompt = format!("{scope_name} · 按住{button_text}画手势");
+    let prompt = if scope == 0 && super::super::setup::back_ready(settings)
+        && resolver::get_rule(&rules, "LEFT").is_some_and(|rule| matches!(
+            rule.rule.actions.as_slice(), [Action::SendKeys { keys }]
+                if crate::presentation::Operation::binding(keys) == crate::presentation::Operation::Back
+        )) {
+        format!("{scope_name} · 按住{button_text}画手势，右键左划试后退")
+    } else {
+        format!("{scope_name} · 按住{button_text}画手势")
+    };
     let scale = desktop.dpi as f32 / 96.;
     desktop.status(&prompt)?;
     while let Some(msg) = desktop.next()? {
@@ -299,7 +307,16 @@ fn edges(desktop: &mut Desktop, cfg: &Config) -> Result<()> {
     let font = FontFile::load_system()?;
     let palette = desktop.palette;
     let unit = desktop.unit;
-    desktop.status("贴近屏幕边缘滚动滚轮")?;
+    let volume = edge.left.valid
+        && matches!(
+            edge.left.up_actions.as_slice(),
+            [Action::SystemVolume { op: VolumeOp::Up }]
+        );
+    desktop.status(if volume {
+        "贴近屏幕左侧滚动滚轮，试调音量"
+    } else {
+        "贴近屏幕边缘滚动滚轮"
+    })?;
     let mut level = 0.5f32;
     let mut steps = 0u32;
     let mut last_up: Option<(bool, u64)> = None;

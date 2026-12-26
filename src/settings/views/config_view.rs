@@ -604,12 +604,33 @@ impl Settings {
         storage
     }
 
+    pub(in crate::settings) fn preference_tabs(&self, cx: &Context<Self>) -> Div {
+        let mut tabs = segment_group(cx);
+        for (tab, label) in [
+            (PreferenceTab::Appearance, "外观"),
+            (PreferenceTab::Scenes, "场景"),
+            (PreferenceTab::Data, "配置"),
+        ] {
+            let control = button(cx, format!("preferences-{label}"), label, move |settings| {
+                settings.select_preference(tab);
+                Ok(())
+            });
+            tabs = tabs.child(if self.preference_tab == tab {
+                control.primary()
+            } else {
+                control.ghost()
+            });
+        }
+        tabs
+    }
+
     pub fn config_view(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         if self.reviewing {
             let mut actions = row().gap_2();
             actions = actions.child(button(cx, "review-cancel", "放弃更改", |s| {
                 s.cancel_review();
                 s.go(6);
+                s.select_preference(PreferenceTab::Data);
                 Ok(())
             }));
             actions = actions.child(
@@ -644,18 +665,34 @@ impl Settings {
         if let Some(plan) = self.import_plan.as_deref() {
             return self.import_panel(plan, cx);
         }
-        let theme_card = self.theme_settings(cx);
-        let fullscreen_card = self.fullscreen_card(w, cx);
-        let storage_card = self.storage_card(cx);
-
-        let mut body = col()
-            .gap(px(24.))
-            .child(theme_card)
-            .child(fullscreen_card)
-            .child(storage_card)
-            .child(self.scenario_panel(w, cx))
+        let mut body = col().gap(px(20.));
+        match self.preference_tab {
+            PreferenceTab::Appearance => return body.child(self.theme_settings(cx)),
+            PreferenceTab::Scenes => {
+                let scenes = self.scenario_panel(w, cx);
+                let fullscreen = self.fullscreen_card(w, cx);
+                return body
+                    .child(self.anchor_setting(search::Setting::Scenarios, scenes, cx))
+                    .child(self.anchor_setting(search::Setting::Fullscreen, fullscreen, cx));
+            }
+            PreferenceTab::Data => {}
+        }
+        body = body
+            .child(
+                settings_group(cx).child(settings_row(cx).child("起始配置").child(button(
+                    cx,
+                    "open-setup",
+                    "重新选择",
+                    |settings| {
+                        settings.open_setup()?;
+                        settings.submit(Job::RefreshLegacy);
+                        Ok(())
+                    },
+                ))),
+            )
             .child(self.anchor_setting(search::Setting::Sharing, self.share_panel(cx), cx))
-            .child(self.review_panel(cx));
+            .child(self.review_panel(cx))
+            .child(self.anchor_setting(search::Setting::Storage, self.storage_card(cx), cx));
         if let Some(path) = self.legacy.clone() {
             body = body.child(row().child(button(
                 cx,
@@ -683,10 +720,36 @@ impl Settings {
                     .child(error.clone()),
             );
         } else {
-            if self.backups.is_empty() {
+            if let Some(latest) = self.backups.first() {
+                let latest_date = format!(
+                    "{} {}",
+                    &latest.stamp[..10],
+                    latest.stamp[11..16].replace('-', ":")
+                );
+                history = history.child(
+                    settings_row(cx)
+                        .child(note(
+                            format!("最近 {latest_date} · {} 份", self.backups.len()),
+                            cx,
+                        ))
+                        .child(button(
+                            cx,
+                            "toggle-backups",
+                            if self.backups_open {
+                                "收起"
+                            } else {
+                                "查看备份"
+                            },
+                            |settings| {
+                                settings.backups_open = !settings.backups_open;
+                                Ok(())
+                            },
+                        )),
+                );
+            } else {
                 history = history.child(note("尚无备份", cx).p_4());
             }
-            for (index, entry) in self.backups.iter().enumerate() {
+            for entry in self.backups.iter().filter(|_| self.backups_open) {
                 let stamp = entry.stamp.clone();
                 let date = format!(
                     "{} {}",
@@ -695,7 +758,7 @@ impl Settings {
                 );
                 history = history.child(
                     settings_row(cx)
-                        .when(index > 0, |line| line.border_t_1())
+                        .border_t_1()
                         .child(date)
                         .child(note(format!("{:.1} KiB", entry.size as f64 / 1024.), cx))
                         .child(div().flex_1())
@@ -712,7 +775,11 @@ impl Settings {
                 );
             }
         }
-        body = body.child(section("自动备份", history));
+        body = body.child(self.anchor_setting(
+            search::Setting::Backups,
+            section("自动备份", history),
+            cx,
+        ));
         let mut advanced =
             settings_group(cx).child(settings_row(cx).child("高级").child(link_btn(
                 cx,

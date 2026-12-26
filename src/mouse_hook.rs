@@ -69,6 +69,25 @@ pub fn set_radial_visible(visible: bool) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BeforeGesture {
+    Window,
+    Side,
+}
+
+pub(crate) fn before_gesture(
+    window: impl FnOnce() -> bool,
+    side: impl FnOnce() -> bool,
+) -> Option<BeforeGesture> {
+    if window() {
+        Some(BeforeGesture::Window)
+    } else if side() {
+        Some(BeforeGesture::Side)
+    } else {
+        None
+    }
+}
+
 unsafe extern "system" fn shared_hook_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code < 0 {
         return unsafe { CallNextHookEx(None, code, w, l) };
@@ -123,10 +142,12 @@ unsafe extern "system" fn shared_hook_proc(code: i32, w: WPARAM, l: LPARAM) -> L
     }
 
     // Priority 1: WindowEnhance Alt+Drag / Alt+Resize
-    if enhance::window_enhance::on_drag_hook(msg, info) {
-        return LRESULT(1);
-    }
-    if msg == WM_XBUTTONDOWN && side::on_mouse_hook(msg, info) {
+    if before_gesture(
+        || enhance::window_enhance::on_drag_hook(msg, info),
+        || msg == WM_XBUTTONDOWN && side::on_mouse_hook(msg, info),
+    )
+    .is_some()
+    {
         return LRESULT(1);
     }
     // Priority 2: MouseGesture (right-button gestures & right-hold wheel switch)

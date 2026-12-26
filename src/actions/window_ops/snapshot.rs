@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     actions::launcher,
-    config::WindowSlot,
+    config::{DisplayCombination, WindowSlot},
     modules::context::{self, ProcessStamp},
 };
 use std::collections::BTreeSet;
@@ -10,7 +10,85 @@ use std::collections::BTreeSet;
 pub(crate) struct Screen {
     pub name: String,
     pub work: RECT,
+    identity: Option<String>,
     primary: bool,
+}
+
+fn monitor_identity(name: &str) -> Option<String> {
+    let adapter = windows::core::HSTRING::from(name);
+    let mut ids = BTreeSet::new();
+    for index in 0.. {
+        let mut monitor = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if !unsafe {
+            EnumDisplayDevicesW(&adapter, index, &mut monitor, EDD_GET_DEVICE_INTERFACE_NAME)
+        }
+        .as_bool()
+        {
+            break;
+        }
+        if monitor.StateFlags.0 & DISPLAY_DEVICE_ACTIVE.0 == 0 {
+            continue;
+        }
+        let len = monitor.DeviceID.iter().position(|&unit| unit == 0)?;
+        let id = String::from_utf16(&monitor.DeviceID[..len]).ok()?;
+        if id.is_empty() {
+            return None;
+        }
+        ids.insert(id.to_ascii_lowercase());
+    }
+    (!ids.is_empty()).then(|| ids.into_iter().collect::<Vec<_>>().join("|"))
+}
+
+pub(crate) fn combination(screens: &[Screen]) -> Option<DisplayCombination> {
+    let mut identities = BTreeSet::new();
+    let mut group = DisplayCombination::new();
+    for screen in screens {
+        let id = screen.identity.as_ref()?;
+        if !identities.insert(id) {
+            return None;
+        }
+        group.insert(screen.name.clone(), id.clone());
+    }
+    (!screens.is_empty() && group.len() == screens.len()).then_some(group)
+}
+
+pub(crate) fn recommended<'a>(
+    cfg: &'a crate::config::Config,
+    screens: &[Screen],
+) -> Option<&'a str> {
+    let current = combination(screens)?;
+    cfg.layout_displays.iter().find_map(|(name, saved)| {
+        (saved.len() == current.len()
+            && saved
+                .values()
+                .all(|id| current.values().any(|value| value.eq_ignore_ascii_case(id))))
+        .then_some(name.as_str())
+    })
+}
+
+pub(crate) fn map_screens(
+    slots: &[WindowSlot],
+    linked: &DisplayCombination,
+    screens: &[Screen],
+    choices: &mut [Assignment],
+) {
+    for (slot, choice) in slots.iter().zip(choices) {
+        if let Some(identity) = linked.get(&slot.monitor) {
+            choice.screen = screens
+                .iter()
+                .position(|screen| {
+                    screen
+                        .identity
+                        .as_ref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(identity))
+                })
+                .or_else(|| screens.iter().position(|screen| screen.primary))
+                .unwrap_or(0);
+        }
+    }
 }
 
 pub(crate) fn screens() -> Result<Vec<Screen>> {
@@ -23,6 +101,7 @@ pub(crate) fn screens() -> Result<Vec<Screen>> {
             "显示器工作区无效"
         );
         screens.push(Screen {
+            identity: monitor_identity(&name),
             name,
             work,
             primary: monitor.dwFlags & MONITORINFOF_PRIMARY != 0,
@@ -306,6 +385,7 @@ mod tests {
     fn primary() -> Screen {
         Screen {
             name: "primary".into(),
+            identity: Some("built-in".into()),
             work: RECT {
                 left: -1366,
                 top: 30,
@@ -326,6 +406,7 @@ mod tests {
             &[
                 Screen {
                     name: "another".into(),
+                    identity: Some("another".into()),
                     primary: false,
                     work: screen.work,
                 },
@@ -353,6 +434,43 @@ mod tests {
                 assert!(rect.right > rect.left && rect.bottom > rect.top);
             }
         }
+    }
+
+    #[test]
+    fn recommendations_match_exact_devices_not_enumeration_order_or_gdi_names() -> Result<()> {
+        let mut cfg = Config::default();
+        let mut external = primary();
+        external.name = "secondary".into();
+        external.identity = Some("external".into());
+        external.primary = false;
+        let screens = [primary(), external.clone()];
+        cfg.window_layouts.insert("工作".into(), vec![slot()]);
+        cfg.layout_displays
+            .insert("工作".into(), combination(&screens).unwrap());
+        validate(&cfg)?;
+        assert_eq!(recommended(&cfg, &screens), Some("工作"));
+        assert_eq!(recommended(&cfg, &[primary()]), None);
+        external.name = "new-number".into();
+        let moved = [external.clone(), primary()];
+        assert_eq!(recommended(&cfg, &moved), Some("工作"));
+        let mut choices = assignments(&[slot()], &[], &moved);
+        map_screens(
+            &[slot()],
+            &cfg.layout_displays["工作"],
+            &moved,
+            &mut choices,
+        );
+        assert_eq!(choices[0].screen, 0);
+        external.identity = None;
+        assert_eq!(recommended(&cfg, &[external.clone(), primary()]), None);
+        external.identity = Some("other".into());
+        assert_eq!(recommended(&cfg, &[external, primary()]), None);
+        cfg.layout_displays
+            .insert("未知".into(), combination(&screens).unwrap());
+        assert!(validate(&cfg).is_err());
+        cfg.window_layouts.insert("未知".into(), vec![slot()]);
+        assert!(validate(&cfg).is_err());
+        Ok(())
     }
 
     #[test]

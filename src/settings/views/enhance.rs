@@ -210,6 +210,9 @@ impl Settings {
 
     fn tab_hotkeys(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut body = col().gap_3();
+        if let Some(panel) = self.input_diagnosis(win, cx) {
+            body = body.child(panel);
+        }
         let issues = hotkey_issues(&self.draft, &self.status.hotkey_conflicts);
         if !issues.is_empty() {
             let mut alerts = col()
@@ -258,6 +261,15 @@ impl Settings {
             row()
                 .justify_between()
                 .child(heading(format!("热键列表（{}）", rules.len())))
+                .child(
+                    self.diagnosis_button(
+                        rules
+                            .get(self.enhance_item)
+                            .and_then(|rule| SideShortcut::parse(&rule.keys))
+                            .map(SideShortcut::button),
+                        cx,
+                    ),
+                )
                 .child(
                     button(cx, "hk-add", "+ 新增热键", |s| {
                         s.draft.hotkeys.rules.push(HotkeyRule {

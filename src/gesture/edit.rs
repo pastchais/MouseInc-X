@@ -68,14 +68,16 @@ pub fn add_process(gesture: &mut GestureConfig, index: usize, app: &str) -> Resu
 }
 
 pub fn signs(gesture: &GestureConfig) -> Vec<String> {
-    let mut options = Vec::<String>::new();
+    let mut options = Vec::with_capacity(gesture.templates.len() + WHEEL_SIGNS.len());
+    let mut seen =
+        std::collections::HashSet::with_capacity(gesture.templates.len() + WHEEL_SIGNS.len());
     for sign in gesture
         .templates
         .iter()
         .map(|t| t.sign.as_str())
         .chain(WHEEL_SIGNS)
     {
-        if !options.iter().any(|name| name.eq_ignore_ascii_case(sign)) {
+        if seen.insert(sign.to_ascii_uppercase()) {
             options.push(sign.to_owned());
         }
     }
@@ -210,6 +212,43 @@ pub fn reference_count(gesture: &GestureConfig, sign: &str) -> usize {
     references(gesture, sign).count()
 }
 
+pub fn reference_scope(gesture: &GestureConfig, sign: &str) -> String {
+    let uses = |rule: &GestureRule| rule.sign.eq_ignore_ascii_case(sign);
+    let mut names = Vec::new();
+    if gesture.global_rules.iter().any(uses) {
+        names.push("全局及继承应用".to_owned());
+    }
+    for group in &gesture.app_groups {
+        if group.rules.iter().any(uses) {
+            names.push(if group.match_apps.is_empty() {
+                group.name.clone()
+            } else {
+                format!("{}（{}）", group.name, group.match_apps.join("、"))
+            });
+        }
+    }
+    names.join(" · ")
+}
+
+pub fn repair_template(
+    gesture: &mut GestureConfig,
+    scope: usize,
+    index: usize,
+    sign: &str,
+    points: &[[f32; 2]],
+) -> Result<()> {
+    ensure!(
+        scope <= gesture.app_groups.len()
+            && rules(gesture, scope)
+                .get(index)
+                .is_some_and(|rule| rule.sign == sign),
+        "引用规则已变更，请重新选择"
+    );
+    ensure!(sign == sign.trim(), "标识含首尾空格，请直接改绑已有模板");
+    save_template(gesture, None, sign, points)?;
+    Ok(())
+}
+
 pub fn save_template(
     gesture: &mut GestureConfig,
     index: Option<usize>,
@@ -311,6 +350,29 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn repair_keeps_shared_bindings_and_disabled_rules_intact() -> Result<()> {
+        let mut gesture = configured();
+        gesture.templates.clear();
+        let mut disabled = gesture.global_rules[0].clone();
+        disabled.sign = "up".into();
+        disabled.valid = false;
+        gesture.app_groups[0].rules.push(disabled);
+        let original = gesture.clone();
+        assert_eq!(reference_count(&gesture, "UP"), 2);
+        assert!(reference_scope(&gesture, "UP").contains("chrome.exe"));
+        assert!(repair_template(&mut gesture, 0, 0, "UP", &[]).is_err());
+        assert!(repair_template(&mut gesture, 0, 0, "OTHER", &[[0., 1.], [0., 0.]]).is_err());
+        assert!(gesture == original);
+        repair_template(&mut gesture, 0, 0, "UP", &[[0., 1.], [0., 0.]])?;
+        assert_eq!(gesture.templates.len(), 1);
+        assert_eq!(gesture.templates[0].sign, "UP");
+        assert!(gesture.global_rules == original.global_rules);
+        assert!(gesture.app_groups == original.app_groups);
+        assert!(repair_template(&mut gesture, 0, 0, "UP", &[[0., 1.], [0., 0.]]).is_err());
+        Ok(())
     }
 
     #[test]

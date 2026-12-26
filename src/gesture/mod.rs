@@ -1,4 +1,6 @@
 #[cfg(any(feature = "settings-ui", test))]
+pub mod diagnosis;
+#[cfg(any(feature = "settings-ui", test))]
 pub mod edit;
 pub mod gif_export;
 pub mod overlay;
@@ -66,6 +68,12 @@ type WheelBindings = [Option<Rc<[Action]>>; 2];
 struct Bindings {
     can_draw: bool,
     wheel: WheelBindings,
+}
+
+impl Bindings {
+    fn takes(&self, button: Button) -> bool {
+        self.can_draw || (button == Button::Right && self.wheel.iter().any(Option::is_some))
+    }
 }
 
 fn bindings(cfg: &Config, name: &str, scope: Option<usize>) -> Bindings {
@@ -183,9 +191,7 @@ impl HookState {
             Route::Native => return HookResult::Continue,
         };
         // 空组和仅有滚轮动作的组不应接管中键或侧键的原生拖动。
-        if !bindings.can_draw
-            && (self.button != Button::Right || !bindings.wheel.iter().any(Option::is_some))
-        {
+        if !bindings.takes(self.button) {
             self.phase = Phase::Idle;
             return HookResult::Continue;
         }
@@ -1460,6 +1466,54 @@ mod tests {
         assert_eq!(out.len(), 1);
         // 规则 sign 小写 "up" 与模板 "UP" 大小写一致命中。
         assert_eq!(out[0].1, cfg.gesture.global_rules[0].actions);
+        Ok(())
+    }
+
+    #[test]
+    fn replayed_pointer_streams_emit_one_action_per_completed_stroke() -> Result<()> {
+        let mut cfg = Config::default();
+        cfg.set_enabled(ModuleId::MouseGesture, true)?;
+        cfg.gesture.draw_trace = false;
+        cfg.gesture.draw_result = false;
+        cfg.gesture.global_rules = vec![wheel_rule("RIGHT", "Alt+Right")];
+        let mut engine = GestureEngine::default();
+        for rate in [125u32, 1000] {
+            let mut timings = Vec::with_capacity(1000);
+            for stroke in 0..50 {
+                assert_eq!(
+                    start_hold(&mut engine, &cfg, "editor.exe", false),
+                    HookResult::Consume
+                );
+                let mut sample = MSLLHOOKSTRUCT::default();
+                for step in 1..=20 {
+                    sample.pt = POINT {
+                        x: 24 + step * 6,
+                        y: 42,
+                    };
+                    sample.time = (stroke * 20 + step as u32) * 1000 / rate;
+                    let start = Instant::now();
+                    let outcome = on_mouse_hook(WM_MOUSEMOVE, &sample);
+                    timings.push(start.elapsed());
+                    assert_eq!(outcome, HookResult::Continue);
+                }
+                assert_eq!(on_mouse_hook(WM_RBUTTONUP, &sample), HookResult::Consume);
+                let fired = engine.drain(&cfg, u64::from(sample.time), || {})?;
+                assert_eq!(fired.len(), 1);
+                assert_eq!(fired[0].1, cfg.gesture.global_rules[0].actions);
+                assert!(
+                    engine
+                        .drain(&cfg, u64::from(sample.time) + 1, || {})?
+                        .is_empty()
+                );
+            }
+            timings.sort_unstable();
+            eprintln!(
+                "gesture move replay: {rate} Hz / {} samples P99 {:?}",
+                timings.len(),
+                timings[989]
+            );
+        }
+        engine.disable();
         Ok(())
     }
 

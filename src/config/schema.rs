@@ -31,6 +31,8 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub window_layouts: BTreeMap<String, Vec<WindowSlot>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub layout_displays: BTreeMap<String, DisplayCombination>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub displays: BTreeMap<String, DisplayOverrides>,
     #[serde(default)]
     pub clipboard: ClipboardConfig,
@@ -583,6 +585,11 @@ pub enum RadialItem {
         kind: DynamicMenuKind,
     },
     #[serde(skip)]
+    Clipboard {
+        label: String,
+        index: usize,
+    },
+    #[serde(skip)]
     Window {
         label: String,
         hwnd: isize,
@@ -596,6 +603,7 @@ impl RadialItem {
             Self::Action { label, .. }
             | Self::SubMenu { label, .. }
             | Self::DynamicSubMenu { label, .. }
+            | Self::Clipboard { label, .. }
             | Self::Window { label, .. } => label,
         }
     }
@@ -1320,6 +1328,8 @@ impl Default for WindowEnhanceConfig {
     }
 }
 
+pub type DisplayCombination = BTreeMap<String, String>;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowSlot {
@@ -1537,6 +1547,7 @@ impl Default for Config {
             hot_corner: HotCornerConfig::default(),
             window_enhance: WindowEnhanceConfig::default(),
             window_layouts: BTreeMap::new(),
+            layout_displays: BTreeMap::new(),
             clipboard: ClipboardConfig::default(),
             recording_privacy: None,
             demo_shortcuts: BTreeSet::new(),

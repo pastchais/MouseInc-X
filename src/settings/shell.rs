@@ -866,6 +866,13 @@ impl Settings {
             edit(settings, parsed);
         })
     }
+    pub(super) fn existing_select(&self, key: &'static str) -> Option<Select<Vec<String>>> {
+        self.controls
+            .selects
+            .get(key)
+            .map(|state| Select::new(state).accessibility_label(select_accessible_label(key)))
+    }
+
     pub fn select(
         &mut self,
         key: &'static str,
@@ -1227,6 +1234,8 @@ impl Settings {
                 .child(module_switch(cx, id, enabled));
         } else if self.view == 0 {
             header = header.child(note(self.overview_count(), cx));
+        } else if self.view == 6 && self.import_plan.is_none() && !self.reviewing {
+            header = header.child(self.preference_tabs(cx));
         }
         header
     }
@@ -1275,8 +1284,8 @@ impl Render for Settings {
         if !search::page_available(&self.draft, self.view, None) {
             self.go(0);
         }
-        if self.view != 4 || self.setup.is_some() {
-            self.stop_gesture_preview(w, cx);
+        if (self.view != 4 || self.setup.is_some()) && self.gesture_gif.is_some() {
+            self.close_gesture_gif(w, cx);
         }
         if self.view != search::PRESENTATION
             || self.setup.is_some()
@@ -1679,7 +1688,7 @@ impl Render for Settings {
         let gif_modal = self
             .gesture_gif
             .clone()
-            .map(|(sign, name)| self.gif_modal(sign, name, w, cx));
+            .map(|source| self.gif_modal(source, w, cx));
 
         frame
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, c| {
@@ -1717,7 +1726,7 @@ impl Render for Settings {
                     return;
                 }
                 if s.query.is_some() {
-                    s.palette_key(&e.keystroke.key, w, c);
+                    s.palette_key(&e.keystroke, w, c);
                     return;
                 }
                 if e.keystroke.modifiers.control

@@ -61,6 +61,20 @@ pub(crate) fn wait_hook_messages(duration: Duration) {
     }
 }
 
+fn text_units(units: &[u16]) -> &[u16] {
+    &units[..units
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(units.len())]
+}
+
+fn history_candidate(units: &[u16], max_chars: usize) -> Option<String> {
+    let max_units = max_chars.saturating_mul(2);
+    let length = units.len().min(max_units.saturating_add(1));
+    let text = text_units(&units[..length]);
+    (text.len() <= max_units).then(|| String::from_utf16_lossy(text))
+}
+
 struct Clipboard;
 impl Clipboard {
     fn open(owner: HWND) -> Result<Self> {
@@ -74,15 +88,16 @@ impl Clipboard {
         }
     }
     fn text(&self) -> Result<String> {
+        self.read_units(|units| String::from_utf16_lossy(text_units(units)))
+    }
+    fn read_units<Value>(&self, read: impl FnOnce(&[u16]) -> Value) -> Result<Value> {
         unsafe {
             let h = HGLOBAL(GetClipboardData(CF_UNICODETEXT.0 as u32)?.0);
             let size = GlobalSize(h) / 2;
             let data = GlobalLock(h).cast::<u16>();
             ensure!(!data.is_null(), "剪贴板读取失败");
             let units = std::slice::from_raw_parts(data, size);
-            let text = String::from_utf16_lossy(
-                &units[..units.iter().position(|&x| x == 0).unwrap_or(size)],
-            );
+            let text = read(units);
             let _ = GlobalUnlock(h);
             Ok(text)
         }
@@ -201,6 +216,10 @@ pub fn clipboard_text(owner: HWND) -> Result<String> {
     Clipboard::open(owner)?.text()
 }
 
+pub fn clipboard_history_candidate(owner: HWND, max_chars: usize) -> Result<Option<String>> {
+    Clipboard::open(owner)?.read_units(|units| history_candidate(units, max_chars))
+}
+
 pub(crate) fn validate_cmd_data(value: &str) -> Result<()> {
     ensure!(
         !value.chars().any(char::is_control),
@@ -234,6 +253,32 @@ pub fn paste(owner: HWND, target: HWND, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_history_bounds_utf16_before_decoding() {
+        for limit in [1, 256, 16_384] {
+            for sample in ["Z", "中", "😺", " ", "\u{fffd}"] {
+                for count in [limit - 1, limit, limit + 1, 2 * limit + 1] {
+                    let mut units: Vec<_> = sample.repeat(count).encode_utf16().collect();
+                    for padded in [false, true] {
+                        if padded {
+                            units.push(0);
+                            units.resize(units.len() + 1024, 65);
+                        }
+                        let original = String::from_utf16_lossy(text_units(&units));
+                        let expected = (original.chars().count() <= limit).then_some(original);
+                        assert_eq!(
+                            history_candidate(&units, limit)
+                                .filter(|text| text.chars().count() <= limit),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(history_candidate(&[0xd800, 0], 1).as_deref(), Some("�"));
+        assert!(history_candidate(&vec![65; 4_194_304], 16_384).is_none());
+    }
     use crate::{
         config::{Action, Config},
         modules::context::InvocationContext,

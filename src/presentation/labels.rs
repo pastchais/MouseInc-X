@@ -112,7 +112,7 @@ pub enum Operation {
 
 impl Operation {
     // 仅从 MouseInc-X 自己执行的绑定中识别内置动作，未知组合不输出参数。
-    fn binding(keys: &str) -> Self {
+    pub(crate) fn binding(keys: &str) -> Self {
         match keys.trim().to_ascii_uppercase().as_str() {
             "ALT+LEFT" | "BROWSERBACK" => Self::Back,
             "ALT+RIGHT" | "BROWSERFORWARD" => Self::Forward,

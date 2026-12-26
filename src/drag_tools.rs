@@ -1,6 +1,7 @@
 mod bay;
 mod drag_source;
 mod drop_target;
+mod relocate;
 mod search;
 mod selection;
 mod stage;

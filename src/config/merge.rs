@@ -36,6 +36,7 @@ fn merge_config(
         value["scenarios"] = serde_json::to_value(&config.scenarios)?;
         value["displays"] = serde_json::to_value(&config.displays)?;
         value["window_layouts"] = serde_json::to_value(&config.window_layouts)?;
+        value["layout_displays"] = serde_json::to_value(&config.layout_displays)?;
         Ok(value)
     };
     let merged = merge(

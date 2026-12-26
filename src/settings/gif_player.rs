@@ -295,35 +295,13 @@ impl Render for Player {
     }
 }
 impl Settings {
-    pub(in crate::settings) fn stop_gesture_preview(
-        &mut self,
-        win: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.gesture_gif = None;
-        if let Some(player) = self.gif_modal_player.clone() {
-            player.update(cx, |player, cx| {
-                player.source = None;
-                player.reset(win, cx);
-            });
-        }
-        if self.player.read(cx).source.is_none() {
-            return;
-        }
-        self.player.update(cx, |player, cx| {
-            // 导出任务可以继续写盘，清空来源可阻止它在离开后重新启动播放。
-            player.source = None;
-            player.reset(win, cx);
-        });
-    }
-
     pub(in crate::settings) fn close_gesture_gif(
         &mut self,
         win: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.gesture_gif = None;
-        if let Some(player) = self.gif_modal_player.clone() {
+        if let Some(player) = self.gif_modal_player.take() {
             player.update(cx, |player, cx| {
                 player.source = None;
                 player.reset(win, cx);
@@ -332,28 +310,18 @@ impl Settings {
         cx.notify();
     }
 
-    pub fn gif_panel(
-        &mut self,
-        source: Option<Source>,
-        win: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        self.gif_panel_for(self.player.clone(), "gif", source, win, cx)
-    }
-
     pub(in crate::settings) fn gif_panel_for(
         &mut self,
         player: Entity<gif_player::Player>,
-        id_prefix: &'static str,
-        source: Option<Source>,
+        source: Source,
         win: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let available = source.as_ref().is_some_and(|s| s.points.len() >= 2);
-        player.update(cx, |player, cx| player.select(source, win, cx));
+        let available = source.points.len() >= 2;
+        player.update(cx, |player, cx| player.select(Some(source), win, cx));
         let export_player = player.clone();
         let export =
-            Button::new(SharedString::from(format!("{id_prefix}-export")))
+            Button::new("gif-modal-export")
                 .compact()
                 .primary()
                 .disabled(!available || self.exporting)

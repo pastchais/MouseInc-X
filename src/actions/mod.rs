@@ -63,7 +63,7 @@ pub(crate) fn volume_op(action: &Action) -> Option<VolumeOp> {
 pub fn dynamic(
     kind: DynamicMenuKind,
     cfg: &Config,
-    clipboard_items: &[String],
+    clipboard_items: &[std::sync::Arc<String>],
     clipboard_enabled: bool,
 ) -> Result<Vec<Page>> {
     match kind {
@@ -222,7 +222,7 @@ mod tests {
             dynamic(
                 DynamicMenuKind::ClipboardHistory,
                 &cfg,
-                &["old".into()],
+                &[std::sync::Arc::new("old".into())],
                 true
             )
             .is_err()

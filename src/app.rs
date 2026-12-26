@@ -823,6 +823,7 @@ impl App {
             || app_policy_changed;
         let radial_changed = full
             || privacy_changed
+            || module_listener_changed(previous_config, &self.cfg, ModuleId::ClipboardTools)
             || radial_config_changed
             || theme_changed
             || app_policy_changed
@@ -1386,8 +1387,10 @@ impl App {
         hotkeys::side::cancel();
         crate::drag_tools::cancel();
         enhance::window_enhance::cancel();
-        self.radial
-            .set_clipboard_context(self.clipboard.items(&self.cfg), self.clipboard.listening());
+        self.radial.set_clipboard_context(
+            self.clipboard.snapshot(&self.cfg),
+            self.clipboard.listening(),
+        );
         self.radial.open(
             ctx,
             &self.cfg,
@@ -1929,6 +1932,7 @@ impl App {
                     supports_pet: true,
                     supports_recording_privacy: true,
                     supports_window_layouts: true,
+                    supports_layout_displays: true,
                     supports_changes: true,
                     config_revision: self.config_revision,
                     pet_error: self.pet.error.clone(),
@@ -2083,7 +2087,7 @@ impl App {
                 self.radial.close()?;
                 self.pointer.interrupt();
                 self.radial.set_clipboard_context(
-                    self.clipboard.items(&self.cfg),
+                    self.clipboard.snapshot(&self.cfg),
                     self.clipboard.listening(),
                 );
                 self.radial.open(

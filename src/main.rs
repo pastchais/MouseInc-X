@@ -16,6 +16,7 @@ pub mod ipc;
 mod mcp;
 mod modules;
 mod mouse_hook;
+mod native_dialog;
 mod pointer;
 mod presentation;
 mod radial;

@@ -60,15 +60,18 @@ struct Fired {
     rule: Option<SideShortcut>,
 }
 
+pub(crate) fn active_shortcut(rule: &crate::config::HotkeyRule) -> Option<SideShortcut> {
+    if !rule.valid || rule.actions.is_empty() {
+        return None;
+    }
+    SideShortcut::parse(&rule.keys)
+}
+
 fn actions_for(cfg: &Config, shortcut: SideShortcut) -> Option<&[Action]> {
     cfg.hotkeys
         .rules
         .iter()
-        .find(|rule| {
-            rule.valid
-                && !rule.actions.is_empty()
-                && SideShortcut::parse(&rule.keys) == Some(shortcut)
-        })
+        .find(|rule| active_shortcut(rule) == Some(shortcut))
         .map(|rule| rule.actions.as_slice())
 }
 
@@ -210,10 +213,7 @@ pub fn sync(owner: HWND, enabled: bool, cfg: &Config) -> bool {
             return false;
         }
         for rule in &cfg.hotkeys.rules {
-            if !rule.valid || rule.actions.is_empty() {
-                continue;
-            }
-            let Some(shortcut) = SideShortcut::parse(&rule.keys) else {
+            let Some(shortcut) = active_shortcut(rule) else {
                 continue;
             };
             let binding = state.buttons.entry(shortcut.button()).or_default();

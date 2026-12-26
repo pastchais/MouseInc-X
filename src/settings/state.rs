@@ -57,6 +57,7 @@ fn snapshot_config(cfg: &Config) -> Result<Value> {
     value["scenarios"] = serde_json::to_value(&cfg.scenarios)?;
     value["displays"] = serde_json::to_value(&cfg.displays)?;
     value["window_layouts"] = serde_json::to_value(&cfg.window_layouts)?;
+    value["layout_displays"] = serde_json::to_value(&cfg.layout_displays)?;
     value["panel_hotkey"] = Value::String(cfg.panel_hotkey.clone());
     Ok(value)
 }
@@ -592,6 +593,7 @@ pub struct Status {
     pub supports_pet: bool,
     pub supports_recording_privacy: bool,
     pub supports_window_layouts: bool,
+    pub supports_layout_displays: bool,
     pub pet_error: Option<String>,
     pub compatibility_error: Option<String>,
     module_switches: ModuleSwitches,
@@ -710,6 +712,7 @@ fn read_status(pipe: &mut Client, path: &std::path::Path) -> Result<Status> {
         supports_pet,
         supports_recording_privacy,
         supports_window_layouts,
+        supports_layout_displays,
         pet_error,
         paused,
         manual_paused,
@@ -734,6 +737,7 @@ fn read_status(pipe: &mut Client, path: &std::path::Path) -> Result<Status> {
         supports_pet,
         supports_recording_privacy,
         supports_window_layouts,
+        supports_layout_displays,
         pet_error,
         compatibility_error,
         module_switches,
@@ -794,6 +798,10 @@ fn check_core(status: &Status, draft: &Config) -> Result<()> {
     ensure!(
         status.supports_window_layouts || draft.window_layouts.is_empty(),
         "常驻核心不支持窗口布局快照，请先更新核心"
+    );
+    ensure!(
+        status.supports_layout_displays || draft.layout_displays.is_empty(),
+        "常驻核心不支持布局关联显示器，请先更新核心"
     );
     ensure!(
         status.supports_recording_privacy || draft.recording_privacy.is_none(),
@@ -1209,6 +1217,8 @@ pub struct RunningApp {
 }
 #[derive(Default)]
 pub struct Controls {
+    pub(super) input_check: Option<views::diagnosis::InputCheck>,
+    pub(super) repair_template: Option<(usize, usize, String)>,
     pub keyboard_chord: Option<String>,
     pub confirm_extension_delete: bool,
     pub scenario_preset: Option<String>,
@@ -1256,6 +1266,13 @@ impl CloseIntent {
     fn should_retry(&self, blocked: bool) -> bool {
         self.pending || (self.requested && !blocked)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreferenceTab {
+    Appearance,
+    Scenes,
+    Data,
 }
 
 pub struct Settings {
@@ -1327,10 +1344,10 @@ pub struct Settings {
     pub enabled_only: bool,
     pub last_theme: ThemeConfig,
     pub gesture_advanced: bool,
-    pub player: Entity<gif_player::Player>,
+    pub(super) gesture_cache: Option<views::gesture::ScopeCache>,
+    pub(super) packs_open: bool,
     pub exporting: bool,
-    pub gesture_preview: Option<(String, String)>,
-    pub gesture_gif: Option<(String, String)>,
+    pub gesture_gif: Option<gif_player::Source>,
     pub gif_modal_player: Option<Entity<gif_player::Player>>,
     pub recording_preview: bool,
     pub toast: Option<Toast>,
@@ -1350,6 +1367,8 @@ pub struct Settings {
     pub advanced: bool,
     pub reset: bool,
     pub config_advanced: bool,
+    pub(super) preference_tab: PreferenceTab,
+    pub(super) backups_open: bool,
     pub json: bool,
     pub json_cache: Option<SharedString>,
     pub(super) dialog_busy: bool,
@@ -1513,9 +1532,9 @@ impl Settings {
             legacy_error: None,
             last_theme,
             gesture_advanced: false,
-            player: cx.new(|_| gif_player::Player::new()),
+            gesture_cache: None,
+            packs_open: false,
             exporting: false,
-            gesture_preview: None,
             gesture_gif: None,
             gif_modal_player: None,
             recording_preview: false,
@@ -1536,6 +1555,8 @@ impl Settings {
             advanced: false,
             reset: false,
             config_advanced: false,
+            preference_tab: PreferenceTab::Appearance,
+            backups_open: false,
             json: false,
             json_cache: None,
             dialog_busy: false,
@@ -1731,7 +1752,6 @@ impl Settings {
             self.trial_app = None;
         }
         self.gesture_tab = usize::from(self.trial_app.is_none());
-        self.gesture_preview = None;
         self.recording_preview = false;
         self.draft = cfg;
         self.reset = false;
@@ -1760,6 +1780,10 @@ impl Settings {
         self.path_scan = None;
         self.layout_editor = None;
         self.jump_to = None;
+        if view != 4 {
+            self.gesture_cache = None;
+            self.packs_open = false;
+        }
         if self.view == search::BONGOCAT {
             self.pet_ui.reset();
         }
@@ -1771,10 +1795,11 @@ impl Settings {
             self.displays = None;
             self.enhance_display.clear();
         }
-        if view != 6 {
+        if self.view == 6 {
             self.json = false;
             self.json_cache = None;
             self.config_advanced = false;
+            self.backups_open = false;
             self.backups.clear();
             self.backup_error = None;
         }
@@ -1811,12 +1836,7 @@ impl Settings {
         {
             self.extensions_nav_open = true;
         }
-        if view == 6 {
-            self.refresh_backups();
-            self.storage_error = None;
-            self.submit(Job::RefreshLegacy);
-            self.submit(Job::InspectStorage);
-        }
+        self.preference_tab = PreferenceTab::Appearance;
         if view == search::ABOUT {
             self.maintenance.section = None;
             self.maintenance.startup = startup::inspect(&self.path);
@@ -1829,7 +1849,6 @@ impl Settings {
         self.removing = None;
         self.managing = false;
         self.enabled_only = false;
-        self.gesture_preview = None;
         self.gesture_drawing = false;
         self.clear_controls();
         self.reset = false;
@@ -1847,6 +1866,28 @@ impl Settings {
             }
         }
     }
+    pub(super) fn select_preference(&mut self, tab: PreferenceTab) {
+        if self.preference_tab == tab {
+            return;
+        }
+        self.preference_tab = tab;
+        self.clear_controls();
+        self.jump_to = None;
+        self.page_scroll.set_offset(Point::default());
+        self.reset = false;
+        self.storage_reset = false;
+        self.json = false;
+        self.json_cache = None;
+        self.config_advanced = false;
+        self.backups_open = false;
+        if tab == PreferenceTab::Data {
+            self.refresh_backups();
+            self.storage_error = None;
+            self.submit(Job::RefreshLegacy);
+            self.submit(Job::InspectStorage);
+        }
+    }
+
     pub fn refresh_backups(&mut self) {
         match config::backup::list(&self.path) {
             Ok(entries) => {
@@ -1974,6 +2015,10 @@ impl Settings {
         self.changes.take();
         self.app_list.invalidate();
         self.search_cache = None;
+        self.gesture_cache = None;
+        if let Some(check) = &mut self.controls.input_check {
+            check.cached = None;
+        }
         if let Some(palette) = &mut self.query {
             palette.reindex(&self.draft);
         }
@@ -2698,7 +2743,7 @@ impl Settings {
                         self.show_setup_completion = true;
                         self.go(0);
                     }
-                    if self.view == 6 {
+                    if self.view == 6 && self.preference_tab == PreferenceTab::Data {
                         self.refresh_backups();
                     }
                     self.poll = Instant::now();

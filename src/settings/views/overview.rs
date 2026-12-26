@@ -246,7 +246,7 @@ impl Settings {
             .into_iter()
             .filter(|&id| module_enabled(&self.draft, id))
             .count();
-        format!("已启用 {configured} / {installed}")
+        format!("已配置 {configured} / {installed}")
     }
 
     pub fn overview(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -325,7 +325,7 @@ impl Settings {
                 .child(self.tray_pins(w, cx));
         } else {
             let mut filter = segment_group(cx);
-            for (only, title) in [(false, "全部"), (true, "已启用")] {
+            for (only, title) in [(false, "全部"), (true, "已配置")] {
                 filter = filter.child(
                     segment_item(
                         format!("filter-{only}"),
@@ -346,11 +346,22 @@ impl Settings {
                     settings.go(8);
                     Ok(())
                 }))
-                .child(link_btn(cx, "setup", "起始配置", |settings| {
-                    settings.open_setup()?;
-                    settings.submit(Job::RefreshLegacy);
-                    Ok(())
-                }))
+                .child(
+                    Button::new("open-privacy")
+                        .compact()
+                        .label(if self.draft.recording_privacy.is_some() {
+                            "录屏保护中"
+                        } else {
+                            "录屏保护"
+                        })
+                        .on_click(cx.listener(|settings, _, window, cx| {
+                            settings.jump(
+                                search::Target::Setting(search::Setting::RecordingPrivacy),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
                 .child(manage);
         }
         if has_core {
@@ -362,7 +373,7 @@ impl Settings {
         } else {
             body = body.child(bar);
             if extensions.is_empty() {
-                return body.child(note("没有已启用的模块", cx));
+                return body.child(note("没有已配置的模块", cx));
             }
         }
         if !extensions.is_empty() {
@@ -421,7 +432,7 @@ impl Settings {
                     )
                     .child(PAGES[5])
                     .child(div().flex_1())
-                    .child(note(format!("{enabled} 项已启用"), cx))
+                    .child(note(format!("已配置 {enabled} 项"), cx))
                     .when_some(problem, |line, (id, label, issue)| {
                         line.child(self.exception_badge(id, label, issue, cx))
                     })

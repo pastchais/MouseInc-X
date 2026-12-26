@@ -59,6 +59,14 @@ impl SideShortcut {
         }
     }
 
+    pub(crate) fn conflicts_with_gesture(self, cfg: &Config) -> bool {
+        cfg.needs_listener(ModuleId::MouseGesture)
+            && cfg.needs_listener(ModuleId::Hotkeys)
+            && cfg.gesture.triggers.iter().any(|trigger| {
+                trigger.enabled && trigger.modifiers == 0 && trigger.button == self.button()
+            })
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::X1 => "侧键 X1 单击",

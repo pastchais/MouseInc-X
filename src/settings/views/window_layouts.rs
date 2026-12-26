@@ -13,6 +13,7 @@ pub(in crate::settings) enum LayoutEditor {
     Capture {
         windows: Vec<Candidate>,
         selected: BTreeSet<usize>,
+        associate: bool,
     },
     Restore {
         name: String,
@@ -25,26 +26,32 @@ pub(in crate::settings) enum LayoutEditor {
 }
 
 impl LayoutEditor {
-    fn open(config: &Config, name: Option<&str>) -> Result<Self> {
+    fn preview(config: &Config, name: &str, screens: Vec<Screen>) -> Result<Self> {
+        let slots = config.window_layouts.get(name).context("布局不存在")?;
         let windows = snapshot::candidates()?;
-        if let Some(name) = name {
-            let slots = config.window_layouts.get(name).context("布局不存在")?;
-            let screens = snapshot::screens()?;
-            let choices = snapshot::assignments(slots, &windows, &screens);
-            Ok(Self::Restore {
-                name: name.to_owned(),
-                windows,
-                screens,
-                choices,
-                picking: None,
-            })
-        } else {
-            Ok(Self::Capture {
-                windows,
-                selected: BTreeSet::new(),
-            })
+        let mut choices = snapshot::assignments(slots, &windows, &screens);
+        if let Some(linked) = config.layout_displays.get(name) {
+            snapshot::map_screens(slots, linked, &screens, &mut choices);
         }
+        Ok(Self::Restore {
+            name: name.to_owned(),
+            windows,
+            screens,
+            choices,
+            picking: None,
+        })
     }
+}
+
+fn associate_screens(cfg: &mut Config, name: &str) -> Result<()> {
+    let screens = snapshot::screens()?;
+    if let Some(previous) = snapshot::recommended(cfg, &screens) {
+        bail!("此组合已关联「{previous}」，请先取消原关联");
+    }
+    let linked =
+        snapshot::combination(&screens).context("当前显示器无法唯一识别，请手动选择布局")?;
+    cfg.layout_displays.insert(name.to_owned(), linked);
+    Ok(())
 }
 
 fn screen_label(id: &str) -> &str {
@@ -106,7 +113,28 @@ fn placement_preview(slot: &WindowSlot, screen: &Screen, cx: &App) -> Div {
 impl Settings {
     fn open_layout(&mut self, name: Option<&str>) -> Result<()> {
         self.draft.require_installed(ModuleId::WindowEnhance)?;
-        self.layout_editor = Some(LayoutEditor::open(&self.draft, name)?);
+        self.layout_editor = Some(if let Some(name) = name {
+            LayoutEditor::preview(&self.draft, name, snapshot::screens()?)?
+        } else {
+            LayoutEditor::Capture {
+                windows: snapshot::candidates()?,
+                selected: BTreeSet::new(),
+                associate: false,
+            }
+        });
+        self.page_scroll.set_offset(Point::default());
+        Ok(())
+    }
+
+    fn recommended_layout(&mut self) -> Result<()> {
+        self.draft.require_installed(ModuleId::WindowEnhance)?;
+        let screens = snapshot::screens()?;
+        let Some(name) = snapshot::recommended(&self.draft, &screens) else {
+            self.close_layout();
+            self.toast("当前屏幕组合未关联布局，请从列表选择");
+            return Ok(());
+        };
+        self.layout_editor = Some(LayoutEditor::preview(&self.draft, name, screens)?);
         self.page_scroll.set_offset(Point::default());
         Ok(())
     }
@@ -117,7 +145,12 @@ impl Settings {
     }
 
     fn save_layout(&mut self, name: &str) -> Result<()> {
-        let Some(LayoutEditor::Capture { windows, selected }) = &self.layout_editor else {
+        let Some(LayoutEditor::Capture {
+            windows,
+            selected,
+            associate,
+        }) = &self.layout_editor
+        else {
             bail!("请重新选择窗口")
         };
         ensure!(!name.is_empty(), "请填写布局名称");
@@ -132,6 +165,9 @@ impl Settings {
         let slots = snapshot::capture(windows, selected)?;
         let mut next = self.draft.clone();
         next.window_layouts.insert(name.to_owned(), slots);
+        if *associate {
+            associate_screens(&mut next, name)?;
+        }
         config::validate(&next)?;
         self.draft = next;
         self.close_layout();
@@ -178,18 +214,28 @@ impl Settings {
     }
 
     pub(super) fn layout_list(&self, cx: &Context<Self>) -> Div {
-        let mut group =
-            settings_group(cx).child(settings_row(cx).child(heading("窗口布局快照")).child(
-                button(cx, "capture-layout", "选择窗口", |settings| {
+        let mut group = settings_group(cx).child(
+            settings_row(cx)
+                .flex_wrap()
+                .child(heading("窗口布局快照"))
+                .when(!self.draft.window_layouts.is_empty(), |line| {
+                    line.child(
+                        button(cx, "match-layout", "恢复布局", Self::recommended_layout).primary(),
+                    )
+                })
+                .child(button(cx, "capture-layout", "选择窗口", |settings| {
                     settings.open_layout(None)
-                }),
-            ));
+                })),
+        );
         for (index, (name, slots)) in self.draft.window_layouts.iter().enumerate() {
             let target = name.clone();
+            let link = name.clone();
+            let displays = self.draft.layout_displays.get(name);
             let remove = name.clone();
             let removing =
                 matches!(&self.layout_editor, Some(LayoutEditor::Delete(title)) if title == name);
             let mut line = settings_row(cx)
+                .flex_wrap()
                 .border_t_1()
                 .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                 .child(note(format!("{} 个窗口", slots.len()), cx));
@@ -209,12 +255,27 @@ impl Settings {
                                 .window_layouts
                                 .remove(&remove)
                                 .context("布局已被移除")?;
+                            settings.draft.layout_displays.remove(&remove);
                             settings.close_layout();
                             Ok(())
                         },
                     ));
             } else {
                 line = line
+                    .child(button(
+                        cx,
+                        format!("link-layout-{index}"),
+                        displays.map_or_else(
+                            || "关联当前屏幕".to_owned(),
+                            |ids| format!("取消关联 · {} 屏", ids.len()),
+                        ),
+                        move |settings| {
+                            if settings.draft.layout_displays.remove(&link).is_none() {
+                                associate_screens(&mut settings.draft, &link)?;
+                            }
+                            Ok(())
+                        },
+                    ))
                     .child(button(
                         cx,
                         format!("restore-layout-{index}"),
@@ -254,10 +315,28 @@ impl Settings {
         let mut rows = settings_group(cx);
         match self.layout_editor.as_ref()? {
             LayoutEditor::Delete(_) => return None,
-            LayoutEditor::Capture { windows, selected } => {
+            LayoutEditor::Capture {
+                windows,
+                selected,
+                associate,
+            } => {
                 let (input, name) = input?;
                 head = head
                     .child(input)
+                    .child(pill_chip(
+                        cx,
+                        "link-new-layout",
+                        "关联当前屏幕",
+                        *associate,
+                        |settings| {
+                            if let Some(LayoutEditor::Capture { associate, .. }) =
+                                &mut settings.layout_editor
+                            {
+                                *associate = !*associate;
+                            }
+                            Ok(())
+                        },
+                    ))
                     .child(button(cx, "refresh-layout", "刷新", |settings| {
                         settings.open_layout(None)
                     }))
@@ -317,9 +396,16 @@ impl Settings {
                     .filter(|choice| choice.window.is_some())
                     .count();
                 let name = name.clone();
+                let recommended =
+                    snapshot::recommended(&self.draft, screens) == Some(name.as_str());
+                let label = if recommended {
+                    "当前组合推荐"
+                } else {
+                    "预览恢复"
+                };
                 head = head
                     .child(
-                        heading(format!("预览恢复 · {name}"))
+                        heading(format!("{label} · {name}"))
                             .flex_1()
                             .min_w_0()
                             .truncate(),
@@ -357,9 +443,9 @@ impl Settings {
                             .truncate()
                             .child(format!("{}. {label}", index + 1)),
                     );
-                    if !screens.iter().any(|monitor| monitor.name == slot.monitor) {
+                    if display.name != slot.monitor {
                         details = details.child(note(
-                            format!("{} 已断开，已重新排列", screen_label(&slot.monitor)),
+                            format!("原屏幕 {} · 已重新排列", screen_label(&slot.monitor)),
                             cx,
                         ));
                     }

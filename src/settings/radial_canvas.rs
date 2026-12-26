@@ -15,6 +15,7 @@ fn item_icon(item: &RadialItem) -> &'static [u8] {
     let action = match item {
         RadialItem::Action { action, .. } => action,
         RadialItem::Window { .. } => return window,
+        RadialItem::Clipboard { .. } => return clipboard,
         RadialItem::DynamicSubMenu { kind, .. } => {
             return match kind {
                 DynamicMenuKind::ActiveWindows => window,

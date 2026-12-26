@@ -697,7 +697,6 @@ impl Settings {
             crate::diagnostics::record(crate::diagnostics::Event::GestureTrial);
             self.gesture_drawing = false;
             self.recording_preview = self.gesture_points.len() >= 2;
-            self.gesture_preview = None;
             cx.notify();
         }
     }
@@ -776,7 +775,6 @@ impl Settings {
                 cx.listener(move |s, e: &MouseDownEvent, _, cx| {
                     s.gesture_drawing = true;
                     s.recording_preview = false;
-                    s.gesture_preview = None;
                     s.gesture_points.clear();
                     s.gesture_points
                         .push(local_of(down_origin.get(), e.position));
@@ -788,7 +786,6 @@ impl Settings {
                 cx.listener(move |s, e: &MouseDownEvent, _, cx| {
                     s.gesture_drawing = true;
                     s.recording_preview = false;
-                    s.gesture_preview = None;
                     s.gesture_points.clear();
                     s.gesture_points
                         .push(local_of(rdown_origin.get(), e.position));
@@ -837,7 +834,6 @@ impl Settings {
                         s.gesture_drawing = false;
                         s.gesture_points.clear();
                         s.recording_preview = false;
-                        s.gesture_preview = None;
                         cx.notify();
                     })),
             );
@@ -855,6 +851,41 @@ impl Settings {
     ) -> Div {
         let mut panel = self.trial_board(trial, cx);
         let points = &self.gesture_points;
+        if let Some((scope, index, sign)) = self.controls.repair_template.clone() {
+            let count = edit::reference_count(&self.draft.gesture, &sign);
+            let impact = edit::reference_scope(&self.draft.gesture, &sign);
+            return panel
+                .child(heading(format!("补画模板 · {sign}")))
+                .child(note(format!("共 {count} 条规则 · {impact}"), cx))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .child(button(cx, "cancel-repair", "取消", move |settings| {
+                            settings.open_gesture_rule(scope, Some(index));
+                            Ok(())
+                        }))
+                        .child(
+                            button(
+                                cx,
+                                "save-repair",
+                                format!("修复 {count} 条规则"),
+                                move |settings| {
+                                    edit::repair_template(
+                                        &mut settings.draft.gesture,
+                                        scope,
+                                        index,
+                                        &sign,
+                                        &settings.gesture_points,
+                                    )?;
+                                    settings.open_gesture_rule(scope, Some(index));
+                                    settings.toast(format!("已补画「{sign}」"));
+                                    Ok(())
+                                },
+                            )
+                            .primary(),
+                        ),
+                );
+        }
         let selected = self.gesture_template;
         let current = selected
             .and_then(|i| self.draft.gesture.templates.get(i))
@@ -932,7 +963,8 @@ impl Settings {
         if let (Some(index), Some(sign)) = (selected, current) {
             let count = edit::reference_count(&self.draft.gesture, &sign);
             if count > 0 {
-                panel = panel.child(note(format!("引用此模板的规则 · {count}"), cx));
+                let scope = edit::reference_scope(&self.draft.gesture, &sign);
+                panel = panel.child(note(format!("{count} 条引用 · {scope}"), cx));
             }
             let local =
                 edit::binding_index(edit::rules(&self.draft.gesture, selected_scope), &sign);

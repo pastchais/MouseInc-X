@@ -182,7 +182,9 @@ impl Icons {
                 lines(&[(7, 16), (4, 16), (4, 3), (15, 3), (15, 6)]);
                 lines(&[(8, 7), (20, 7), (20, 21), (8, 21), (8, 7)]);
             }
-            Some(PasteSnippet { .. } | SendKeys { .. }) => {
+            _ if matches!(action, Some(PasteSnippet { .. } | SendKeys { .. }))
+                || matches!(item, RadialItem::Clipboard { .. }) =>
+            {
                 lines(&[(8, 5), (5, 5), (5, 21), (19, 21), (19, 5), (16, 5)]);
                 lines(&[(9, 3), (15, 3), (15, 7), (9, 7), (9, 3)]);
                 lines(&[(9, 12), (15, 12)]);

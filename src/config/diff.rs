@@ -235,6 +235,7 @@ fn label(key: &str) -> &str {
         "monitor_brightness" => "Shift 调节显示器亮度",
         "taskbar_switch" => "任务栏滚轮切换窗口",
         "window_layouts" => "窗口布局快照",
+        "layout_displays" => "布局关联的显示器",
         "program" => "程序路径",
         "class_name" => "窗口类",
         "work" => "屏幕工作区",

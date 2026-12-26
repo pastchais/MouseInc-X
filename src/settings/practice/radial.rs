@@ -120,7 +120,9 @@ impl Practice {
         };
         let label = item.label().to_owned();
         let pages = match item {
-            RadialItem::Action { .. } | RadialItem::Window { .. } => {
+            RadialItem::Action { .. }
+            | RadialItem::Window { .. }
+            | RadialItem::Clipboard { .. } => {
                 overlay.hide();
                 desktop.status(&format!("练习选中 · {label}"))?;
                 return Ok(false);

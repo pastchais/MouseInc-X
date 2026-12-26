@@ -1,4 +1,5 @@
 //! 暂存舱的内存模型：只保存路径、链接或文本引用，不复制原文件。
+use super::relocate::Change;
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::HashSet,
@@ -108,13 +109,19 @@ impl ItemKind {
         Ok(Self::Text(text))
     }
 
-    fn key(&self) -> String {
-        match self {
-            Self::File(path) => format!("f:{}", path.as_os_str().to_string_lossy().to_lowercase()),
-            Self::Link(url) => format!("l:{}", url.as_str()),
-            Self::Text(text) => format!("t:{text}"),
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(left), Self::File(right)) => same_path(left, right),
+            _ => self == other,
         }
     }
+}
+
+pub(super) fn same_path(left: &Path, right: &Path) -> bool {
+    let left = left.to_string_lossy();
+    let right = right.to_string_lossy();
+    left.eq_ignore_ascii_case(&right)
+        || ((!left.is_ascii() || !right.is_ascii()) && left.to_lowercase() == right.to_lowercase())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,6 +215,7 @@ pub(super) struct PushReport {
 pub(super) struct Stage {
     items: Vec<StagedItem>,
     next_id: u64,
+    relocated: Vec<Change>,
 }
 
 impl Stage {
@@ -215,6 +223,7 @@ impl Stage {
         Self {
             items: Vec::new(),
             next_id: 1,
+            relocated: Vec::new(),
         }
     }
 
@@ -236,8 +245,7 @@ impl Stage {
 
     #[cfg(test)]
     pub fn push(&mut self, kind: ItemKind) -> PushOutcome {
-        let key = kind.key();
-        if self.items.iter().any(|item| item.kind.key() == key) {
+        if self.items.iter().any(|item| item.kind.same(&kind)) {
             return PushOutcome::Duplicate;
         }
         if self.items.len() >= MAX_ITEMS {
@@ -269,10 +277,12 @@ impl Stage {
             .items
             .iter()
             .position(|item| item.id == id && !item.locked)?;
+        self.relocated.retain(|change| change.id != id);
         Some(self.items.remove(index))
     }
 
     pub fn clear(&mut self) -> Vec<StagedItem> {
+        self.relocated.clear();
         std::mem::take(&mut self.items)
     }
 
@@ -280,8 +290,7 @@ impl Stage {
     pub fn push_many_unchecked(&mut self, kinds: impl IntoIterator<Item = ItemKind>) -> PushReport {
         let mut report = PushReport::default();
         for kind in kinds {
-            let key = kind.key();
-            if self.items.iter().any(|item| item.kind.key() == key) {
+            if self.items.iter().any(|item| item.kind.same(&kind)) {
                 report.duplicates += 1;
                 continue;
             }
@@ -307,6 +316,64 @@ impl Stage {
             .iter()
             .filter_map(|item| item.path().map(|p| (item.id, p.to_path_buf())))
             .collect()
+    }
+
+    pub fn can_undo_relocation(&self) -> bool {
+        !self.relocated.is_empty()
+    }
+
+    pub fn relocate(&mut self, changes: Vec<Change>) -> Result<()> {
+        self.update_paths(&changes, false)?;
+        self.relocated = changes;
+        Ok(())
+    }
+
+    pub fn undo_relocation(&mut self) -> Result<()> {
+        let changes = std::mem::take(&mut self.relocated);
+        if let Err(error) = self.update_paths(&changes, true) {
+            self.relocated = changes;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn update_paths(&mut self, changes: &[Change], undo: bool) -> Result<()> {
+        ensure!(!changes.is_empty(), "没有可更新的引用");
+        let mut updates = Vec::with_capacity(changes.len());
+        for change in changes {
+            let (before, after) = if undo {
+                (&change.to, &change.from)
+            } else {
+                (&change.from, &change.to)
+            };
+            let index = self
+                .items
+                .iter()
+                .position(|item| {
+                    item.id == change.id
+                        && (undo || item.missing)
+                        && item.path() == Some(before.as_path())
+                })
+                .context("暂存内容已变化，请重新预览")?;
+            ensure!(
+                !self
+                    .items
+                    .iter()
+                    .filter_map(StagedItem::path)
+                    .any(|path| same_path(path, after))
+                    && !updates
+                        .iter()
+                        .any(|(slot, path): &(usize, &PathBuf)| *slot == index
+                            || same_path(path, after)),
+                "新路径已暂存，请重新选择"
+            );
+            updates.push((index, after));
+        }
+        for (index, path) in updates {
+            self.items[index].kind = ItemKind::File(path.clone());
+            self.items[index].missing = undo;
+        }
+        Ok(())
     }
 
     /// 应用后台线程返回的文件存在性检查结果，返回是否有状态变化。

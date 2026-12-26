@@ -506,6 +506,34 @@ pub fn validate(cfg: &Config) -> Result<()> {
     cfg.gesture.validate_triggers()?;
     cfg.window_enhance.snap.validate()?;
     ensure!(cfg.window_layouts.len() <= 32, "最多可保存 32 个窗口布局");
+    let mut combinations = std::collections::BTreeSet::new();
+    for (name, displays) in &cfg.layout_displays {
+        ensure!(
+            cfg.window_layouts.contains_key(name),
+            "关联的布局「{name}」不存在"
+        );
+        ensure!(
+            (1..=64).contains(&displays.len())
+                && displays
+                    .iter()
+                    .all(
+                        |(screen, device)| [screen, device].into_iter().all(|value| !value
+                            .trim()
+                            .is_empty()
+                            && value.len() <= 1024
+                            && !value.chars().any(char::is_control))
+                    ),
+            "布局「{name}」的显示器信息无效"
+        );
+        let ids = displays
+            .values()
+            .map(|id| id.to_ascii_lowercase())
+            .collect::<std::collections::BTreeSet<_>>();
+        ensure!(
+            ids.len() == displays.len() && combinations.insert(ids),
+            "布局「{name}」的显示器组合重复"
+        );
+    }
     for (name, slots) in &cfg.window_layouts {
         ensure!(
             !name.trim().is_empty()
@@ -690,11 +718,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
             if rule.valid && !rule.actions.is_empty() {
                 ensure!(side_keys.insert(side), "{}已有绑定", side.label());
                 ensure!(
-                    !cfg.needs_listener(ModuleId::MouseGesture)
-                        || !cfg.needs_listener(ModuleId::Hotkeys)
-                        || !cfg.gesture.triggers.iter().any(|trigger| trigger.enabled
-                            && trigger.modifiers == 0
-                            && trigger.button == side.button()),
+                    !side.conflicts_with_gesture(cfg),
                     "{}与手势触发键冲突，请停用其中一个绑定",
                     side.label()
                 );

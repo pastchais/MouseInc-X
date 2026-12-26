@@ -7,9 +7,13 @@ use crate::settings::gif_player::Source;
 use crate::settings::schemes;
 use component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::base::ScrollBounce;
-use std::collections::BTreeMap;
+use std::{
+    cell::{Cell, OnceCell},
+    collections::BTreeMap,
+    rc::Rc,
+};
 
-fn mouse_button_label(button: GestureButton) -> &'static str {
+pub(super) fn mouse_button_label(button: GestureButton) -> &'static str {
     match button {
         GestureButton::Right => "鼠标右键",
         GestureButton::Middle => "鼠标中键",
@@ -18,13 +22,13 @@ fn mouse_button_label(button: GestureButton) -> &'static str {
     }
 }
 
-const MOUSE_BUTTONS: [GestureButton; 4] = [
+pub(super) const MOUSE_BUTTONS: [GestureButton; 4] = [
     GestureButton::Right,
     GestureButton::X1,
     GestureButton::X2,
     GestureButton::Middle,
 ];
-const MODIFIERS: [(u8, &str); 4] = [
+pub(super) const MODIFIERS: [(u8, &str); 4] = [
     (trigger::CTRL, "Ctrl"),
     (trigger::SHIFT, "Shift"),
     (trigger::ALT, "Alt"),
@@ -71,6 +75,81 @@ enum GestureRow {
     Template(usize),
 }
 
+#[derive(Clone, Copy)]
+struct Similarity {
+    selected: usize,
+    matched: Option<(usize, f32)>,
+}
+
+pub(in crate::settings) struct ScopeCache {
+    scope: usize,
+    effective: Rc<BTreeMap<String, resolver::ResolvedRule>>,
+    filter: String,
+    rows: Rc<Vec<GestureRow>>,
+    packs: OnceCell<Vec<Result<String, String>>>,
+    similarity: Cell<Option<Similarity>>,
+}
+
+impl ScopeCache {
+    fn list<'a>(cache: &'a mut Option<Self>, cfg: &Config, scope: usize, filter: &str) -> &'a Self {
+        if cache.as_ref().is_some_and(|entry| entry.scope != scope) {
+            *cache = None;
+        }
+        let entry = cache.get_or_insert_with(|| Self {
+            scope,
+            effective: Rc::new(resolver::resolve_scope(cfg, scope)),
+            filter: String::new(),
+            rows: Rc::default(),
+            packs: OnceCell::new(),
+            similarity: Cell::new(None),
+        });
+        if entry.filter != filter || entry.rows.is_empty() {
+            entry.filter = filter.to_owned();
+            entry.rows = Rc::new(gesture_rows(&cfg.gesture, scope, &entry.effective, filter));
+        }
+        entry
+    }
+
+    fn similar(&self, gesture: &config::GestureConfig, index: usize) -> Option<(usize, f32)> {
+        if let Some(last) = self.similarity.get().filter(|last| last.selected == index) {
+            return last.matched;
+        }
+        let selected = gesture.templates.get(index)?;
+        let scores = recognizer::recognize(&selected.points, &gesture.templates);
+        let matched = edit::similar_template(
+            &selected.sign,
+            &scores,
+            recognizer::threshold(gesture.sensitive),
+        )
+        .and_then(|candidate| {
+            let target = gesture
+                .templates
+                .iter()
+                .position(|template| template.sign == candidate.sign)?;
+            Some((target, candidate.score))
+        });
+        self.similarity.set(Some(Similarity {
+            selected: index,
+            matched,
+        }));
+        matched
+    }
+}
+
+fn contains_filter(label: &str, filter: &str) -> bool {
+    if label.contains(filter) {
+        return true;
+    }
+    if label.is_ascii() {
+        return filter.is_ascii()
+            && label
+                .as_bytes()
+                .windows(filter.len())
+                .any(|part| part.eq_ignore_ascii_case(filter.as_bytes()));
+    }
+    label.chars().any(char::is_uppercase) && label.to_lowercase().contains(filter)
+}
+
 fn gesture_rows(
     gesture: &config::GestureConfig,
     scope: usize,
@@ -79,8 +158,8 @@ fn gesture_rows(
 ) -> Vec<GestureRow> {
     let matches = |rule: &GestureRule| {
         filter.is_empty()
-            || rule.sign.to_lowercase().contains(filter)
-            || rule.name.to_lowercase().contains(filter)
+            || contains_filter(&rule.sign, filter)
+            || contains_filter(&rule.name, filter)
     };
     let rules = edit::rules(gesture, scope);
     let mut rows = Vec::with_capacity(rules.len() + gesture.templates.len() + 2);
@@ -109,7 +188,7 @@ fn gesture_rows(
     }
     rows.push(GestureRow::TemplateHeading);
     for (index, template) in gesture.templates.iter().enumerate() {
-        if filter.is_empty() || template.sign.to_lowercase().contains(filter) {
+        if contains_filter(&template.sign, filter) {
             rows.push(GestureRow::Template(index));
         }
     }
@@ -117,7 +196,7 @@ fn gesture_rows(
 }
 
 impl Settings {
-    fn trigger_editor(&self, scope: usize, cx: &Context<Self>) -> Div {
+    pub(in crate::settings) fn trigger_editor(&self, scope: usize, cx: &Context<Self>) -> Div {
         let gesture = &self.draft.gesture;
         let target = scope
             .checked_sub(1)
@@ -243,14 +322,6 @@ impl Settings {
                     )))
                     .child(assignment),
             );
-            if binding.enabled
-                && binding.button == GestureButton::Right
-                && binding.modifiers & trigger::ALT != 0
-                && self.draft.window_enhance.alt_resize
-                && self.draft.needs_listener(ModuleId::WindowEnhance)
-            {
-                editor = editor.child(note("与窗口增强的 Alt + 右键缩放冲突", cx));
-            }
         }
         editor
     }
@@ -280,7 +351,6 @@ impl Settings {
             self.controls.inputs.remove("新的应用组名称");
             self.controls.selects.remove("gesture-scope");
             self.controls.inputs.remove("匹配进程如 chrome.exe");
-            self.gesture_preview = None;
             self.recording_preview = self.gesture_points.len() >= 2;
             return;
         }
@@ -362,7 +432,6 @@ impl Settings {
         self.draft = plan.draft;
         self.gesture_rule = None;
         self.gesture_template = None;
-        self.gesture_preview = None;
         self.clear_controls();
         self.commit_replaced(before, label);
         Ok(())
@@ -376,7 +445,6 @@ impl Settings {
             self.gesture_points.clear();
         }
         self.gesture_drawing = false;
-        self.gesture_preview = None;
         self.recording_preview = false;
         self.clear_controls();
     }
@@ -420,13 +488,13 @@ impl Settings {
                 cx.notify();
             }))
     }
-    fn preview_rule(&mut self, sign: &str, name: &str) {
-        self.gesture_preview = Some((sign.to_owned(), name.to_owned()));
-        self.recording_preview = false;
-    }
     fn open_gif_preview(&mut self, sign: &str, name: &str, cx: &mut Context<Self>) {
-        self.gesture_gif = Some((sign.to_owned(), name.to_owned()));
-        self.preview_rule(sign, name);
+        self.gesture_gif = Some(Source {
+            sign: sign.to_owned(),
+            label: name.to_owned(),
+            points: self.template_points(sign).to_vec(),
+            theme: self.draft.theme.clone(),
+        });
         cx.notify();
     }
     fn gif_thumb(
@@ -451,8 +519,7 @@ impl Settings {
     }
     pub(in crate::settings) fn gif_modal(
         &mut self,
-        sign: String,
-        name: String,
+        source: Source,
         win: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -460,18 +527,12 @@ impl Settings {
             self.gif_modal_player = Some(cx.new(|_| gif_player::Player::new()));
         }
         let player = self.gif_modal_player.clone().unwrap();
-        let source = Some(Source {
-            sign: sign.clone(),
-            label: name.clone(),
-            points: self.template_points(&sign).to_vec(),
-            theme: self.draft.theme.clone(),
-        });
-        let panel = self.gif_panel_for(player, "gif-modal", source, win, cx);
-        let title = if name.is_empty() {
-            sign.clone()
+        let title = if source.label.is_empty() {
+            source.sign.clone()
         } else {
-            format!("{sign} · {name}")
+            format!("{} · {}", source.sign, source.label)
         };
+        let panel = self.gif_panel_for(player, source, win, cx);
         let close = Button::new("gif-modal-close")
             .compact()
             .label("关闭")
@@ -533,7 +594,6 @@ impl Settings {
     }
     fn preview_source(
         &self,
-        rules: &[GestureRule],
         effective: &BTreeMap<String, resolver::ResolvedRule>,
         trial: &Trial,
         cx: &App,
@@ -573,34 +633,12 @@ impl Settings {
                 theme,
             });
         }
-        let (sign, label) = self
-            .gesture_preview
-            .clone()
-            .or_else(|| {
-                self.gesture_rule
-                    .and_then(|i| rules.get(i))
-                    .or_else(|| rules.first())
-                    .map(|r| (r.sign.clone(), r.name.clone()))
-            })
-            .or_else(|| {
-                self.draft
-                    .gesture
-                    .templates
-                    .first()
-                    .map(|t| (t.sign.clone(), String::new()))
-            })?;
-        Some(Source {
-            points: self.template_points(&sign).to_vec(),
-            sign,
-            label,
-            theme,
-        })
+        None
     }
 
     fn preview_row(&self, sign: &str, name: &str, cx: &Context<Self>) -> impl IntoElement + use<> {
         let hover_bg = cx.theme().accent;
-        let key = (sign.to_string(), name.to_string());
-        let click = key.clone();
+        let click = (sign.to_string(), name.to_string());
         row()
             .id(SharedString::from(format!("preview-{sign}")))
             .p_2()
@@ -617,12 +655,6 @@ impl Settings {
                 cx,
             ))
             .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
-            .on_hover(cx.listener(move |s, on, _, cx| {
-                if *on && s.gesture_tab == 0 && !s.gesture_drawing && !s.recording_preview {
-                    s.preview_rule(&key.0, &key.1);
-                    cx.notify();
-                }
-            }))
             .on_click(cx.listener(move |s, _, _, cx| {
                 s.open_gif_preview(&click.0, &click.1, cx);
             }))
@@ -753,12 +785,42 @@ impl Settings {
     fn gesture_packs(&self, selected_scope: usize, cx: &Context<Self>) -> Div {
         let mut packs = col().gap_2();
         if selected_scope == 0 {
+            packs = packs.child(row().child(link_btn(
+                cx,
+                "toggle-gesture-packs",
+                if self.packs_open {
+                    "收起手势包"
+                } else {
+                    "手势包 ›"
+                },
+                |state| {
+                    state.packs_open = !state.packs_open;
+                    state.pending_global_pack = None;
+                    Ok(())
+                },
+            )));
+        }
+        if selected_scope == 0 && self.packs_open {
+            let statuses = self
+                .gesture_cache
+                .as_ref()
+                .expect("手势列表")
+                .packs
+                .get_or_init(|| {
+                    schemes::Pack::ALL
+                        .into_iter()
+                        .map(|pack| {
+                            self.global_pack_status(pack)
+                                .map_err(|error| error.to_string())
+                        })
+                        .collect()
+                });
             let mut pack_list = col().gap_1();
-            for pack in schemes::Pack::ALL {
+            for (pack, status) in schemes::Pack::ALL.into_iter().zip(statuses) {
                 let label = pack.label();
                 let title = format!("{} · {} 条", label, schemes::rule_count(pack));
-                let status = match self.global_pack_status(pack) {
-                    Ok(status) => note(status, cx),
+                let status = match status {
+                    Ok(status) => note(status.clone(), cx),
                     Err(error) => {
                         note(format!("预览失败：{error:#}"), cx).text_color(cx.theme().danger)
                     }
@@ -788,7 +850,7 @@ impl Settings {
                         .child(note(examples, cx)),
                 );
             }
-            packs = packs.child(heading("手势包")).child(pack_list);
+            packs = packs.child(pack_list);
             if let Some(pack) = self.pending_global_pack {
                 let mut confirmation = col().gap_2();
                 match self.global_pack_preview(pack) {
@@ -874,17 +936,7 @@ impl Settings {
 
     fn similar_template_link(&self, index: usize, cx: &Context<Self>) -> Option<Div> {
         let gesture = &self.draft.gesture;
-        let selected = &gesture.templates[index];
-        let scores = recognizer::recognize(&selected.points, &gesture.templates);
-        let similar = edit::similar_template(
-            &selected.sign,
-            &scores,
-            recognizer::threshold(gesture.sensitive),
-        )?;
-        let target = gesture
-            .templates
-            .iter()
-            .position(|template| template.sign == similar.sign)?;
+        let (target, score) = self.gesture_cache.as_ref()?.similar(gesture, index)?;
         Some(
             row().min_w_0().child(
                 link_btn(
@@ -892,8 +944,8 @@ impl Settings {
                     "similar-template",
                     format!(
                         "相似轨迹 · {}（{:.0}%）",
-                        similar.sign,
-                        similar.score * 100.
+                        gesture.templates[target].sign,
+                        score * 100.
                     ),
                     move |settings| {
                         settings.trial_app = None;
@@ -925,46 +977,46 @@ impl Settings {
                 right = right.child(note(format!("共享组修改将影响 {}", apps.join("、")), cx));
             }
         }
-        let mut sign_options = edit::signs(&self.draft.gesture);
-        let sign_idx = sign_options
-            .iter()
-            .position(|sign| sign.eq_ignore_ascii_case(&rule.sign))
-            .unwrap_or_else(|| {
-                sign_options.push(rule.sign.clone());
-                sign_options.len() - 1
-            });
-        let opts_clone = sign_options.clone();
         let name = self.input(
             "手势规则名称",
             rule.name.clone(),
             win,
             cx,
             move |s, v| {
-                s.gesture_preview = None;
                 edit::rules_mut(&mut s.draft.gesture, selected_scope)[rule_idx].name = v;
             },
         );
-        let sign = self.select(
-            "gesture-sign",
-            sign_options,
-            sign_idx,
-            win,
-            cx,
-            move |s, i| {
-                s.gesture_preview = None;
-                let enabled = edit::rules(&s.draft.gesture, selected_scope)[rule_idx].valid;
-                if let Err(error) = edit::update_binding(
-                    &mut s.draft.gesture,
-                    selected_scope,
-                    rule_idx,
-                    &opts_clone[i],
-                    enabled,
-                ) {
-                    s.controls.selects.remove("gesture-sign");
-                    s.error = error.to_string();
-                }
-            },
-        );
+        let sign = self.existing_select("gesture-sign").unwrap_or_else(|| {
+            let mut sign_options = edit::signs(&self.draft.gesture);
+            let sign_idx = sign_options
+                .iter()
+                .position(|sign| sign.eq_ignore_ascii_case(&rule.sign))
+                .unwrap_or_else(|| {
+                    sign_options.push(rule.sign.clone());
+                    sign_options.len() - 1
+                });
+            let opts_clone = sign_options.clone();
+            self.select(
+                "gesture-sign",
+                sign_options,
+                sign_idx,
+                win,
+                cx,
+                move |s, i| {
+                    let enabled = edit::rules(&s.draft.gesture, selected_scope)[rule_idx].valid;
+                    if let Err(error) = edit::update_binding(
+                        &mut s.draft.gesture,
+                        selected_scope,
+                        rule_idx,
+                        &opts_clone[i],
+                        enabled,
+                    ) {
+                        s.controls.selects.remove("gesture-sign");
+                        s.error = error.to_string();
+                    }
+                },
+            )
+        });
         right = right.child(
             row()
                 .child(div().flex_1().min_w_0().child(name))
@@ -998,7 +1050,7 @@ impl Settings {
                 .rounded_md()
                 .border_1()
                 .border_color(cx.theme().border)
-                .child(gesture_canvas::trace_preview_animated(points, false, cx))
+                .child(gesture_canvas::trace_preview(points, false, cx))
                 .child(div().absolute().top(px(8.)).right(px(8.)).child(button(
                     cx,
                     "gesture-redraw",
@@ -1020,6 +1072,37 @@ impl Settings {
                     .on_click(cx.listener(move |state, _, _, cx| {
                         state.open_gif_preview(&sign, &label, cx);
                     })),
+            );
+        } else if edit::wheel_index(&rule.sign).is_none() {
+            let missing = rule.sign.clone();
+            let impact = edit::reference_scope(&self.draft.gesture, &missing);
+            right = right.child(
+                col()
+                    .gap_1()
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .child(
+                                heading(format!("缺少模板 · {missing}"))
+                                    .text_color(cx.theme().danger),
+                            )
+                            .child(button(
+                                cx,
+                                "gesture-repair",
+                                "按原标识补画",
+                                move |settings| {
+                                    settings.trial_app = None;
+                                    settings.choose_template(None);
+                                    settings.controls.repair_template =
+                                        Some((selected_scope, rule_idx, missing.clone()));
+                                    Ok(())
+                                },
+                            )),
+                    )
+                    .child(note(
+                        format!("补画影响：{impact}。改绑仅修改当前规则。"),
+                        cx,
+                    )),
             );
         }
         right = right.child(binding);
@@ -1185,8 +1268,6 @@ impl Settings {
             labels = labels.child(note("旧版待适配", cx).text_color(cx.theme().danger));
         }
         let hover_bg = cx.theme().accent;
-        let sign = rule.sign.clone();
-        let name = rule.name.clone();
         let entry = row()
             .id(("grule-row", index))
             .px_2()
@@ -1203,16 +1284,6 @@ impl Settings {
             .when(!selected, move |entry| {
                 entry.hover(move |entry| entry.bg(hover_bg))
             })
-            .on_hover(cx.listener(move |state, on, _, cx| {
-                if *on
-                    && state.gesture_tab == 0
-                    && !state.recording_preview
-                    && !state.gesture_drawing
-                {
-                    state.preview_rule(&sign, &name);
-                    cx.notify();
-                }
-            }))
             .on_click(cx.listener(move |state, _, _, cx| {
                 if state.gesture_tab != 1 || state.gesture_rule != Some(index) {
                     state.choose_rule(Some(index));
@@ -1366,7 +1437,6 @@ impl Settings {
             .unwrap_or(0)
             .min(self.draft.gesture.app_groups.len());
         self.gesture_scope = Some(selected_scope);
-        let effective = std::rc::Rc::new(resolver::resolve_scope(&self.draft, selected_scope));
         let rule_count = edit::rules(&self.draft.gesture, selected_scope).len();
         self.gesture_template = self
             .gesture_template
@@ -1390,6 +1460,7 @@ impl Settings {
                         Ok(())
                     },
                 ))
+                .child(self.diagnosis_button(None, cx))
                 .child(div().mx(px(8.)).w(px(1.)).h(px(20.)).bg(cx.theme().border))
                 .child("显示轨迹")
                 .child(toggle(
@@ -1500,6 +1571,9 @@ impl Settings {
                 .flex_1(),
             );
         header = header.child(scopes.child(div().flex_1()).child(tabs));
+        if let Some(panel) = self.input_diagnosis(win, cx) {
+            header = header.child(panel);
+        }
         if self.gesture_groups_open {
             header = header.child(self.gesture_groups(selected_scope, win, cx));
         }
@@ -1533,7 +1607,14 @@ impl Settings {
 
         let scope_rules = edit::rules(&self.draft.gesture, selected_scope);
 
-        let rows = gesture_rows(&self.draft.gesture, selected_scope, &effective, &filter);
+        let cached = ScopeCache::list(
+            &mut self.gesture_cache,
+            &self.draft,
+            selected_scope,
+            &filter,
+        );
+        let effective = cached.effective.clone();
+        let rows = cached.rows.clone();
         let selected = match (self.gesture_template, self.gesture_rule) {
             (Some(index), _) => Some(GestureRow::Template(index)),
             _ if self.gesture_tab == 0 && filter.is_empty() => Some(GestureRow::TemplateHeading),
@@ -1624,10 +1705,11 @@ impl Settings {
             let app_rules = self
                 .trial_app
                 .as_deref()
+                .filter(|_| !self.gesture_drawing && !self.gesture_points.is_empty())
                 .map(|app| resolver::resolve(&self.draft, Some(app)));
             let trial_rules = app_rules.as_ref().unwrap_or(&effective);
             let resolved = trial.select_binding(trial_rules);
-            let source = self.preview_source(scope_rules, trial_rules, &trial, cx);
+            let source = self.preview_source(trial_rules, &trial, cx);
             right = right.child(self.gesture_pad(selected_scope, &trial, resolved, win, cx));
             if self.gesture_points.is_empty()
                 && let Some(index) = self.gesture_template
@@ -1635,37 +1717,40 @@ impl Settings {
             {
                 right = right.child(similar);
             }
-            right = right.child(
-                self.gif_panel(source, win, cx)
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(cx.theme().border),
-            );
-        } else {
-            self.player
-                .update(cx, |player, cx| player.select(None, win, cx));
-            if let Some(index) = self.gesture_rule {
-                let rule = scope_rules[index].clone();
-                right = right.child(self.rule_panel(selected_scope, index, rule, win, cx));
-            } else {
-                right = right.items_center().justify_center().child(note(
-                    if effective.is_empty() {
-                        "尚未添加手势"
-                    } else {
-                        "选择继承的手势，在本组覆盖"
-                    },
+            if let Some(source) = source.filter(|source| source.points.len() >= 2) {
+                right = right.child(row().child(link_btn(
                     cx,
-                ));
+                    "gesture-trial-gif",
+                    "预览与导出 GIF",
+                    move |state| {
+                        state.gesture_gif = Some(source.clone());
+                        Ok(())
+                    },
+                )));
             }
+        } else if let Some(index) = self.gesture_rule {
+            let rule = scope_rules[index].clone();
+            right = right.child(self.rule_panel(selected_scope, index, rule, win, cx));
+        } else {
+            right = right.items_center().justify_center().child(note(
+                if effective.is_empty() {
+                    "尚未添加手势"
+                } else {
+                    "选择继承的手势，在本组覆盖"
+                },
+                cx,
+            ));
         }
         let editor = settings_group(cx).flex_row().child(list).child(right);
         let mut root = col().gap_3().child(header);
         if self.gesture_triggers_open {
             root = root.child(card(cx).child(self.trigger_editor(selected_scope, cx)));
         }
-        root = root
-            .child(editor)
-            .child(self.gesture_packs(selected_scope, cx));
+        root = root.child(editor).child(self.anchor_setting(
+            search::Setting::GesturePacks,
+            self.gesture_packs(selected_scope, cx),
+            cx,
+        ));
         root = root.child(row().child(link_btn(
             cx,
             "toggle-gesture-adv",
@@ -1684,7 +1769,6 @@ impl Settings {
         )));
         if self.gesture_advanced {
             // Bottom settings card: trajectory, recognition params & exclusions
-            let g = self.draft.gesture.clone();
             let (excl_input, excl_name) = self.new_name("排除手势进程如 Photoshop.exe", win, cx);
             let mut params = card(cx)
                 .gap_2()
@@ -1699,7 +1783,7 @@ impl Settings {
                                     cx,
                                     "g-res",
                                     "显示识别提示",
-                                    g.draw_result,
+                                    self.draft.gesture.draw_result,
                                     |s, v| s.draft.gesture.draw_result = v,
                                 ))
                                 .child("显示识别提示"),
@@ -1710,7 +1794,7 @@ impl Settings {
                                     cx,
                                     "g-arrow",
                                     "轨迹箭头",
-                                    g.trace_arrow,
+                                    self.draft.gesture.trace_arrow,
                                     |s, v| s.draft.gesture.trace_arrow = v,
                                 ))
                                 .child("轨迹箭头"),
@@ -1721,7 +1805,7 @@ impl Settings {
                                     cx,
                                     "g-rand",
                                     "随机颜色",
-                                    g.random_color,
+                                    self.draft.gesture.random_color,
                                     |s, v| s.draft.gesture.random_color = v,
                                 ))
                                 .child("随机颜色"),
@@ -1732,7 +1816,7 @@ impl Settings {
                                     cx,
                                     "g-wheel",
                                     "右键滚轮切换",
-                                    g.wheel_switch,
+                                    self.draft.gesture.wheel_switch,
                                     |s, v| s.draft.gesture.wheel_switch = v,
                                 ))
                                 .child("右键滚轮切换"),
@@ -1745,7 +1829,7 @@ impl Settings {
                         .child(note("灵敏度", cx))
                         .child(div().w(px(76.)).child(self.number_input(
                             "手势灵敏度",
-                            g.sensitive,
+                            self.draft.gesture.sensitive,
                             0..=100,
                             win,
                             cx,
@@ -1754,7 +1838,7 @@ impl Settings {
                         .child(note("起始距离 dp", cx))
                         .child(div().w(px(76.)).child(self.number_input(
                             "手势起始距离",
-                            g.start_distance,
+                            self.draft.gesture.start_distance,
                             3..=100,
                             win,
                             cx,
@@ -1763,7 +1847,7 @@ impl Settings {
                         .child(note("超时 ms", cx))
                         .child(div().w(px(86.)).child(self.number_input(
                             "手势超时",
-                            g.timeout_ms,
+                            self.draft.gesture.timeout_ms,
                             100..=10000,
                             win,
                             cx,
@@ -1772,7 +1856,7 @@ impl Settings {
                         .child(note("线宽", cx))
                         .child(div().w(px(72.)).child(self.number_input(
                             "手势线宽",
-                            g.trace_width,
+                            self.draft.gesture.trace_width,
                             1.0..=12.0,
                             win,
                             cx,
@@ -1783,7 +1867,7 @@ impl Settings {
                                 .child(note("轨迹色", cx))
                                 .child(div().w(px(96.)).child(self.input(
                                     "手势轨迹色",
-                                    g.trace_color.clone(),
+                                    self.draft.gesture.trace_color.clone(),
                                     win,
                                     cx,
                                     |s, v| s.draft.gesture.trace_color = v,
@@ -1810,9 +1894,9 @@ impl Settings {
                         Ok(())
                     },
                 )));
-            if !g.excluded_apps.is_empty() {
+            if !self.draft.gesture.excluded_apps.is_empty() {
                 let mut tags = row().flex_wrap().gap_2();
-                for (ei, name) in g.excluded_apps.into_iter().enumerate() {
+                for (ei, name) in self.draft.gesture.excluded_apps.iter().cloned().enumerate() {
                     tags = tags.child(tag_remove(
                         cx,
                         format!("rm-gexcl-{ei}"),
@@ -1829,6 +1913,57 @@ impl Settings {
         }
         root
     }
+}
+
+#[::core::prelude::v1::test]
+fn gesture_filters_keep_unicode_and_ignore_ascii_case() {
+    for (label, query) in [
+        ("LEFT-UP", "left"),
+        ("窗口 04", "窗口 0"),
+        ("ÄPFEL", "äp"),
+        ("🖱️", ""),
+        ("ABC", "abcd"),
+        ("文档", "工作"),
+    ] {
+        assert_eq!(
+            contains_filter(label, query),
+            label.to_lowercase().contains(query)
+        );
+    }
+}
+
+#[::core::prelude::v1::test]
+fn gesture_cache_reuses_rules_only_for_the_active_scope_and_revision() {
+    let mut config = Config::default();
+    let mut cache = None;
+    let first = ScopeCache::list(&mut cache, &config, 0, "");
+    let rules = first.effective.clone();
+    let all_rows = first.rows.clone();
+    let same = ScopeCache::list(&mut cache, &config, 0, "");
+    assert!(Rc::ptr_eq(&all_rows, &same.rows));
+    let filtered = ScopeCache::list(&mut cache, &config, 0, "left");
+    assert!(Rc::ptr_eq(&rules, &filtered.effective));
+    assert_eq!(
+        *filtered.rows,
+        gesture_rows(&config.gesture, 0, &rules, "left")
+    );
+    config.gesture.app_groups.push(GestureAppGroup {
+        name: "单独应用".into(),
+        match_apps: vec!["app.exe".into()],
+        ignore_global: true,
+        rules: Vec::new(),
+    });
+    assert!(
+        ScopeCache::list(&mut cache, &config, 1, "")
+            .effective
+            .is_empty()
+    );
+    config.gesture.app_groups[0].ignore_global = false;
+    cache = None;
+    assert_eq!(
+        ScopeCache::list(&mut cache, &config, 1, "").effective,
+        rules
+    );
 }
 
 #[::core::prelude::v1::test]

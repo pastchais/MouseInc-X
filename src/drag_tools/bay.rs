@@ -1,7 +1,7 @@
 //! 拖拽暂存舱：边缘停靠浮层、轻摇弹出、点按就地弹出、条目查看与右键操作。
 //! 只保存路径/链接/文本引用，缩略图与系统图标在后台线程按需加载并在清空、移除或卸载时释放。
 use super::{
-    EVENT, Edge, drag_source, search,
+    EVENT, Edge, drag_source, relocate, search,
     stage::{Filter, ItemKind, ItemList, PushReport, Stage, StagedItem},
 };
 use crate::{
@@ -335,6 +335,11 @@ impl Caches {
 }
 
 enum WorkerRequest {
+    Relocate {
+        request: relocate::Request,
+        generation: u64,
+        owner: isize,
+    },
     OpenFile {
         path: PathBuf,
         reveal: bool,
@@ -361,6 +366,10 @@ enum WorkerRequest {
 }
 
 enum WorkerResult {
+    Relocate {
+        generation: u64,
+        result: Result<Vec<relocate::Change>>,
+    },
     OpenFailed(anyhow::Error),
     Icon {
         id: u64,
@@ -594,6 +603,7 @@ pub(super) struct Bay {
     worker_tx: Option<mpsc::Sender<WorkerRequest>>,
     worker_rx: mpsc::Receiver<WorkerResult>,
     missing_pending: bool,
+    relocation_pending: bool,
     drop_feedback: Option<(String, Instant)>,
     mode: Mode,
     open: bool,
@@ -631,6 +641,34 @@ impl Bay {
                     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
                     while let Ok(request) = request_rx.recv() {
                         match request {
+                            WorkerRequest::Relocate {
+                                request,
+                                generation,
+                                owner,
+                            } => {
+                                let current = || shared.load(Ordering::Relaxed) == generation;
+                                if !current() {
+                                    continue;
+                                }
+                                let result = com
+                                    .ok()
+                                    .context("无法初始化文件对话框")
+                                    .and_then(|()| request.run(owner, current));
+                                if current()
+                                    && result_tx
+                                        .send(WorkerResult::Relocate { generation, result })
+                                        .is_ok()
+                                {
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(HWND(owner as _)),
+                                            EVENT,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                }
+                            }
                             WorkerRequest::OpenFile {
                                 path,
                                 reveal,
@@ -770,6 +808,7 @@ impl Bay {
             worker_tx,
             worker_rx: result_rx,
             missing_pending: false,
+            relocation_pending: false,
             drop_feedback: None,
             mode: Mode::Hidden,
             open: false,
@@ -1498,11 +1537,49 @@ impl Bay {
         }
     }
 
+    fn refresh_references(&mut self, stage: &Stage) {
+        self.close_preview();
+        self.caches.clear();
+        self.generation
+            .store(self.caches.generation, Ordering::Relaxed);
+        self.missing_pending = false;
+        self.list.refresh(stage);
+        self.scroll = self.scroll.min(self.max_scroll());
+        for item in stage.items() {
+            self.prepare_item(stage, item.id);
+        }
+        self.request_missing_check(stage);
+    }
+
     pub fn drain_worker(&mut self, stage: &mut Stage, cfg: &Config) -> Result<()> {
         let mut changed = false;
         let mut preview_dirty = false;
         while let Ok(result) = self.worker_rx.try_recv() {
             match result {
+                WorkerResult::Relocate { generation, result } => {
+                    if generation != self.caches.generation {
+                        continue;
+                    }
+                    self.relocation_pending = false;
+                    match result.and_then(|changes| {
+                        let count = changes.len();
+                        if count > 0 {
+                            stage.relocate(changes)?;
+                        }
+                        Ok(count)
+                    }) {
+                        Ok(0) => {}
+                        Ok(count) => {
+                            self.refresh_references(stage);
+                            self.set_drop_feedback(format!("已更新 {count} 条 · 右键可撤销"));
+                        }
+                        Err(error) => {
+                            self.set_drop_feedback(error.to_string());
+                            self.request_missing_check(stage);
+                        }
+                    }
+                    changed = true;
+                }
                 WorkerResult::OpenFailed(error) => return Err(error),
                 WorkerResult::Icon {
                     id,
@@ -1644,6 +1721,7 @@ impl Bay {
         if stage.is_empty() {
             self.caches.clear();
             self.missing_pending = false;
+            self.relocation_pending = false;
             self.generation
                 .store(self.caches.generation, Ordering::Relaxed);
             self.list = ItemList::default();
@@ -2095,6 +2173,10 @@ impl Bay {
         let _menu_guard = DestroyMenuOnDrop(menu);
         if item.missing {
             append_menu(menu, 9, "重新检测")?;
+            if !self.relocation_pending {
+                append_menu(menu, 10, "批量重新定位…")?;
+                append_menu(menu, 11, "指定此文件…")?;
+            }
         } else {
             append_menu(menu, 1, "快速查看")?;
             match &item.kind {
@@ -2112,6 +2194,9 @@ impl Bay {
         }
         if item.is_file() {
             append_menu(menu, 5, "复制路径")?;
+        }
+        if stage.can_undo_relocation() && !self.relocation_pending {
+            append_menu(menu, 12, "撤销上次重新定位")?;
         }
         if self.list.selected.contains(&id) && self.list.selected.len() > 1 {
             append_menu(menu, 8, "复制选中")?;
@@ -2144,6 +2229,30 @@ impl Bay {
             9 => {
                 self.request_missing_check(stage);
                 self.set_drop_feedback("正在重新检测".into());
+            }
+            choice @ (10 | 11) => {
+                let request = relocate::Request::collect(
+                    stage,
+                    &self.list.visible,
+                    &self.list.selected,
+                    id,
+                    choice == 11,
+                );
+                self.worker_tx
+                    .as_ref()
+                    .context("暂存后台线程不可用")?
+                    .send(WorkerRequest::Relocate {
+                        request,
+                        generation: self.caches.generation,
+                        owner: self.app_owner.0 as isize,
+                    })
+                    .map_err(|_| anyhow::anyhow!("无法启动重新定位"))?;
+                self.relocation_pending = true;
+            }
+            12 => {
+                stage.undo_relocation()?;
+                self.refresh_references(stage);
+                self.set_drop_feedback("已撤销重新定位".into());
             }
             _ => {}
         }

@@ -1,6 +1,7 @@
 use crate::{
-    config::{Config, Page, RadialItem, ThemeAppearance, ThemePreset},
+    config::{Action, Config, Page, RadialItem, ThemeAppearance, ThemePreset},
     modules::ModuleId,
+    presentation::Operation,
 };
 pub(crate) fn process_key(name: &str) -> Option<String> {
     let name = name.trim().to_lowercase();
@@ -17,7 +18,7 @@ pub const PAGES: [&str; 15] = [
     "应用规则",
     ModuleId::MouseGesture.label(),
     "效率增强",
-    "外观与主题",
+    "偏好设置",
     "Agent 接入",
     "桌面练习",
     "扩展与集成",
@@ -210,6 +211,12 @@ pub struct Position {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
+    Fullscreen,
+    Scenarios,
+    Backups,
+    Storage,
+    Setup,
+    GesturePacks,
     PathCheck,
     WindowLayouts,
     RecordingPrivacy,
@@ -253,6 +260,7 @@ pub enum Target {
     Gesture { scope: usize, rule: Option<usize> },
     Template(Option<usize>),
     GestureTriggers,
+    InputDiagnosis,
     GestureAdvanced,
     Enhancement { tab: usize, item: usize },
     Json,
@@ -265,7 +273,17 @@ impl Target {
     pub fn view(&self) -> usize {
         match self {
             Self::Page(view) => *view,
-            Self::Setting(Setting::PathCheck | Setting::RecordingPrivacy | Setting::Sharing) => 6,
+            Self::Setting(
+                Setting::PathCheck
+                | Setting::RecordingPrivacy
+                | Setting::Sharing
+                | Setting::Fullscreen
+                | Setting::Scenarios
+                | Setting::Backups
+                | Setting::Storage
+                | Setting::Setup,
+            ) => 6,
+            Self::Setting(Setting::GesturePacks) => 4,
             Self::Setting(Setting::Startup) => ABOUT,
             Self::Setting(Setting::Volume | Setting::WindowLayouts) => 5,
             Self::Setting(Setting::PetInstall) => 9,
@@ -283,6 +301,7 @@ impl Target {
             | Self::Gesture { .. }
             | Self::Template(_)
             | Self::GestureTriggers
+            | Self::InputDiagnosis
             | Self::GestureAdvanced => 4,
             Self::Enhancement { .. } => 5,
             Self::Json => 6,
@@ -299,7 +318,26 @@ pub struct Hit {
 }
 
 impl Hit {
-    // 搜索面板里按 Tab 可以就地切换对应模块；页面和增强模块都通过导航元数据反查。
+    fn matches_terms(&self, words: &[&str]) -> bool {
+        words.iter().all(|word| {
+            if !word.contains('+') {
+                return self.keywords.contains(word);
+            }
+            let (source, output) = self
+                .keywords
+                .split_once(" · 执行 ")
+                .unwrap_or((&self.keywords, ""));
+            let field = if words.contains(&"触发") {
+                source
+            } else if words.contains(&"执行") {
+                output
+            } else {
+                &self.keywords
+            };
+            field.split_whitespace().any(|part| part == *word)
+        })
+    }
+
     #[cfg(feature = "settings-ui")]
     pub(super) fn toggle_module(&self) -> Option<ModuleId> {
         match &self.target {
@@ -309,6 +347,85 @@ impl Hit {
             _ => None,
         }
     }
+}
+
+fn chord_label(keys: &str) -> Option<String> {
+    let chord = crate::actions::hotkey_parse::parse(keys).ok()?;
+    let mut label = String::new();
+    for (mask, name) in [(2, "Ctrl+"), (1, "Alt+"), (4, "Shift+"), (8, "Win+")] {
+        if chord.modifiers & mask != 0 {
+            label.push_str(name);
+        }
+    }
+    let key = keys.rsplit('+').next()?.trim().to_ascii_uppercase();
+    label.push_str(match chord.key {
+        27 => "Esc",
+        33 => "PgUp",
+        34 => "PgDn",
+        44 => "PrtSc",
+        45 => "Insert",
+        46 => "Delete",
+        166 => "BrowserBack",
+        167 => "BrowserForward",
+        _ => &key,
+    });
+    Some(label)
+}
+
+fn normalize_query(query: &str) -> String {
+    if !query.contains('+') {
+        return query.trim().to_lowercase();
+    }
+    let compact = query
+        .split('+')
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join("+");
+    compact
+        .split_whitespace()
+        .map(|word| chord_label(word).unwrap_or_else(|| word.to_owned()))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn describe_actions(title: &mut String, actions: &[Action]) {
+    for action in actions {
+        let label = match action {
+            Action::Sequence { steps } => {
+                describe_actions(title, steps);
+                continue;
+            }
+            Action::Delay { .. } => continue,
+            Action::SendKeys { keys } => {
+                let Some(keys) = chord_label(keys) else {
+                    continue;
+                };
+                match Operation::binding(&keys) {
+                    Operation::SendKeys => keys,
+                    operation => format!("{} {keys}", operation.label()),
+                }
+            }
+            Action::SystemVolume { op } => op.label().into(),
+            _ => Operation::from_action(action, None).label(),
+        };
+        title.push_str(if title.is_empty() {
+            " · 执行 "
+        } else {
+            " → "
+        });
+        title.push_str(&label);
+    }
+}
+
+fn source_title(mut title: String, active: bool, actions: &[Action]) -> String {
+    if !active {
+        title.insert_str(0, "已停用 · ");
+    }
+    let mut output = String::new();
+    describe_actions(&mut output, actions);
+    title.push_str(&output);
+    title
 }
 
 fn item_pinyin(label: &str) -> &'static str {
@@ -343,6 +460,7 @@ pub struct Index {
     pub entries: Vec<Hit>,
     shortcuts: usize,
     applications: std::ops::Range<usize>,
+    global_gestures: std::ops::Range<usize>,
     fixed: usize,
 }
 
@@ -365,12 +483,18 @@ impl Index {
                     slot,
                     ..base.clone()
                 };
-                let title = format!(
+                let mut title = format!(
                     "{} · {trail} › {} › 第 {} 格",
                     item.label(),
                     p.name,
                     slot + 1
                 );
+                if let RadialItem::Action {
+                    action, disabled, ..
+                } = item
+                {
+                    title = source_title(title, !disabled, std::slice::from_ref(action));
+                }
                 if let RadialItem::SubMenu { pages, .. } = item {
                     let mut nested = pos.clone();
                     nested.parents.push((page, slot));
@@ -413,14 +537,14 @@ impl Index {
                         "应用方案 复制 共享 自动场景 应用规则诊断 生效来源 yingyong guize yy gz yingyong"
                     }
                     6 => {
-                        "外观与配置 保存前检查 冲突 场景 工作 游戏 录屏隐私保护 模块导入导出 分享 强调色 waiguan peizhi wgpz waiguan zhuti wgzt zhuti luping lp"
+                        "外观与主题 外观与配置 保存前检查 冲突 场景 工作 游戏 录屏隐私保护 模块导入导出 分享 强调色 waiguan peizhi wgpz waiguan zhuti wgzt zhuti luping lp pianhao phsz"
                     }
                     BONGOCAT => {
                         "桌宠 Live2D 模型 键鼠 键盘 手柄 大小 位置 不透明度 帧率 置顶 窗口置顶 鼠标穿透 跟随指针 镜像 空闲隐藏 全屏时隐藏桌宠 zhuochong zc zhuo chong zhiding zd"
                     }
                     9 => "已安装 kuozhan jicheng kzjc kuozhan 扩展",
                     SUPER_DRAG => {
-                        "拖拽暂存 超级拖拽 拖动 文字 链接 文件 搜索 多选 锁定 tuozhuai tuozai zhancun tzzc tz"
+                        "拖拽暂存 超级拖拽 拖动 文字 链接 文件 搜索 多选 锁定 失效 批量重新定位 找回 暂存舱 tuozhuai tuozai zhancun tzzc tz"
                     }
                     SELECTION_BAR => "选中 复制 搜索 huaci gongjulan hcgjl hc 划词",
                     PRESENTATION => {
@@ -504,25 +628,35 @@ impl Index {
         );
         index.add("主题与外观", Page(6), "主题外观 waiguan zhuti ztwg zhuti");
         index.add(
+            "起始配置",
+            Setting(Field::Setup),
+            "新手引导 初始化 校准 qishi peizhi qspz",
+        );
+        index.add(
+            "切换场景",
+            Setting(Field::Scenarios),
+            "工作 游戏 录屏 场景管理 changjing",
+        );
+        index.add(
             "备份与恢复",
-            Page(6),
+            Setting(Field::Backups),
             "自动备份与恢复 恢复默认 配置差异 导入 MouseInc 配置 beifen huifu bf",
         );
         index.add(
             "全屏自动暂停",
-            Page(6),
-            "运行行为 全屏例外 全屏例外应用 退出全屏后自动恢复 全屏时隐藏桌宠 quanping zidong zanting qpzdzt luping lp",
+            Setting(Field::Fullscreen),
+            "运行行为 全屏例外 全屏例外应用 退出全屏后自动恢复 全屏时隐藏桌宠 quanping zidong zanting qpzdzt",
         );
         index.add(
             "数据与存储",
-            Page(6),
+            Setting(Field::Storage),
             "更改位置 自定义目录 便携目录 默认目录 清理缓存 恢复默认位置 打开目录 shuju cunchu sjcc",
         );
         if cfg.installed(ModuleId::WindowEnhance) {
             index.add(
                 "窗口布局快照",
                 Setting(Field::WindowLayouts),
-                "保存布局 恢复布局 多屏 窗口位置 kuai zhao",
+                "保存布局 恢复布局 显示器组合 关联屏幕 推荐布局 多屏 窗口位置 kuai zhao",
             );
         }
         index.add(
@@ -533,7 +667,7 @@ impl Index {
         index.add(
             "录屏隐私保护",
             Setting(Field::RecordingPrivacy),
-            "保护名单 允许的快捷键 隐私模式",
+            "录屏保护 保护名单 允许的快捷键 隐私模式",
         );
         index.add(
             "分享功能包",
@@ -618,9 +752,19 @@ impl Index {
                 "侧键 中键 修饰键 触发键与设置 chufajian cfj",
             );
             index.add(
+                "按键诊断",
+                InputDiagnosis,
+                "查绑定 手势冲突 触发键诊断 Alt+右键 窗口缩放 侧键冲突 X1 X2 单击 双击 长按",
+            );
+            index.add(
                 "识别与轨迹设置",
                 GestureAdvanced,
                 "识别与外观 高级 手势灵敏度 轨迹 排除应用 shibie guiji sbgj",
+            );
+            index.add(
+                "手势包",
+                Setting(Field::GesturePacks),
+                "套用手势包 通用简易 浏览器手势包",
             );
             for (i, template) in cfg.gesture.templates.iter().enumerate() {
                 index.add(
@@ -629,9 +773,14 @@ impl Index {
                     "手势模板",
                 );
             }
+            let start = index.entries.len();
             for (i, rule) in cfg.gesture.global_rules.iter().enumerate() {
                 index.add(
-                    format!("{} · {} · 全局", rule.name, rule.sign),
+                    source_title(
+                        format!("{} · {} · 全局", rule.name, rule.sign),
+                        rule.valid,
+                        &rule.actions,
+                    ),
                     Gesture {
                         scope: 0,
                         rule: Some(i),
@@ -639,6 +788,7 @@ impl Index {
                     "全局规则",
                 );
             }
+            index.global_gestures = start..index.entries.len();
             for (i, group) in cfg.gesture.app_groups.iter().enumerate() {
                 let scope = i + 1;
                 let apps = group.match_apps.join(" ");
@@ -658,7 +808,11 @@ impl Index {
                 );
                 for (j, rule) in group.rules.iter().enumerate() {
                     index.add(
-                        format!("{} · {} · {scope_label}", rule.name, rule.sign),
+                        source_title(
+                            format!("{} · {} · {scope_label}", rule.name, rule.sign),
+                            rule.valid,
+                            &rule.actions,
+                        ),
                         Gesture {
                             scope,
                             rule: Some(j),
@@ -721,11 +875,20 @@ impl Index {
         if cfg.installed(ModuleId::Hotkeys) {
             for (item, rule) in cfg.hotkeys.rules.iter().enumerate() {
                 let trigger = crate::hotkeys::SideShortcut::parse(&rule.keys)
-                    .map_or(rule.keys.as_str(), |key| key.label());
+                    .map(|key| key.label().to_owned())
+                    .or_else(|| chord_label(&rule.keys))
+                    .unwrap_or_else(|| rule.keys.clone());
                 index.add(
-                    format!("{} · {trigger}", rule.name),
+                    source_title(
+                        format!("{} · 触发 {trigger}", rule.name),
+                        rule.valid,
+                        &rule.actions,
+                    ),
                     Enhancement { tab: 0, item },
-                    "全局热键 快捷键 rejian rj",
+                    &format!(
+                        "全局热键 快捷键 rejian rj {}",
+                        crate::hotkeys::SideShortcut::parse(&rule.keys).map_or("", |key| key.key())
+                    ),
                 );
             }
         }
@@ -767,7 +930,12 @@ impl Index {
         }
         if cfg.installed(ModuleId::RadialMenu) {
             index.add(
-                format!("呼出快捷键 · {}", cfg.radial.hotkey),
+                format!(
+                    "呼出快捷键 · 触发 {}",
+                    chord_label(&cfg.radial.hotkey)
+                        .as_deref()
+                        .unwrap_or(&cfg.radial.hotkey)
+                ),
                 Page(1),
                 "呼出热键 hotkey yuanpan yp",
             );
@@ -884,8 +1052,8 @@ impl Index {
         apps.next().is_none().then(|| app.clone())
     }
 
-    fn inherited_gestures(&mut self, cfg: &Config, query: &str, words: &[&str]) {
-        if words.len() < 2 || !cfg.installed(ModuleId::MouseGesture) || words.contains(&"试画") {
+    fn app_sources(&mut self, cfg: &Config, query: &str, words: &[&str]) {
+        if words.len() < 2 || words.contains(&"试画") {
             return;
         }
         let Some(app) = self.matched_app(query) else {
@@ -899,32 +1067,21 @@ impl Index {
         if terms.is_empty() {
             return;
         }
-        let mut actions = cfg
-            .gesture
-            .global_rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| {
-                if !rule.valid {
-                    return false;
-                }
-                let name = rule.name.to_lowercase();
-                let sign = rule.sign.to_lowercase();
-                terms
-                    .iter()
-                    .all(|term| name.contains(term) || sign.contains(term))
-            })
-            .peekable();
-        if actions.peek().is_none() {
-            return;
-        }
-        let configured = crate::gesture::resolver::configured(cfg, &app);
-        for (index, rule) in actions {
-            if crate::gesture::resolver::get_rule(&configured, &rule.sign)
+        let mut configured = None;
+        for (index, entry) in self.global_gestures.clone().enumerate() {
+            let rule = &cfg.gesture.global_rules[index];
+            let hit = &self.entries[entry];
+            if !rule.valid || !hit.matches_terms(&terms) {
+                continue;
+            }
+            let bindings =
+                configured.get_or_insert_with(|| crate::gesture::resolver::configured(cfg, &app));
+            if crate::gesture::resolver::get_rule(bindings, &rule.sign)
                 .is_some_and(|binding| binding.scope == 0 && binding.index == index)
             {
+                let title = hit.title.replacen(" · 全局", " · 继承全局", 1);
                 self.add(
-                    format!("{app} · {} · {} · 继承全局", rule.name, rule.sign),
+                    format!("{app} · {title}"),
                     Target::InheritedGesture {
                         app: app.clone(),
                         rule: index,
@@ -933,23 +1090,50 @@ impl Index {
                 );
             }
         }
+        let profile = crate::modules::context::policy(cfg, &app)
+            .and_then(|policy| policy.profile_id.as_ref());
+        for entry in 0..self.fixed {
+            let hit = &self.entries[entry];
+            let module = match &hit.target {
+                Target::Radial(position) if position.profile.as_ref() == profile => {
+                    ModuleId::RadialMenu
+                }
+                Target::Enhancement { tab: 0, .. } if hit.title.contains(" · 触发 ") => {
+                    ModuleId::Hotkeys
+                }
+                _ => continue,
+            };
+            if !hit.matches_terms(&terms) || hit.matches_terms(words) {
+                continue;
+            }
+            let state = if cfg.module_policy(module, &app).effective {
+                ""
+            } else {
+                " · 此应用未启用"
+            };
+            self.add(
+                format!("{app} · {}{state}", hit.title),
+                hit.target.clone(),
+                "",
+            );
+        }
     }
 
     pub fn matches(&mut self, cfg: &Config, query: &str) -> Vec<usize> {
         self.entries.truncate(self.fixed);
-        let query = query.trim().to_lowercase();
+        let query = normalize_query(query);
         if query.is_empty() {
             return (0..self.shortcuts).collect();
         }
         let words: Vec<_> = query.split_whitespace().collect();
-        self.inherited_gestures(cfg, &query, &words);
+        self.app_sources(cfg, &query, &words);
         let mut starts = Vec::new();
         let mut controls = Vec::new();
         let mut rest = Vec::new();
         for (i, hit) in self.entries.iter().enumerate() {
             if hit.keywords.starts_with(&query) {
                 starts.push(i);
-            } else if words.iter().all(|word| hit.keywords.contains(word)) {
+            } else if hit.matches_terms(&words) {
                 if matches!(hit.target, Target::Setting(_)) {
                     controls.push(i);
                 } else {
@@ -972,6 +1156,102 @@ fn search(cfg: &Config, query: &str) -> Vec<Hit> {
         .map(|i| index.entries[i].clone())
         .collect()
 }
+#[test]
+fn reverse_search_separates_trigger_output_and_private_content() {
+    use crate::config::{GestureAppGroup, GestureRule, HotkeyRule};
+    let mut cfg = Config::default();
+    let output = Action::Sequence {
+        steps: vec![
+            Action::PasteSnippet {
+                text: "private-content".into(),
+            },
+            Action::SendKeys {
+                keys: "CONTROL + w".into(),
+            },
+        ],
+    };
+    cfg.hotkeys.rules = vec![
+        HotkeyRule {
+            name: "快捷操作".into(),
+            keys: "Ctrl+W".into(),
+            valid: true,
+            actions: vec![Action::OpenUrl {
+                url: "private-content".into(),
+            }],
+        },
+        HotkeyRule {
+            name: "侧键操作".into(),
+            keys: "X2Hold".into(),
+            valid: true,
+            actions: vec![output.clone()],
+        },
+    ];
+    cfg.gesture.global_rules = vec![GestureRule {
+        name: "下划".into(),
+        sign: "DOWN".into(),
+        valid: true,
+        actions: vec![output.clone()],
+    }];
+    cfg.gesture.app_groups = vec![GestureAppGroup {
+        name: "开发".into(),
+        match_apps: vec!["editor.exe".into()],
+        ignore_global: false,
+        rules: vec![GestureRule {
+            name: "替代".into(),
+            sign: "DOWN".into(),
+            valid: true,
+            actions: vec![Action::SendKeys {
+                keys: "Shift+Ctrl+t".into(),
+            }],
+        }],
+    }];
+    cfg.radial.profiles.clear();
+    cfg.radial.pages = vec![crate::config::Page {
+        name: "入口".into(),
+        sectors: 6,
+        items: vec![RadialItem::SubMenu {
+            label: "子菜单".into(),
+            pages: vec![crate::config::Page {
+                name: "浏览".into(),
+                sectors: 6,
+                items: vec![RadialItem::Action {
+                    label: "结束".into(),
+                    action: output,
+                    disabled: false,
+                }],
+            }],
+        }],
+    }];
+    assert!(search(&cfg, "private-content").is_empty());
+    let hits = search(&cfg, "关闭标签页");
+    assert!(hits.iter().any(|hit| hit.title.contains("侧键 X2 长按")));
+    assert!(
+        hits.iter()
+            .any(|hit| matches!(&hit.target, Target::Radial(pos) if pos.parents == [(0, 0)]))
+    );
+    assert!(
+        hits.iter()
+            .any(|hit| matches!(hit.target, Target::Gesture { scope: 0, .. }))
+    );
+    assert_eq!(search(&cfg, "触发 Ctrl + W").len(), 1);
+    assert_eq!(search(&cfg, "执行 Control+w").len(), 3);
+    assert!(
+        search(&cfg, "editor.exe Ctrl+w")
+            .iter()
+            .all(|hit| !matches!(hit.target, Target::InheritedGesture { .. }))
+    );
+    assert!(
+        search(&cfg, "new.exe ctrl+w")
+            .iter()
+            .any(|hit| matches!(hit.target, Target::InheritedGesture { rule: 0, .. }))
+    );
+    assert!(
+        search(&cfg, "editor.exe ctrl+shift+t")
+            .iter()
+            .any(|hit| matches!(hit.target, Target::Gesture { scope: 1, .. }))
+    );
+}
+
 #[test]
 fn large_rules_search_keeps_one_trial_per_app() {
     let cfg = Config {
@@ -1057,6 +1337,7 @@ fn search_uses_unambiguous_app_and_can_target_a_new_executable() {
 #[test]
 fn application_trials_include_excluded_and_group_only_processes() -> anyhow::Result<()> {
     let mut cfg = Config::default();
+    cfg.set_installed(ModuleId::RadialMenu, false)?;
     cfg.gesture.excluded_apps = vec!["blocked.exe".into(), "BLOCKED.exe".into()];
     cfg.gesture.app_groups.push(crate::config::GestureAppGroup {
         name: "编辑".into(),
@@ -1138,7 +1419,7 @@ fn pinyin_aliases_and_action_commands_are_searchable() {
         ("zhizhen", Target::Page(2)),
         ("shubiao", Target::Page(4)),
         ("yuanpan", Target::Page(1)),
-        ("quanping", Target::Page(6)),
+        ("quanping", Target::Setting(Setting::Fullscreen)),
         ("waiguan", Target::Page(6)),
         ("zhuochong", Target::Setting(Setting::PetInstall)),
     ] {
@@ -1249,7 +1530,7 @@ fn scenario_commands_index_builtin_and_custom_scenarios_on_the_appearance_page()
     for name in ["工作", "游戏", "录屏", "会议"] {
         let target = Target::Command(Command::Scenario(name.into()));
         assert_eq!(target.view(), 6);
-        assert_eq!(PAGES[target.view()], "外观与主题");
+        assert_eq!(PAGES[target.view()], "偏好设置");
         assert!(
             search(&cfg, &format!("场景 {name}"))
                 .iter()
@@ -1528,14 +1809,18 @@ fn chinese_and_nested_search() {
     assert_eq!(search(&c, "工业机械")[0].title, "主题预设 › 素陶暖");
     assert_eq!(search(&c, "霜雾银")[0].title, "主题预设 › 霜雾银");
     assert!(search(&c, "GIF").iter().any(|h| h.target.view() == 4));
-    for query in [
-        "全屏自动暂停",
-        "全屏例外",
-        "数据与存储",
-        "更改位置",
-        "清理缓存",
+    for (query, field) in [
+        ("全屏自动暂停", Setting::Fullscreen),
+        ("全屏例外", Setting::Fullscreen),
+        ("数据与存储", Setting::Storage),
+        ("更改位置", Setting::Storage),
+        ("清理缓存", Setting::Storage),
     ] {
-        assert_eq!(search(&c, query)[0].target, Target::Page(6), "{query}");
+        assert_eq!(
+            search(&c, query)[0].target,
+            Target::Setting(field),
+            "{query}"
+        );
     }
     for query in ["泡泡", "清脆", "系统默认", "自定义提示音"] {
         assert!(

@@ -60,6 +60,8 @@ fn highlight_ranges(
 
 pub struct SearchPalette {
     field: Entity<InputState>,
+    scope: FocusHandle,
+    close: FocusHandle,
     previous_focus: Option<FocusHandle>,
     index: search::Index,
     text: String,
@@ -111,10 +113,17 @@ impl Settings {
                     return;
                 }
                 let top = target.origin.y - window.element_offset().y;
+                let height = target.size.height;
                 let scroll = scroll.clone();
                 let focus = focus.clone();
                 window.defer(cx, move |window, _| {
                     if focus.is_focused(window) {
+                        let visible = scroll.bounds();
+                        if top >= visible.origin.y
+                            && top + height <= visible.origin.y + visible.size.height
+                        {
+                            return;
+                        }
                         let offset = (scroll.bounds().origin.y + px(12.) - top)
                             .clamp(-scroll.max_offset().y, px(0.));
                         scroll.set_offset(point(px(0.), offset));
@@ -145,10 +154,30 @@ impl Settings {
         match target {
             Target::Page(_) => {}
             Target::Setting(field) => {
-                if field == Setting::PetInstall {
-                    self.extension_tab = 1;
-                } else if field == Setting::WindowLayouts {
-                    self.select_enhancement(3);
+                match field {
+                    Setting::PetInstall => self.extension_tab = 1,
+                    Setting::WindowLayouts => self.select_enhancement(3),
+                    Setting::Scenarios | Setting::RecordingPrivacy | Setting::Fullscreen => {
+                        self.select_preference(PreferenceTab::Scenes);
+                    }
+                    Setting::Storage | Setting::Backups | Setting::Sharing | Setting::PathCheck => {
+                        self.select_preference(PreferenceTab::Data);
+                        self.backups_open = field == Setting::Backups;
+                    }
+                    Setting::GesturePacks => {
+                        self.open_gesture_rule(0, None);
+                        self.packs_open = true;
+                    }
+                    Setting::Setup => {
+                        if let Err(error) = self.open_setup() {
+                            self.error = format!("{error:#}");
+                        } else {
+                            self.submit(Job::RefreshLegacy);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
                 }
                 let focus = cx.focus_handle();
                 win.focus(&focus, cx);
@@ -213,6 +242,10 @@ impl Settings {
                 self.choose_template(index);
             }
             Target::GestureTriggers => self.gesture_triggers_open = true,
+            Target::InputDiagnosis => {
+                self.open_diagnosis(None);
+                self.trial_app = app_match;
+            }
             Target::GestureAdvanced => {
                 self.gesture_advanced = true;
                 self.page_scroll.scroll_to_bottom();
@@ -225,6 +258,7 @@ impl Settings {
             Target::CustomExtensions => self.select_extension(0),
             Target::Extension(index) => self.select_extension(index),
             Target::Json => {
+                self.select_preference(PreferenceTab::Data);
                 self.config_advanced = true;
                 self.json = true;
                 self.page_scroll.scroll_to_bottom();
@@ -305,6 +339,8 @@ impl Settings {
             .map_or_else(|| search::Index::new(&self.draft), |(index, _)| index);
         self.query = Some(SearchPalette {
             text: String::new(),
+            scope: cx.focus_handle(),
+            close: cx.focus_handle(),
             field: field.clone(),
             previous_focus: win.focused(cx),
             matches: index.matches(&self.draft, ""),
@@ -338,11 +374,31 @@ impl Settings {
         cx.notify();
     }
 
-    pub(super) fn palette_key(&mut self, key: &str, win: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn palette_key(
+        &mut self,
+        key: &Keystroke,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(p) = &mut self.query else { return };
-        match key {
+        match key.key.as_str() {
             "escape" => {
+                cx.stop_propagation();
                 self.close_search(win, cx);
+                return;
+            }
+            "enter"
+                if !p.close.is_focused(win)
+                    && !p.field.read(cx).focus_handle(cx).is_focused(win) =>
+            {
+                if let Some(&index) = p.matches.get(p.selected) {
+                    let hit = &p.index.entries[index];
+                    if hit.toggle_module().is_some() {
+                        let target = hit.target.clone();
+                        cx.stop_propagation();
+                        self.jump(target, win, cx);
+                    }
+                }
                 return;
             }
             "up" => p.select(p.selected.saturating_sub(1)),
@@ -350,18 +406,25 @@ impl Settings {
             "pageup" => p.select(p.selected.saturating_sub(8)),
             "pagedown" => p.select(p.selected + 8),
             "tab" => {
-                let Some(&i) = p.matches.get(p.selected) else {
-                    return;
-                };
-                let Some(id) = p.index.entries[i].toggle_module() else {
-                    return;
-                };
-                self.toggle_module_from_search(id, cx);
-                cx.stop_propagation();
-                cx.notify();
-                return;
+                let reverse = key.modifiers.shift;
+                let input = p.field.read(cx).focus_handle(cx);
+                if reverse && input.is_focused(win) {
+                    win.focus(&p.close, cx);
+                } else if !reverse && p.close.is_focused(win) {
+                    win.focus(&input, cx);
+                } else if reverse {
+                    win.focus_prev(cx);
+                } else {
+                    win.focus_next(cx);
+                }
+                if !p.scope.contains_focused(win, cx) {
+                    win.focus(if reverse { &p.close } else { &input }, cx);
+                }
             }
             _ => return,
+        }
+        if key.key != "tab" && !p.field.read(cx).focus_handle(cx).is_focused(win) {
+            p.field.update(cx, |field, cx| field.focus(win, cx));
         }
         cx.stop_propagation();
         cx.notify();
@@ -402,7 +465,7 @@ impl Settings {
             _ => None,
         };
         let selected_is_command = matches!(selected_target, Some(Target::Command(_)));
-        let can_toggle = selected.and_then(search::Hit::toggle_module).is_some();
+        let selected_module = selected.and_then(search::Hit::toggle_module);
         let results = uniform_list(
             "search-results",
             count,
@@ -465,6 +528,8 @@ impl Settings {
         .h(px(count.min(8) as f32 * ROW_HEIGHT))
         .w_full();
         let dialog = card(cx)
+            .tab_group()
+            .track_focus(&p.scope)
             .w(px(580.))
             .p_4()
             .gap_3()
@@ -478,6 +543,8 @@ impl Settings {
                     .child(div().flex_1().child(Input::new(&p.field)))
                     .child(
                         Button::new("close-search")
+                            .track_focus(&p.close)
+                            .tab_index(1)
                             .compact()
                             .label("Esc")
                             .on_click(cx.listener(|s, _, w, c| s.close_search(w, c))),
@@ -533,8 +600,16 @@ impl Settings {
                     .child(div().flex_1())
                     .child(kbd("↑ ↓", cx))
                     .child(note("选择", cx))
-                    .when(can_toggle, |line| {
-                        line.child(kbd("Tab", cx)).child(note("开关", cx))
+                    .when_some(selected_module, |line, id| {
+                        line.child(
+                            Switch::new("palette-toggle")
+                                .checked(self.draft.modules.get(&id).copied().unwrap_or(false))
+                                .label(id.label())
+                                .accessibility_label(format!("全局开关：{}", id.label()))
+                                .on_change(cx.listener(move |settings, _, _, cx| {
+                                    settings.toggle_module_from_search(id, cx)
+                                })),
+                        )
                     })
                     .child(kbd("Enter", cx))
                     .child(note(

@@ -229,6 +229,38 @@ impl Settings {
     pub(super) fn scenario_panel(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
         let (input, name) = self.new_name(SCENARIO, win, cx);
         let mut panel = card(cx).child(heading("切换场景"));
+        let protected = self.draft.recording_privacy.is_some();
+        let mut privacy = row()
+            .flex_wrap()
+            .gap_2()
+            .child("录屏隐私保护")
+            .child(div().flex_1());
+        if protected && self.draft.installed(ModuleId::LiveEcho) {
+            privacy = privacy.child(link_btn(
+                cx,
+                "recording-allowed",
+                format!("允许的快捷键 · {}", self.draft.demo_shortcuts.len()),
+                |s| {
+                    s.go(search::PRESENTATION);
+                    s.echo_advanced = true;
+                    Ok(())
+                },
+            ));
+        }
+        let privacy = privacy.child(toggle(
+            cx,
+            "recording-privacy",
+            "录屏隐私保护",
+            protected,
+            |s, on| {
+                if on {
+                    s.draft.recording_privacy = Some(config::RecordingPrivacy::default());
+                } else {
+                    end_recording(&mut s.draft);
+                }
+            },
+        ));
+        panel = panel.child(self.anchor_setting(search::Setting::RecordingPrivacy, privacy, cx));
         let target = if self.draft.app_profiles.contains_key(&self.app) {
             format!("所选程序 · {}", self.app)
         } else {
@@ -249,44 +281,6 @@ impl Settings {
                 false,
                 cx,
             ));
-            if name == "录屏" {
-                let protected = self.draft.recording_privacy.is_some();
-                let mut privacy = row()
-                    .flex_wrap()
-                    .gap_2()
-                    .child("录屏隐私保护")
-                    .child(div().flex_1());
-                if protected && self.draft.installed(ModuleId::LiveEcho) {
-                    privacy = privacy.child(link_btn(
-                        cx,
-                        "recording-allowed",
-                        format!("允许的快捷键 · {}", self.draft.demo_shortcuts.len()),
-                        |s| {
-                            s.go(search::PRESENTATION);
-                            s.echo_advanced = true;
-                            Ok(())
-                        },
-                    ));
-                }
-                let privacy = privacy.child(toggle(
-                    cx,
-                    "recording-privacy",
-                    "录屏隐私保护",
-                    protected,
-                    |s, on| {
-                        if on {
-                            s.draft.recording_privacy = Some(config::RecordingPrivacy::default());
-                        } else {
-                            end_recording(&mut s.draft);
-                        }
-                    },
-                ));
-                panel = panel.child(self.anchor_setting(
-                    search::Setting::RecordingPrivacy,
-                    privacy,
-                    cx,
-                ));
-            }
         }
         for (name, switches) in &self.draft.scenarios {
             panel = panel.child(self.scenario_row(name, switches.clone(), true, cx));

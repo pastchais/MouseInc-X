@@ -1,14 +1,70 @@
 use super::*;
+use anyhow::Context as _;
 use config::{
     Action, DynamicMenuKind, RadialItem, ThemeAppearance, ThemePreset, legacy_import::LegacySuite,
 };
 
 #[derive(Clone, Copy, PartialEq)]
 enum Pack {
+    Back,
+    Pointer,
+    Volume,
     Everyday,
     Work,
     Design,
     Import,
+}
+
+impl Pack {
+    fn practice(self) -> Option<practice::Kind> {
+        match self {
+            Self::Back => Some(practice::Kind::Gesture(0)),
+            Self::Pointer => Some(practice::Kind::Pointer),
+            Self::Volume => Some(practice::Kind::WheelEdge),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn back_ready(gesture: &config::GestureConfig) -> bool {
+    gesture.triggers.iter().any(|trigger| {
+        trigger.enabled
+            && trigger.button == crate::gesture::trigger::Button::Right
+            && trigger.modifiers == 0
+            && trigger.group.is_none()
+    })
+}
+
+fn prepare_back(gesture: &mut config::GestureConfig) -> Result<()> {
+    use crate::gesture::edit;
+    if let Some(index) = edit::binding_index(&gesture.global_rules, "LEFT") {
+        let rule = &gesture.global_rules[index];
+        ensure!(
+            rule.valid
+                && matches!(rule.actions.as_slice(), [Action::SendKeys { keys }]
+            if crate::presentation::Operation::binding(keys) == crate::presentation::Operation::Back),
+            "左划已自定义或停用，请在鼠标手势中选择后退动作"
+        );
+    } else {
+        let back = config::common_gesture_rules()
+            .into_iter()
+            .find(|rule| rule.sign == "LEFT")
+            .context("缺少默认后退动作")?;
+        gesture.global_rules.push(back);
+    }
+    if !gesture
+        .templates
+        .iter()
+        .any(|template| template.sign.eq_ignore_ascii_case("LEFT"))
+    {
+        let template = config::GestureConfig::default()
+            .templates
+            .into_iter()
+            .find(|template| template.sign == "LEFT")
+            .context("缺少默认左划模板")?;
+        gesture.templates.push(template);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +77,8 @@ struct SetupEffect {
 pub struct Setup {
     original: Config,
     selection: Option<Pack>,
+    presets: bool,
+    edit_triggers: bool,
     pub calibrated: bool,
     report: Option<String>,
     effects: Vec<SetupEffect>,
@@ -59,6 +117,8 @@ impl Setup {
         Self {
             original: cfg.clone(),
             selection: None,
+            presets: false,
+            edit_triggers: false,
             calibrated: false,
             report: None,
             effects: vec![],
@@ -82,7 +142,30 @@ impl Setup {
         next.theme = current.theme.clone();
         next.pointer = current.pointer.clone();
         let mut report = None;
-        if pack == Pack::Import {
+        if let Some(kind) = pack.practice() {
+            next.require_installed(kind.module())?;
+            next.set_enabled(kind.module(), true)?;
+            if pack == Pack::Back {
+                if self.selection == Some(Pack::Back) {
+                    next.gesture.triggers.clone_from(&current.gesture.triggers);
+                }
+                prepare_back(&mut next.gesture)?;
+            }
+            if pack == Pack::Volume {
+                let edge = &mut next.wheel_edge.left;
+                let defaults = config::WheelEdgeConfig::default().left;
+                if *edge == config::EdgeBinding::default() {
+                    *edge = defaults;
+                } else {
+                    ensure!(
+                        edge.up_actions == defaults.up_actions
+                            && edge.down_actions == defaults.down_actions,
+                        "左边缘已有自定义操作，未覆盖。请在边缘滚轮中选择音量调节"
+                    );
+                    edge.valid = true;
+                }
+            }
+        } else if pack == Pack::Import {
             let suite = suite.ok_or_else(|| anyhow::anyhow!("未找到旧版配置"))?;
             report = Some(import_settings(&mut next, suite)?);
         } else {
@@ -150,6 +233,7 @@ impl Setup {
             })
             .collect();
         self.selection = Some(pack);
+        self.edit_triggers = pack == Pack::Back && !back_ready(&next.gesture);
         self.report = report;
         Ok(next)
     }
@@ -228,6 +312,12 @@ impl Settings {
             .expect("起始页")
             .select(&self.draft, pack, suite)?;
         self.reset_editor(next);
+        if let Some(kind) = pack.practice() {
+            if pack == Pack::Back && !back_ready(&self.draft.gesture) {
+                bail!("先启用无修饰键的鼠标右键，选择「按应用切换」");
+            }
+            self.start_practice(kind)?;
+        }
         Ok(())
     }
 
@@ -238,6 +328,10 @@ impl Settings {
         let Some(setup) = self.setup.as_ref() else {
             return Ok(());
         };
+        ensure!(
+            !accept || setup.selection != Some(Pack::Back) || back_ready(&self.draft.gesture),
+            "请先修复右键手势触发键"
+        );
         self.setup_completion_pending = accept && setup.original.setup_pending;
         self.show_setup_completion = false;
         if setup.original.setup_pending {
@@ -274,23 +368,60 @@ impl Settings {
 
     pub fn setup_page(&mut self, setup: &Setup, cx: &mut Context<Self>) -> Div {
         let pal = BrandPalette::for_theme(&self.draft.theme, cx.theme().is_dark());
-        let mut left = col()
-            .flex_1()
-            .gap_2()
-            .px_6()
-            .py_5()
-            .justify_center()
-            .child(heading("选择起始配置").text_size(px(25.)).mb_3());
-        for (pack, title, desc, icon) in [
-            (Pack::Everyday, "日常使用", "指针定位、灵控圆盘", 2),
-            (Pack::Work, "开发办公", "增加手势、屏幕边角和剪贴板", 5),
-            (
-                Pack::Design,
-                "设计创作",
-                "保留画布右键，启用触发角和剪贴板",
-                4,
-            ),
-        ] {
+        let mut left = col().flex_1().gap_2().px_6().py_5().justify_center().child(
+            row()
+                .flex_wrap()
+                .justify_between()
+                .mb_2()
+                .child(
+                    heading(if setup.presets {
+                        "选择起始配置"
+                    } else {
+                        "先试哪一项？"
+                    })
+                    .text_size(px(25.)),
+                )
+                .child(button(
+                    cx,
+                    "setup-mode",
+                    if setup.presets {
+                        "按目标试用"
+                    } else {
+                        "更多预设"
+                    },
+                    |settings| {
+                        if let Some(wizard) = &mut settings.setup {
+                            wizard.presets = !wizard.presets;
+                        }
+                        Ok(())
+                    },
+                )),
+        );
+        let choices = if setup.presets {
+            [
+                (Pack::Everyday, "日常使用", "指针定位、灵控圆盘", 2),
+                (Pack::Work, "开发办公", "增加手势、屏幕边角和剪贴板", 5),
+                (
+                    Pack::Design,
+                    "设计创作",
+                    "保留画布右键，启用触发角和剪贴板",
+                    4,
+                ),
+            ]
+        } else {
+            [
+                (Pack::Back, "上网后退", "按住右键向左划", 4),
+                (Pack::Pointer, "找到指针", "全屏快甩，自动校准", 2),
+                (Pack::Volume, "调节音量", "在屏幕左边缘滚动滚轮", 5),
+            ]
+        };
+        for (pack, title, desc, icon) in choices {
+            if pack
+                .practice()
+                .is_some_and(|kind| !self.draft.installed(kind.module()))
+            {
+                continue;
+            }
             let active = setup.selection == Some(pack);
             let outline = if active {
                 cx.theme().primary
@@ -345,9 +476,9 @@ impl Settings {
                         if s.busy {
                             return;
                         }
-                        match s.select_pack(pack) {
-                            Ok(()) => s.changed(),
-                            Err(e) => s.error = format!("{e:#}"),
+                        s.error.clear();
+                        if let Err(error) = s.select_pack(pack) {
+                            s.error = format!("{error:#}");
                         }
                         cx.notify();
                     })),
@@ -405,7 +536,9 @@ impl Settings {
                 note("原版正在运行，请先暂停原版手势以避免冲突。", cx).text_color(rgb(0xd99834)),
             );
         }
-        let calibrate = self.draft.installed(ModuleId::PointerLocator);
+        let goal = setup.selection.and_then(Pack::practice);
+        let calibrate = self.draft.installed(ModuleId::PointerLocator)
+            && (setup.presets || goal == Some(practice::Kind::Pointer));
         if calibrate {
             let mut calibration = col()
                 .mt_2()
@@ -445,7 +578,49 @@ impl Settings {
             .bg(cx.theme().sidebar)
             .border_l_1()
             .border_color(cx.theme().border);
-        if self.draft.installed(ModuleId::RadialMenu) {
+        if let Some(kind) = goal {
+            let id = kind.module();
+            let (icon, hint) = match kind {
+                practice::Kind::Pointer => (2, "快甩鼠标，找到指针"),
+                practice::Kind::WheelEdge => (5, "贴着屏幕左侧滚动，试调音量"),
+                _ => (4, "按住鼠标右键向左划，再松开"),
+            };
+            right = right
+                .px_4()
+                .gap_3()
+                .child(
+                    Icon::empty()
+                        .data(nav_svg(icon))
+                        .size(px(52.))
+                        .text_color(cx.theme().primary),
+                )
+                .child(heading(id.label()).text_size(px(22.)))
+                .child(note(hint, cx))
+                .child(button(
+                    cx,
+                    "setup-practice",
+                    "再试一次",
+                    move |settings| {
+                        ensure!(
+                            kind != practice::Kind::Gesture(0)
+                                || back_ready(&settings.draft.gesture),
+                            "请启用无修饰键的鼠标右键，并选择按应用切换"
+                        );
+                        settings.start_practice(kind)
+                    },
+                ));
+            if kind == practice::Kind::Gesture(0) {
+                right = right.child(button(cx, "setup-triggers", "调整触发键", |settings| {
+                    if let Some(wizard) = &mut settings.setup {
+                        wizard.edit_triggers = !wizard.edit_triggers;
+                    }
+                    Ok(())
+                }));
+                if setup.edit_triggers {
+                    right = right.child(self.trigger_editor(0, cx));
+                }
+            }
+        } else if self.draft.installed(ModuleId::RadialMenu) {
             let page = self.draft.radial.pages[0].clone();
             let count = self.draft.radial.pages.len();
             let wheel = self.wheel(&page, false, count, 0, cx);
@@ -496,11 +671,12 @@ impl Settings {
             ))
             .child(div().flex_1());
         let first = setup.original.setup_pending;
-        if !first {
-            foot = foot.child(link_btn(cx, "setup-back", "取消", |s| {
-                s.leave_setup(false)
-            }));
-        }
+        foot = foot.child(link_btn(
+            cx,
+            "setup-back",
+            if first { "保留原配置" } else { "取消" },
+            |s| s.leave_setup(false),
+        ));
         if calibrate && !setup.calibrated {
             if setup.selection.is_some() {
                 foot = foot.child(link_btn(
@@ -520,25 +696,20 @@ impl Settings {
                 })
                 .primary(),
             );
-        } else {
-            if setup.selection.is_some() {
-                foot = foot.child(
-                    button(
-                        cx,
-                        "setup-apply",
-                        if first {
-                            "完成设置"
-                        } else {
-                            "应用更改"
-                        },
-                        |s| s.leave_setup(true),
-                    )
-                    .primary(),
-                );
-            }
-        }
-        if setup.selection.is_none() {
-            foot = foot.child(note("请先选择一个起始配置。", cx));
+        } else if setup.selection.is_some() {
+            foot = foot.child(
+                button(
+                    cx,
+                    "setup-apply",
+                    if first {
+                        "完成设置"
+                    } else {
+                        "应用更改"
+                    },
+                    |s| s.leave_setup(true),
+                )
+                .primary(),
+            );
         }
         col()
             .gap_0()
@@ -581,6 +752,49 @@ impl Settings {
 mod tests {
     use super::{Config, ModuleId, Pack, Result, Setup, config, immediate_trials, import_settings};
     use crate::settings::practice;
+
+    #[test]
+    fn goal_selection_enables_only_requested_module_and_protects_custom_keys() -> Result<()> {
+        let mut cfg = Config::default();
+        cfg.set_enabled(ModuleId::PointerLocator, false)?;
+        cfg.set_enabled(ModuleId::Hotkeys, true)?;
+        for pack in [Pack::Back, Pack::Volume, Pack::Pointer] {
+            let mut setup = Setup::new(&cfg);
+            let next = setup.select(&cfg, pack, None)?;
+            let mut expected = cfg.clone();
+            expected.set_enabled(pack.practice().unwrap().module(), true)?;
+            assert!(next == expected);
+            assert!(setup.original == cfg);
+        }
+        cfg.gesture.global_rules[0].valid = false;
+        cfg.wheel_edge.left.up_actions.clear();
+        cfg.set_installed(ModuleId::PointerLocator, false)?;
+        let mut setup = Setup::new(&cfg);
+        for pack in [Pack::Back, Pack::Volume, Pack::Pointer] {
+            assert!(setup.select(&cfg, pack, None).is_err());
+            assert!(setup.selection.is_none());
+            assert!(setup.original == cfg);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn goal_restores_only_missing_back_rule_and_can_repair_trigger() -> Result<()> {
+        let mut cfg = Config::default();
+        cfg.gesture.global_rules.clear();
+        cfg.gesture.templates.clear();
+        cfg.gesture.triggers[0].enabled = false;
+        let mut setup = Setup::new(&cfg);
+        let mut next = setup.select(&cfg, Pack::Back, None)?;
+        assert!(setup.edit_triggers);
+        assert_eq!(next.gesture.global_rules.len(), 1);
+        assert_eq!(next.gesture.templates.len(), 1);
+        next.gesture.triggers[0].enabled = true;
+        let ready = setup.select(&next, Pack::Back, None)?;
+        assert!(super::back_ready(&ready.gesture));
+        assert!(!setup.edit_triggers);
+        Ok(())
+    }
 
     #[test]
     fn preset_effects_match_the_actual_config_difference() -> Result<()> {

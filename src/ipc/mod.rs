@@ -108,6 +108,8 @@ pub enum Reply {
         #[serde(default)]
         supports_window_layouts: bool,
         #[serde(default)]
+        supports_layout_displays: bool,
+        #[serde(default)]
         supports_changes: bool,
         #[serde(default)]
         config_revision: u64,
