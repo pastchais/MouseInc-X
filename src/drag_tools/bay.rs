@@ -335,11 +335,6 @@ impl Caches {
 }
 
 enum WorkerRequest {
-    Relocate {
-        request: relocate::Request,
-        generation: u64,
-        owner: isize,
-    },
     OpenFile {
         path: PathBuf,
         reveal: bool,
@@ -363,6 +358,12 @@ enum WorkerRequest {
         generation: u64,
         owner: isize,
     },
+}
+
+struct DialogRequest {
+    request: relocate::Request,
+    generation: u64,
+    owner: isize,
 }
 
 enum WorkerResult {
@@ -601,6 +602,7 @@ pub(super) struct Bay {
     caches: Caches,
     generation: Arc<AtomicU64>,
     worker_tx: Option<mpsc::Sender<WorkerRequest>>,
+    dialog_tx: Option<mpsc::Sender<DialogRequest>>,
     worker_rx: mpsc::Receiver<WorkerResult>,
     missing_pending: bool,
     relocation_pending: bool,
@@ -632,50 +634,24 @@ impl Bay {
         let font = FontFile::load_system()?;
         let generation = Arc::new(AtomicU64::new(1));
         let (request_tx, request_rx) = mpsc::channel::<WorkerRequest>();
+        let (dialog_tx, dialog_rx) = mpsc::channel::<DialogRequest>();
         let (result_tx, result_rx) = mpsc::channel::<WorkerResult>();
         let worker_tx = {
             let shared = generation.clone();
+            let results = result_tx.clone();
             std::thread::Builder::new()
                 .name("mouseinc-bay-worker".into())
                 .spawn(move || {
                     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
                     while let Ok(request) = request_rx.recv() {
                         match request {
-                            WorkerRequest::Relocate {
-                                request,
-                                generation,
-                                owner,
-                            } => {
-                                let current = || shared.load(Ordering::Relaxed) == generation;
-                                if !current() {
-                                    continue;
-                                }
-                                let result = com
-                                    .ok()
-                                    .context("无法初始化文件对话框")
-                                    .and_then(|()| request.run(owner, current));
-                                if current()
-                                    && result_tx
-                                        .send(WorkerResult::Relocate { generation, result })
-                                        .is_ok()
-                                {
-                                    unsafe {
-                                        let _ = PostMessageW(
-                                            Some(HWND(owner as _)),
-                                            EVENT,
-                                            WPARAM(0),
-                                            LPARAM(0),
-                                        );
-                                    }
-                                }
-                            }
                             WorkerRequest::OpenFile {
                                 path,
                                 reveal,
                                 owner,
                             } => {
                                 if let Err(error) = drag_source::open_file(&path, reveal)
-                                    && result_tx.send(WorkerResult::OpenFailed(error)).is_ok()
+                                    && results.send(WorkerResult::OpenFailed(error)).is_ok()
                                 {
                                     unsafe {
                                         let _ = PostMessageW(
@@ -701,7 +677,7 @@ impl Bay {
                                 if shared.load(Ordering::Relaxed) != generation {
                                     continue;
                                 }
-                                if result_tx
+                                if results
                                     .send(WorkerResult::Icon {
                                         id,
                                         generation,
@@ -733,7 +709,7 @@ impl Bay {
                                 if shared.load(Ordering::Relaxed) != generation {
                                     continue;
                                 }
-                                if result_tx
+                                if results
                                     .send(WorkerResult::Thumb {
                                         id,
                                         generation,
@@ -766,7 +742,7 @@ impl Bay {
                                 if shared.load(Ordering::Relaxed) != generation {
                                     continue;
                                 }
-                                if result_tx
+                                if results
                                     .send(WorkerResult::Missing {
                                         generation,
                                         statuses,
@@ -792,6 +768,49 @@ impl Bay {
                 .context("无法启动暂存舱后台线程")?;
             Some(request_tx)
         };
+        let dialog_worker = {
+            let shared = generation.clone();
+            let results = result_tx.clone();
+            std::thread::Builder::new()
+                .name("mouseinc-bay-dialog".into())
+                .spawn(move || {
+                    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                    while let Ok(DialogRequest {
+                        request,
+                        generation,
+                        owner,
+                    }) = dialog_rx.recv()
+                    {
+                        let current = || shared.load(Ordering::Relaxed) == generation;
+                        if !current() {
+                            continue;
+                        }
+                        let result = com
+                            .ok()
+                            .context("无法初始化文件对话框")
+                            .and_then(|()| request.run(owner, current));
+                        if current()
+                            && results
+                                .send(WorkerResult::Relocate { generation, result })
+                                .is_ok()
+                        {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(owner as _)),
+                                    EVENT,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                    if com.is_ok() {
+                        unsafe { CoUninitialize() };
+                    }
+                })
+                .context("无法启动暂存舱对话框线程")?;
+            Some(dialog_tx)
+        };
         let area = context::cursor_pos()
             .ok()
             .and_then(|point| area_at(point).ok());
@@ -806,6 +825,7 @@ impl Bay {
             },
             generation,
             worker_tx,
+            dialog_tx: dialog_worker,
             worker_rx: result_rx,
             missing_pending: false,
             relocation_pending: false,
@@ -1237,6 +1257,7 @@ impl Bay {
     }
 
     fn hide(&mut self) -> Result<()> {
+        crate::native_dialog::cancel_owned(self.app_owner.0 as isize);
         self.close_search();
         self.drop_feedback = None;
         self.list = ItemList::default();
@@ -2238,10 +2259,10 @@ impl Bay {
                     id,
                     choice == 11,
                 );
-                self.worker_tx
+                self.dialog_tx
                     .as_ref()
-                    .context("暂存后台线程不可用")?
-                    .send(WorkerRequest::Relocate {
+                    .context("暂存对话框线程不可用")?
+                    .send(DialogRequest {
                         request,
                         generation: self.caches.generation,
                         owner: self.app_owner.0 as isize,
@@ -2681,7 +2702,9 @@ impl Drop for Bay {
     fn drop(&mut self) {
         self.close_search();
         self.generation.store(u64::MAX, Ordering::Relaxed);
+        crate::native_dialog::cancel_owned(self.app_owner.0 as isize);
         self.worker_tx = None;
+        self.dialog_tx = None;
         self.close_preview();
         self.motion = None;
         self.caches.clear();

@@ -137,13 +137,14 @@ impl Request {
         ensure!(current(), "暂存内容已变化");
         let (changes, rows) = self.plan(&target, Path::try_exists)?;
         let total = changes.len();
-        ensure!(total > 0, "没有唯一匹配，请用「指定此文件」逐项选择");
         let pages = rows.chunks(8);
         let count = pages.len();
         for (index, lines) in pages.enumerate() {
             ensure!(current(), "暂存内容已变化");
-            let action = if index + 1 == count {
+            let action = if index + 1 == count && total > 0 {
                 format!("仅更新 {total} 条暂存引用，不移动原文件。确认更新？")
+            } else if index + 1 == count {
+                "没有可更新的唯一匹配。此预览不会修改暂存引用。关闭？".to_owned()
             } else {
                 "继续查看下一页？".to_owned()
             };
@@ -157,6 +158,9 @@ impl Request {
             if native_dialog::confirm(owner, &title, &message)?.is_none() {
                 return Ok(Vec::new());
             }
+        }
+        if total == 0 {
+            return Ok(Vec::new());
         }
         ensure!(current(), "暂存内容已变化");
         for change in &changes {
@@ -241,6 +245,20 @@ mod tests {
         stage.relocate(single)?;
         assert_eq!(stage.get(3).unwrap().path(), Some(target));
         assert!(stage.get(4).unwrap().missing);
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_batch_keeps_a_read_only_status_preview() -> Result<()> {
+        let stage = staged();
+        let request = Request::collect(&stage, &[1, 2, 3, 4, 5], &HashSet::new(), 1, false);
+        let (changes, rows) = request.plan(Path::new(r"D:missing"), |_| Ok(false))?;
+        assert!(changes.is_empty());
+        assert_eq!(rows.len(), 5);
+        assert!(
+            rows.iter()
+                .all(|row| { row.starts_with("未找到") || row.starts_with("重名") })
+        );
         Ok(())
     }
 }

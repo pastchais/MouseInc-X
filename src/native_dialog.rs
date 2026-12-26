@@ -24,6 +24,36 @@ pub(crate) fn confirm(owner: isize, title: &str, message: &str) -> Result<Option
     Ok((answer == IDYES).then_some(()))
 }
 
+pub(crate) fn cancel_owned(owner: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GW_OWNER, GetClassNameW, GetWindow, IsWindowVisible, PostMessageW, WM_CLOSE,
+    };
+    unsafe extern "system" fn close_dialog(
+        hwnd: HWND,
+        data: windows::Win32::Foundation::LPARAM,
+    ) -> windows::core::BOOL {
+        if !unsafe { IsWindowVisible(hwnd).as_bool() }
+            || unsafe { GetWindow(hwnd, GW_OWNER).ok() } != Some(HWND(data.0 as _))
+        {
+            return windows::core::BOOL(1);
+        }
+        let mut class = [0u16; 32];
+        let length = unsafe { GetClassNameW(hwnd, &mut class) };
+        if length > 0 && String::from_utf16_lossy(&class[..length as usize]) == "#32770" {
+            let _ = unsafe {
+                PostMessageW(Some(hwnd), WM_CLOSE, Default::default(), Default::default())
+            };
+        }
+        windows::core::BOOL(1)
+    }
+    unsafe {
+        let _ = EnumWindows(
+            Some(close_dialog),
+            windows::Win32::Foundation::LPARAM(owner),
+        );
+    }
+}
+
 pub(crate) fn choose_file(
     owner: isize,
     filter: PCWSTR,
