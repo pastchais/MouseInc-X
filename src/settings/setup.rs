@@ -434,6 +434,35 @@ impl Settings {
                 cx.theme().muted_foreground
             };
             let hover = cx.theme().accent;
+            let content = if setup.presets {
+                col()
+                    .flex_1()
+                    .gap_1()
+                    .child(heading(title))
+                    .child(note(desc, cx))
+            } else {
+                let cue = match pack {
+                    Pack::Back => row().child(kbd("鼠标右键", cx)).child(
+                        Icon::empty()
+                            .data(icon!("M21 12H3m7-7-7 7 7 7"))
+                            .size(px(20.)),
+                    ),
+                    Pack::Volume => row()
+                        .child(
+                            views::drag_tools::dock_marker(crate::drag_tools::Edge::Left, cx)
+                                .id("setup-volume-edge")
+                                .role(Role::Image)
+                                .aria_label("左边缘"),
+                        )
+                        .child(kbd("滚轮", cx)),
+                    _ => row().child(note("快甩校准", cx)),
+                };
+                row()
+                    .flex_1()
+                    .justify_between()
+                    .child(heading(title))
+                    .child(cue)
+            };
             left = left.child(
                 row()
                     .gap_4()
@@ -449,21 +478,22 @@ impl Settings {
                     })
                     .when(active, |d| d.bg(cx.theme().sidebar_accent))
                     .id(title)
+                    .aria_label(format!("{title}，{desc}"))
                     .cursor_pointer()
                     .when(!active, |d| d.hover(move |d| d.bg(hover)))
                     .child(
                         Icon::empty()
-                            .data(nav_svg(icon))
+                            .data(if pack == Pack::Volume {
+                                icon!(
+                                    "M3 9h4l5-4v14l-5-4H3zM16 9a5 5 0 0 1 0 6M19 6a9 9 0 0 1 0 12"
+                                )
+                            } else {
+                                nav_svg(icon)
+                            })
                             .size(px(21.))
                             .text_color(outline),
                     )
-                    .child(
-                        col()
-                            .flex_1()
-                            .gap_1()
-                            .child(heading(title))
-                            .child(note(desc, cx)),
-                    )
+                    .child(content)
                     .child(
                         div()
                             .size(px(17.))
@@ -631,7 +661,7 @@ impl Settings {
             let wheel = self.wheel(&page, false, count, 0, cx);
             right = right.child(wheel).child(
                 row()
-                    .child(kbd(self.draft.radial.hotkey.clone(), cx))
+                    .child(keycaps(&self.draft.radial.hotkey, cx))
                     .child(practice_button(cx, practice::Kind::Radial)),
             );
         } else {

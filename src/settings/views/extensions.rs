@@ -74,40 +74,31 @@ impl Settings {
         self.clear_controls();
     }
 
-    pub fn extensions(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
-        let mut tabs = row().gap_5().border_b_1().border_color(cx.theme().border);
+    pub(in crate::settings) fn extension_tabs(&self, cx: &Context<Self>) -> Div {
+        let mut tabs = segment_group(cx);
         for (tab, label) in ["已安装", "可用扩展", "自定义扩展"].into_iter().enumerate()
         {
-            let selected = tab == self.extension_tab;
-            let primary = cx.theme().primary;
-            tabs = tabs.child(
-                div()
-                    .id(("extension-tab", tab))
-                    .pb_3()
-                    .border_b_2()
-                    .border_color(Hsla::transparent_black())
-                    .text_color(cx.theme().muted_foreground)
-                    .when(selected, |item| {
-                        item.border_color(primary)
-                            .text_color(primary)
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .hover(move |style| style.text_color(primary))
-                    .cursor_pointer()
-                    .child(label)
-                    .on_click(cx.listener(move |settings, _, _, cx| {
-                        if settings.extension_tab != tab {
-                            settings.extension_tab = tab;
-                            settings.removing = None;
-                            settings.clear_controls();
-                            cx.notify();
-                        }
-                    })),
-            );
+            tabs = tabs.child(tab_button(
+                cx,
+                format!("extension-tab-{tab}"),
+                label,
+                tab == self.extension_tab,
+                move |settings| {
+                    if settings.extension_tab != tab {
+                        settings.extension_tab = tab;
+                        settings.removing = None;
+                        settings.clear_controls();
+                    }
+                    Ok(())
+                },
+            ));
         }
-        let body = col().gap_4().child(tabs);
+        tabs
+    }
+
+    pub fn extensions(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {
         if self.extension_tab == 2 {
-            return body.child(self.custom_extensions(win, cx));
+            return self.custom_extensions(win, cx);
         }
         let installed = self.extension_tab == 0;
         let modules: Vec<_> = search::EXTENSION_NAV
@@ -120,9 +111,9 @@ impl Settings {
             } else {
                 "所有扩展均已安装"
             };
-            return body.child(note(message, cx));
+            return note(message, cx);
         }
-        body.child(self.module_list(&modules, cx))
+        self.module_list(&modules, cx)
     }
 
     fn custom_extensions(&mut self, win: &mut Window, cx: &mut Context<Self>) -> Div {

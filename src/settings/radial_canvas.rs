@@ -80,6 +80,16 @@ fn hit(center: Point<Pixels>, p: Point<Pixels>, sectors: usize) -> Option<usize>
     )
 }
 
+fn radius(center: Point<Pixels>, position: Point<Pixels>) -> f32 {
+    let offset = position - center;
+    f32::from(offset.x).hypot(f32::from(offset.y))
+}
+
+fn swap_pair(from: Option<usize>, to: Option<usize>, count: usize) -> Option<(usize, usize)> {
+    from.zip(to)
+        .filter(|&(start, end)| start != end && start < count && end < count)
+}
+
 fn polar(center: Point<Pixels>, a: f32, r: f32) -> Point<Pixels> {
     center + point(px(a.cos() * r), px(a.sin() * r))
 }
@@ -213,6 +223,20 @@ fn delta_angle(from: f32, to: f32) -> f32 {
 }
 
 impl Settings {
+    pub(super) fn swap_sectors(&mut self, from: usize, to: usize) -> Result<()> {
+        let page = self.pos.page;
+        let items = &mut self.pages_mut()[page].items;
+        ensure!(
+            from < items.len() && to < items.len(),
+            "扇区已变化，请重新选择"
+        );
+        items.swap(from, to);
+        self.pos.slot = to;
+        self.clear_controls();
+        self.toast("已交换扇区");
+        Ok(())
+    }
+
     pub fn wheel(
         &mut self,
         page: &Page,
@@ -221,17 +245,26 @@ impl Settings {
         page_index: usize,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let items = page.items.clone();
+        let mut items = page.items.clone();
         let count = items.len();
         let sectors = layout::page_sectors(page);
-        let selected = self.pos.slot.min(sectors.saturating_sub(1));
         let hover = self.hover.filter(|&i| i < count);
+        let pressed = self.controls.radial_press;
+        let exchange = swap_pair(pressed, hover, count);
+        let selected = if let Some((from, to)) = exchange {
+            items.swap(from, to);
+            to
+        } else {
+            self.pos.slot.min(sectors.saturating_sub(1))
+        };
         let pal = if self.draft.theme.sync_overlays {
             BrandPalette::for_theme(&self.draft.theme, cx.theme().is_dark())
         } else {
             BrandPalette::radial(&self.draft)
         };
         let origin = Rc::new(Cell::new(Point::default()));
+        let down = origin.clone();
+        let release = origin.clone();
         let click = origin.clone();
         let drag = origin.clone();
         let movement = origin.clone();
@@ -267,7 +300,7 @@ impl Settings {
                 }
                 for i in 0..sectors {
                     let is_sel = selected == i && i < count;
-                    let is_hov = hover == Some(i);
+                    let is_hov = hover == Some(i) || pressed == Some(i);
                     let fill: Hsla = if is_sel {
                         rgb(tile).into()
                     } else if is_hov {
@@ -315,16 +348,51 @@ impl Settings {
             canvas_el.into_any_element()
         };
 
+        let release_sector = move |settings: &mut Self,
+                                   event: &MouseUpEvent,
+                                   _: &mut Window,
+                                   cx: &mut Context<Self>| {
+            let Some(source) = settings.controls.radial_press.take() else {
+                return;
+            };
+            let target = hit(release.get(), event.position, sectors).filter(|&index| index < count);
+            settings.hover = target;
+            if let Some((from, to)) = swap_pair(Some(source), target, count) {
+                settings.run_control(|state| state.swap_sectors(from, to), cx);
+            }
+            cx.notify();
+        };
         let half = layout::HALF;
         let mut wheel = div()
             .id("wheel")
             .relative()
             .size(px(half * 2.))
             .flex_shrink_0()
-            .cursor_pointer()
-            .child(paint)
+            .cursor(if pressed.is_some() {
+                CursorStyle::ClosedHand
+            } else if hover.is_some() && self.setup.is_none() {
+                CursorStyle::OpenHand
+            } else {
+                CursorStyle::PointingHand
+            })
+            .child(
+                div()
+                    .id("wheel-bounds")
+                    .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .child(paint)
+                    .on_hover(cx.listener(|settings, inside, _, cx| {
+                        if !inside {
+                            settings.controls.radial_press = None;
+                            settings.hover = None;
+                            cx.notify();
+                        }
+                    })),
+            )
             .on_scroll(cx.listener(move |s, e: &ScrollEvent, _, cx| {
-                if s.setup.is_some() {
+                if s.setup.is_some() || s.controls.radial_press.is_some() {
                     return;
                 }
                 let dy = match e.delta {
@@ -349,41 +417,61 @@ impl Settings {
                     cx.notify();
                 }
             }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |settings, event: &MouseDownEvent, _, cx| {
+                    if settings.busy || settings.setup.is_some() {
+                        return;
+                    }
+                    let slot =
+                        hit(down.get(), event.position, sectors).filter(|&index| index < count);
+                    settings.controls.radial_press = slot;
+                    settings.hover = slot;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(MouseButton::Left, cx.listener(release_sector.clone()))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(release_sector))
             .on_click(cx.listener(move |settings, event: &ClickEvent, _, cx| {
+                if settings.busy {
+                    return;
+                }
+                if nested && let ClickEvent::Mouse(mouse) = event {
+                    let in_center = |position| radius(click.get(), position) <= layout::INNER;
+                    if in_center(mouse.down.position) && in_center(event.position()) {
+                        settings.leave_radial_page();
+                        cx.notify();
+                        return;
+                    }
+                }
                 let Some(slot) = hit(click.get(), event.position(), sectors) else {
                     return;
                 };
-                if slot >= count {
+                if slot >= count
+                    || matches!(event, ClickEvent::Mouse(mouse)
+                    if hit(click.get(), mouse.down.position, sectors) != Some(slot))
+                {
                     return;
                 }
                 settings.pos.slot = slot;
                 if settings.setup.is_none() {
                     settings.clear_controls();
-                    if let ClickEvent::Mouse(mouse) = event
-                        && let Some(from) = hit(click.get(), mouse.down.position, sectors)
-                        && from != slot
-                        && from < count
-                    {
-                        let page = settings.pos.page;
-                        settings.pages_mut()[page].items.swap(from, slot);
-                        settings.changed();
-                        settings.toast(format!("已交换扇区 {} 与 {}", from + 1, slot + 1));
-                    } else if event.click_count() == 2 {
+                    if event.click_count() == 2 {
                         settings.enter();
                     }
                 }
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
+                if s.controls.radial_press.is_some()
+                    && (!e.dragging() || radius(movement.get(), e.position) > layout::OUTER)
+                {
+                    s.controls.radial_press = None;
+                    cx.notify();
+                }
                 let hover = hit(movement.get(), e.position, sectors).filter(|&i| i < count);
                 if s.hover != hover {
                     s.hover = hover;
-                    cx.notify()
-                }
-            }))
-            .on_hover(cx.listener(|s, on, _, cx| {
-                if !on {
-                    s.hover = None;
                     cx.notify()
                 }
             }))
@@ -425,7 +513,7 @@ impl Settings {
             }));
         for (i, item) in items.iter().enumerate() {
             let angle = layout::angle(i, sectors);
-            let highlighted = selected == i || hover == Some(i);
+            let highlighted = selected == i || hover == Some(i) || pressed == Some(i);
             let icon_color = if highlighted {
                 pal.nav_active_fg
             } else {
@@ -460,7 +548,14 @@ impl Settings {
                     ),
             );
         }
-        let center = if let Some(item) = hover.and_then(|i| items.get(i)) {
+        let center = if exchange.is_some() {
+            div().child(
+                Icon::empty()
+                    .data(icon!("M3 8h17l-4-4M21 16H4l4 4"))
+                    .size(px(24.))
+                    .text_color(rgb(pal.accent)),
+            )
+        } else if let Some(item) = hover.and_then(|i| items.get(i)) {
             col()
                 .gap_0()
                 .items_center()
@@ -510,12 +605,6 @@ impl Settings {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(page.name.clone()),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(pal.muted))
-                        .child(format!("{sectors} 扇区")),
-                )
                 .when(count > 1, |center| center.child(dots))
         };
         wheel.child(
@@ -536,8 +625,22 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_external_paths;
+    use super::{swap_pair, validate_external_paths};
     use std::path::PathBuf;
+
+    #[::core::prelude::v1::test]
+    fn only_a_drop_on_a_different_occupied_sector_swaps() {
+        for count in [4, 6, 8] {
+            assert_eq!(
+                swap_pair(Some(0), Some(count - 1), count),
+                Some((0, count - 1))
+            );
+            assert_eq!(swap_pair(Some(1), Some(1), count), None);
+            assert_eq!(swap_pair(Some(0), Some(count), count), None);
+            assert_eq!(swap_pair(None, Some(2), count), None);
+            assert_eq!(swap_pair(Some(2), None, count), None);
+        }
+    }
 
     #[test]
     fn external_drop_rejects_multiple_paths_before_binding() {

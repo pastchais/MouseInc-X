@@ -33,7 +33,18 @@ fn corners_mut<'a>(cfg: &'a mut Config, display: &str) -> &'a mut HotCornerConfi
         })
 }
 
-fn reset(cfg: &mut Config, display: &str, module: ModuleId) {
+pub(super) fn snap_mut<'a>(cfg: &'a mut Config, display: &str) -> &'a mut SnapConfig {
+    if display.is_empty() {
+        return &mut cfg.window_enhance.snap;
+    }
+    cfg.displays
+        .entry(display.to_owned())
+        .or_default()
+        .snap
+        .get_or_insert_with(|| cfg.window_enhance.snap.clone())
+}
+
+pub(super) fn reset(cfg: &mut Config, display: &str, module: ModuleId) {
     let Some(options) = cfg.displays.get_mut(display) else {
         return;
     };
@@ -156,15 +167,7 @@ impl Settings {
     }
 
     pub(super) fn snap_mut(&mut self) -> &mut SnapConfig {
-        if self.enhance_display.is_empty() {
-            return &mut self.draft.window_enhance.snap;
-        }
-        self.draft
-            .displays
-            .entry(self.enhance_display.clone())
-            .or_default()
-            .snap
-            .get_or_insert_with(|| self.draft.window_enhance.snap.clone())
+        snap_mut(&mut self.draft, &self.enhance_display)
     }
 }
 

@@ -85,7 +85,68 @@ fn index(a: &Action) -> usize {
         Action::Switch { .. } => unreachable!(),
     }
 }
+#[::core::prelude::v1::test]
+fn incomplete_actions_keep_a_visible_label() {
+    let mut launch = preset(0);
+    assert_eq!(Settings::action_label(&launch), "启动或切换程序");
+    if let Action::LaunchOrSwitch { path, .. } = &mut launch {
+        *path = "D:\\Apps\\Tools\\ ".into();
+    }
+    assert_eq!(Settings::action_label(&launch), "Tools");
+    let shortcut = Action::SendKeys { keys: "  ".into() };
+    assert_eq!(Settings::action_label(&shortcut), "发送组合键");
+    assert_eq!(Settings::action_label(&preset(2)), "Ctrl+C");
+}
+
 impl Settings {
+    pub(super) fn action_tabs(
+        actions: &[Action],
+        current: usize,
+        select: fn(&mut Settings, usize),
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut tabs = row().gap_1().flex_wrap().min_w_0();
+        for (index, action) in actions.iter().enumerate() {
+            let label = format!("{} · {}", index + 1, Self::action_label(action));
+            tabs = tabs.child(
+                tab_button(
+                    cx,
+                    format!("action-tab-{index}"),
+                    label.clone(),
+                    index == current,
+                    move |settings| {
+                        select(settings, index);
+                        settings.clear_controls();
+                        Ok(())
+                    },
+                )
+                .max_w(px(152.))
+                .overflow_hidden()
+                .accessibility_label(format!("动作 {label}"))
+                .tooltip(label),
+            );
+        }
+        tabs
+    }
+
+    pub(super) fn action_label(action: &Action) -> String {
+        match action {
+            Action::SendKeys { keys } if keys.trim().is_empty() => NAMES[2].into(),
+            Action::SendKeys { keys } => keys.trim().into(),
+            Action::LaunchOrSwitch { path, .. } => path
+                .trim()
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(NAMES[0])
+                .to_owned(),
+            Action::RunCommand { .. } => "运行命令".into(),
+            Action::OpenUrl { .. } => "打开网址".into(),
+            _ => Self::action_summary(action),
+        }
+    }
+
     pub fn action_summary(a: &Action) -> String {
         match a {
             Action::SendKeys { keys } => format!("快捷键 {keys}"),
@@ -269,14 +330,11 @@ impl Settings {
                             }
                         },
                     )))
-                    .child(row().child(link_btn(
+                    .child(row().child(disclosure(
                         cx,
                         "toggle-launch-adv",
-                        if self.action_advanced {
-                            "▾ 收起高级启动选项"
-                        } else {
-                            "▸ 高级启动选项（参数、工作目录、管理员）"
-                        },
+                        "高级启动选项",
+                        self.action_advanced,
                         |s| {
                             s.action_advanced = !s.action_advanced;
                             Ok(())
@@ -358,7 +416,7 @@ impl Settings {
                 body = body.child(insert);
             }
             Action::SendKeys { keys } => {
-                body = body.child(note("组合键", cx)).child(
+                body = body.child(
                     row()
                         .child(div().flex_1().min_w_0().child(self.input(
                             "如 Ctrl+Shift+C",

@@ -44,6 +44,13 @@ impl Settings {
             self.clear_controls();
         }
     }
+    pub(in crate::settings) fn leave_radial_page(&mut self) {
+        if let Some((page, slot)) = self.pos.parents.pop() {
+            self.pos.page = page;
+            self.pos.slot = slot;
+            self.clear_controls();
+        }
+    }
     fn profiles(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut names = vec!["全局默认".to_owned()];
         names.extend(self.draft.radial.profiles.keys().cloned());
@@ -60,7 +67,6 @@ impl Settings {
         });
         let mut bar = row()
             .flex_wrap()
-            .child(note("圆盘", cx))
             .child(div().w(px(146.)).child(profile))
             .child(link_btn(cx, "new-profile", "+ 新建应用盘", |s| {
                 s.creating = !s.creating;
@@ -295,14 +301,14 @@ impl Settings {
             trail.push(page.name.clone());
             top = top.child(
                 row()
-                    .child(button(cx, "back", "← 返回上级", |s| {
-                        if let Some((page, slot)) = s.pos.parents.pop() {
-                            s.pos.page = page;
-                            s.pos.slot = slot;
-                            s.clear_controls()
-                        }
-                        Ok(())
-                    }))
+                    .child(
+                        button(cx, "back", "返回上级", |s| {
+                            s.leave_radial_page();
+                            Ok(())
+                        })
+                        .ghost()
+                        .icon(Icon::empty().data(icon!("M15 5l-7 7 7 7"))),
+                    )
                     .child(note(trail.join(" › "), cx).min_w_0().truncate()),
             );
         }
@@ -332,17 +338,34 @@ impl Settings {
         }));
         let wheel = self.wheel(&page, nested, page_count, page_index, cx);
         let mut order = row().justify_center().gap_2();
-        for (title, forward) in [("← 与上一格互换", false), ("与下一格互换 →", true)]
-        {
-            order = order.child(link_btn(cx, title, title, move |s| {
-                let (page, slot) = (s.pos.page, s.pos.slot);
-                let n = crate::radial::layout::page_sectors(&s.pages_mut()[page]);
-                let next = Self::neighbor_slot(slot, n, forward);
-                s.pages_mut()[page].items.swap(slot, next);
-                s.pos.slot = next;
-                s.clear_controls();
-                Ok(())
-            }))
+        for (title, forward, icon) in [
+            ("与上一格互换", false, icon!("M3 10a9 9 0 1 1 1 7M3 4v6h6")),
+            (
+                "与下一格互换",
+                true,
+                icon!("M21 10a9 9 0 1 0-1 7M21 4v6h-6"),
+            ),
+        ] {
+            order = order.child(
+                Button::new(title)
+                    .ghost()
+                    .compact()
+                    .icon(Icon::empty().data(icon))
+                    .accessibility_label(title)
+                    .tooltip(title)
+                    .on_click(cx.listener(move |settings, _, _, cx| {
+                        settings.run_control(
+                            |state| {
+                                let (page, slot) = (state.pos.page, state.pos.slot);
+                                let sectors =
+                                    crate::radial::layout::page_sectors(&state.pages_mut()[page]);
+                                state
+                                    .swap_sectors(slot, Self::neighbor_slot(slot, sectors, forward))
+                            },
+                            cx,
+                        );
+                    })),
+            );
         }
         let wheel_panel = gesture_canvas::preview_surface(cx)
             .flex()
@@ -359,14 +382,11 @@ impl Settings {
             .flex_row()
             .child(wheel_panel.rounded(px(9.)))
             .child(right);
-        let mut body = top.child(tabs).child(editor).child(row().child(link_btn(
+        let mut body = top.child(tabs).child(editor).child(row().child(disclosure(
             cx,
             "wheel-options",
-            if self.radial_options_open {
-                "收起圆盘与页面设置"
-            } else {
-                "圆盘与页面设置 ›"
-            },
+            "圆盘与页面设置",
+            self.radial_options_open,
             |state| {
                 state.radial_options_open = !state.radial_options_open;
                 if state.radial_options_open {
@@ -382,32 +402,12 @@ impl Settings {
     }
 
     fn inspector(&mut self, item: RadialItem, w: &mut Window, cx: &mut Context<Self>) -> Div {
-        let i = self.pos.slot;
-        let page_index = self.pos.page;
-        let sectors = crate::radial::layout::page_sectors(&self.pages_mut()[page_index]);
-        let direction = match (i * 360 / sectors) % 360 {
-            0 => "上方",
-            deg if deg < 90 => "右上",
-            90 => "右侧",
-            deg if deg < 180 => "右下",
-            180 => "下方",
-            deg if deg < 270 => "左下",
-            270 => "左侧",
-            _ => "左上",
-        };
         let mut panel = col()
             .flex_1()
             .p_4()
             .border_l_1()
             .border_color(cx.theme().border)
             .gap_2()
-            .child(
-                row()
-                    .justify_between()
-                    .child(heading(format!("{direction}扇区")))
-                    .child(note(format!("{} / {sectors}", i + 1), cx)),
-            )
-            .child(note("名称", cx))
             .child(
                 self.input("扇区名称", item.label(), w, cx, |s, v| {
                     match s.item_mut() {

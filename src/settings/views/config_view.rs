@@ -611,15 +611,16 @@ impl Settings {
             (PreferenceTab::Scenes, "场景"),
             (PreferenceTab::Data, "配置"),
         ] {
-            let control = button(cx, format!("preferences-{label}"), label, move |settings| {
-                settings.select_preference(tab);
-                Ok(())
-            });
-            tabs = tabs.child(if self.preference_tab == tab {
-                control.primary()
-            } else {
-                control.ghost()
-            });
+            tabs = tabs.child(tab_button(
+                cx,
+                format!("preferences-{label}"),
+                label,
+                self.preference_tab == tab,
+                move |settings| {
+                    settings.select_preference(tab);
+                    Ok(())
+                },
+            ));
         }
         tabs
     }
@@ -732,14 +733,11 @@ impl Settings {
                             format!("最近 {latest_date} · {} 份", self.backups.len()),
                             cx,
                         ))
-                        .child(button(
+                        .child(disclosure(
                             cx,
                             "toggle-backups",
-                            if self.backups_open {
-                                "收起"
-                            } else {
-                                "查看备份"
-                            },
+                            "查看备份",
+                            self.backups_open,
                             |settings| {
                                 settings.backups_open = !settings.backups_open;
                                 Ok(())
@@ -780,22 +778,18 @@ impl Settings {
             section("自动备份", history),
             cx,
         ));
-        let mut advanced =
-            settings_group(cx).child(settings_row(cx).child("高级").child(link_btn(
-                cx,
-                "config-advanced",
-                if self.config_advanced {
-                    "收起"
-                } else {
-                    "展开"
-                },
-                |settings| {
-                    settings.config_advanced = !settings.config_advanced;
-                    settings.json = false;
-                    settings.json_cache = None;
-                    Ok(())
-                },
-            )));
+        let mut advanced = settings_group(cx).child(settings_row(cx).child(disclosure(
+            cx,
+            "config-advanced",
+            "高级设置",
+            self.config_advanced,
+            |settings| {
+                settings.config_advanced = !settings.config_advanced;
+                settings.json = false;
+                settings.json_cache = None;
+                Ok(())
+            },
+        )));
         if self.config_advanced {
             advanced = advanced.child(
                 settings_row(cx)
@@ -809,14 +803,11 @@ impl Settings {
                         s.submit(Job::Reload);
                         Ok(())
                     }))
-                    .child(button(
+                    .child(disclosure(
                         cx,
                         "json",
-                        if self.json {
-                            "收起 JSON"
-                        } else {
-                            "预览草稿 JSON"
-                        },
+                        "预览草稿 JSON",
+                        self.json,
                         |s| {
                             s.json = !s.json;
                             s.json_cache = None;

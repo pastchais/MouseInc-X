@@ -4,8 +4,9 @@ use crate::{
     config::WindowSlot,
 };
 use anyhow::Context as _;
-use gpui_kit::component::Disableable;
+use gpui_kit::component::{Disableable, checkbox::Checkbox};
 use std::collections::BTreeSet;
+use windows::Win32::Foundation::RECT;
 
 const NAME: &str = "布局名称";
 
@@ -21,6 +22,7 @@ pub(in crate::settings) enum LayoutEditor {
         screens: Vec<Screen>,
         choices: Vec<Assignment>,
         picking: Option<usize>,
+        highlighted: Option<usize>,
     },
     Delete(String),
 }
@@ -39,6 +41,7 @@ impl LayoutEditor {
             screens,
             choices,
             picking: None,
+            highlighted: None,
         })
     }
 }
@@ -58,56 +61,113 @@ fn screen_label(id: &str) -> &str {
     id.rsplit('\\').next().unwrap_or(id)
 }
 
-fn placement_preview(slot: &WindowSlot, screen: &Screen, cx: &App) -> Div {
-    let work = screen.work;
-    let target = if slot.maximized {
-        work
-    } else {
-        snapshot::destination(slot, screen)
+fn desktop_bounds(areas: impl Iterator<Item = RECT>) -> Option<RECT> {
+    areas.reduce(|desktop, area| RECT {
+        left: desktop.left.min(area.left),
+        top: desktop.top.min(area.top),
+        right: desktop.right.max(area.right),
+        bottom: desktop.bottom.max(area.bottom),
+    })
+}
+
+fn desktop_preview(
+    slots: &[WindowSlot],
+    choices: &[Assignment],
+    screens: &[Screen],
+    available: &[bool],
+    highlighted: Option<usize>,
+    cx: &Context<Settings>,
+) -> Div {
+    let Some(desktop) = desktop_bounds(screens.iter().map(|screen| screen.work)) else {
+        return note("未检测到可用显示器", cx);
     };
-    let width = (work.right - work.left) as f32;
-    let height = (work.bottom - work.top) as f32;
-    let scale = (112.0 / width).min(64.0 / height);
-    let x = target.left - work.left;
-    let y = target.top - work.top;
-    let frame_width = target.right - target.left;
-    let frame_height = target.bottom - target.top;
-    let description = if slot.maximized {
-        "最大化".to_owned()
-    } else {
-        format!("{frame_width} × {frame_height} · {x}, {y}")
+    let width = (desktop.right - desktop.left) as f32;
+    let height = (desktop.bottom - desktop.top) as f32;
+    let scale = (608. / width).min(198. / height);
+    let place = |area: RECT| {
+        div()
+            .absolute()
+            .left(px((area.left - desktop.left) as f32 * scale))
+            .top(px((area.top - desktop.top) as f32 * scale))
+            .w(px(((area.right - area.left) as f32 * scale).max(1.)))
+            .h(px(((area.bottom - area.top) as f32 * scale).max(1.)))
+            .overflow_hidden()
     };
-    row()
-        .gap_3()
-        .child(
-            div()
-                .relative()
-                .w(px(width * scale))
-                .h(px(height * scale))
-                .flex_shrink_0()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().sidebar)
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(x as f32 * scale))
-                        .top(px(y as f32 * scale))
-                        .w(px((frame_width as f32 * scale).max(2.)))
-                        .h(px((frame_height as f32 * scale).max(2.)))
-                        .rounded(px(3.))
-                        .border_1()
-                        .border_color(cx.theme().primary)
-                        .bg(cx.theme().primary.opacity(0.24)),
-                ),
-        )
-        .child(
-            col()
-                .gap_1()
-                .child(screen_label(&screen.name).to_owned())
-                .child(note(description, cx)),
-        )
+    let mut map = div().relative().w(px(width * scale)).h(px(height * scale));
+    for screen in screens {
+        map = map.child(
+            place(screen.work)
+                .border_2()
+                .rounded(px(5.))
+                .border_color(cx.theme().muted_foreground)
+                .bg(cx.theme().sidebar),
+        );
+    }
+    let mut frames = Vec::new();
+    for (index, (slot, choice)) in slots.iter().zip(choices).enumerate() {
+        let screen = &screens[choice.screen];
+        let target = if slot.maximized {
+            screen.work
+        } else {
+            snapshot::destination(slot, screen)
+        };
+        let area = i64::from(target.right - target.left) * i64::from(target.bottom - target.top);
+        frames.push((index, target, area, choice.window.is_some()));
+    }
+    frames.sort_by_key(|&(index, _, area, assigned)| (Some(index) == highlighted, assigned, -area));
+    for (index, target, _, assigned) in frames {
+        let active = Some(index) == highlighted;
+        let accent = if assigned {
+            cx.theme().primary
+        } else {
+            cx.theme().muted_foreground
+        };
+        let mut frame = place(target)
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_1()
+            .rounded(px(4.))
+            .border_color(accent)
+            .bg(accent.opacity(if assigned { 0.12 } else { 0.03 }))
+            .when(active, |tile| tile.border_2().bg(accent.opacity(0.32)));
+        if (target.right - target.left) as f32 * scale >= 24.
+            && (target.bottom - target.top) as f32 * scale >= 22.
+        {
+            frame = frame.child(
+                row()
+                    .justify_center()
+                    .min_w(px(22.))
+                    .h(px(22.))
+                    .rounded(px(6.))
+                    .bg(cx.theme().background)
+                    .text_color(accent)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(active && assigned, |tag| {
+                        tag.bg(accent).text_color(cx.theme().primary_foreground)
+                    })
+                    .child((index + 1).to_string()),
+            );
+        }
+        map = map.child(
+            frame
+                .id(("layout-frame", index))
+                .occlude()
+                .aria_label(format!("窗口位置 {}", index + 1))
+                .on_hover(cx.listener(move |settings, inside: &bool, _, cx| {
+                    settings.highlight_layout_slot(index, *inside, cx);
+                }))
+                .when(available[index], |frame| {
+                    frame
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |settings, _, _, cx| {
+                            settings.run_control(|state| state.toggle_layout_picker(index), cx);
+                        }))
+                }),
+        );
+    }
+    row().justify_center().py_2().child(map)
 }
 
 impl Settings {
@@ -193,6 +253,23 @@ impl Settings {
         Ok(())
     }
 
+    fn highlight_layout_slot(&mut self, index: usize, inside: bool, cx: &mut Context<Self>) {
+        if let Some(LayoutEditor::Restore { highlighted, .. }) = &mut self.layout_editor
+            && (inside || *highlighted == Some(index))
+        {
+            *highlighted = inside.then_some(index);
+            cx.notify();
+        }
+    }
+
+    fn toggle_layout_picker(&mut self, index: usize) -> Result<()> {
+        let Some(LayoutEditor::Restore { picking, .. }) = &mut self.layout_editor else {
+            bail!("请重新预览布局")
+        };
+        *picking = (*picking != Some(index)).then_some(index);
+        Ok(())
+    }
+
     fn assign_layout_window(&mut self, slot: usize, target: Option<usize>) -> Result<()> {
         let Some(LayoutEditor::Restore {
             choices, picking, ..
@@ -217,7 +294,7 @@ impl Settings {
         let mut group = settings_group(cx).child(
             settings_row(cx)
                 .flex_wrap()
-                .child(heading("窗口布局快照"))
+                .child(heading("窗口布局快照").flex_1())
                 .when(!self.draft.window_layouts.is_empty(), |line| {
                     line.child(
                         button(cx, "match-layout", "恢复布局", Self::recommended_layout).primary(),
@@ -313,6 +390,7 @@ impl Settings {
                     Ok(())
                 }));
         let mut rows = settings_group(cx);
+        let mut preview = None;
         match self.layout_editor.as_ref()? {
             LayoutEditor::Delete(_) => return None,
             LayoutEditor::Capture {
@@ -365,21 +443,27 @@ impl Settings {
                                     .truncate()
                                     .child(window.label(private)),
                             )
-                            .child(pill_chip(
-                                cx,
-                                format!("layout-window-{index}"),
-                                if chosen { "已选择" } else { "选择" },
-                                chosen,
-                                move |settings| {
-                                    if let Some(LayoutEditor::Capture { selected, .. }) =
-                                        &mut settings.layout_editor
-                                        && !selected.remove(&index)
-                                    {
-                                        selected.insert(index);
-                                    }
-                                    Ok(())
-                                },
-                            )),
+                            .child(
+                                Checkbox::new(SharedString::from(format!("layout-window-{index}")))
+                                    .checked(chosen)
+                                    .accessibility_label(format!("选择窗口 {}", index + 1))
+                                    .disabled(self.busy)
+                                    .on_change(cx.listener(
+                                        move |settings, checked: &bool, _, cx| {
+                                            if let Some(LayoutEditor::Capture {
+                                                selected, ..
+                                            }) = &mut settings.layout_editor
+                                            {
+                                                if *checked {
+                                                    selected.insert(index);
+                                                } else {
+                                                    selected.remove(&index);
+                                                }
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
+                            ),
                     );
                 }
             }
@@ -389,8 +473,17 @@ impl Settings {
                 screens,
                 choices,
                 picking,
+                highlighted,
             } => {
                 let slots = self.draft.window_layouts.get(name)?;
+                let focus = highlighted.or(*picking);
+                let available: Vec<_> = slots
+                    .iter()
+                    .map(|slot| windows.iter().any(|window| window.matches(slot)))
+                    .collect();
+                preview = Some(desktop_preview(
+                    slots, choices, screens, &available, focus, cx,
+                ));
                 let selected = choices
                     .iter()
                     .filter(|choice| choice.window.is_some())
@@ -426,7 +519,7 @@ impl Settings {
                 for (index, (slot, assignment)) in slots.iter().zip(choices).enumerate() {
                     let program = slot.program.rsplit('\\').next().unwrap_or(&slot.program);
                     let display = &screens[assignment.screen];
-                    let available = windows.iter().any(|window| window.matches(slot));
+                    let available = available[index];
                     let label = assignment
                         .window
                         .and_then(|id| windows.get(id))
@@ -456,14 +549,7 @@ impl Settings {
                             cx,
                             format!("choose-window-{index}"),
                             if expanded { "收起" } else { "选择窗口" },
-                            move |settings| {
-                                if let Some(LayoutEditor::Restore { picking, .. }) =
-                                    &mut settings.layout_editor
-                                {
-                                    *picking = (!expanded).then_some(index);
-                                }
-                                Ok(())
-                            },
+                            move |settings| settings.toggle_layout_picker(index),
                         ));
                         if assignment.window.is_some() {
                             actions = actions.child(link_btn(
@@ -491,12 +577,40 @@ impl Settings {
                             },
                         ));
                     }
-                    details = details.child(actions);
+                    if available || screens.len() > 1 {
+                        details = details.child(actions);
+                    }
+                    let mut position = col().items_end().gap_1();
+                    if screens.len() > 1 {
+                        position = position.child(note(screen_label(&display.name).to_owned(), cx));
+                    }
+                    if focus == Some(index) {
+                        let target = snapshot::destination(slot, display);
+                        let dimensions = if slot.maximized {
+                            "最大化".to_owned()
+                        } else {
+                            format!(
+                                "{} × {} · {}, {}",
+                                target.right - target.left,
+                                target.bottom - target.top,
+                                target.left - display.work.left,
+                                target.top - display.work.top
+                            )
+                        };
+                        position = position.child(note(dimensions, cx));
+                    }
                     rows = rows.child(
                         settings_row(cx)
+                            .id(("layout-slot", index))
                             .when(index > 0, |line| line.border_t_1())
+                            .when(focus == Some(index), |line| {
+                                line.bg(cx.theme().sidebar_accent)
+                            })
                             .child(details)
-                            .child(placement_preview(slot, display, cx)),
+                            .child(position)
+                            .on_hover(cx.listener(move |settings, inside: &bool, _, cx| {
+                                settings.highlight_layout_slot(index, *inside, cx);
+                            })),
                     );
                     if *picking == Some(index) {
                         for (id, window) in windows
@@ -528,6 +642,31 @@ impl Settings {
                 }
             }
         }
-        Some(col().gap_3().child(head).child(rows))
+        Some(col().gap_3().child(head).children(preview).child(rows))
     }
+}
+
+#[::core::prelude::v1::test]
+fn desktop_includes_monitors_above_and_left_of_primary() {
+    let primary = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+    let other = RECT {
+        left: -1080,
+        top: -480,
+        right: 0,
+        bottom: 1440,
+    };
+    let combined = RECT {
+        left: -1080,
+        top: -480,
+        right: 1920,
+        bottom: 1440,
+    };
+    assert_eq!(desktop_bounds([primary, other].into_iter()), Some(combined));
+    assert_eq!(desktop_bounds([other, primary].into_iter()), Some(combined));
+    assert_eq!(desktop_bounds([primary].into_iter()), Some(primary));
 }

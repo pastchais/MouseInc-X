@@ -209,7 +209,7 @@ impl Settings {
                     })),
             ),
         );
-        let mut positions = segment_group(cx).flex_wrap();
+        let mut positions = row().gap_1().flex_wrap();
         for (position, label) in [
             (PetPosition::TopLeft, "左上"),
             (PetPosition::TopRight, "右上"),
@@ -218,11 +218,18 @@ impl Settings {
             (PetPosition::BottomRight, "右下"),
             (PetPosition::Free, "自由位置"),
         ] {
-            positions = positions.child(segment(
+            let (horizontal, vertical) = position.percentages(&options);
+            let marker =
+                screen_marker(f32::from(horizontal) / 100., f32::from(vertical) / 100., cx);
+            let choice = row()
+                .child(marker)
+                .when(position == PetPosition::Free, |choice| choice.child(label));
+            positions = positions.child(visual_choice(
                 cx,
                 format!("pet-position-{position:?}"),
                 label,
                 options.position == position,
+                choice,
                 move |settings| {
                     settings.draft.pet.position = position;
                     Ok(())
@@ -233,7 +240,7 @@ impl Settings {
             settings_row(cx)
                 .border_t_1()
                 .flex_wrap()
-                .child("位置")
+                .child("停靠位置")
                 .child(positions),
         );
         if options.position == PetPosition::Free {

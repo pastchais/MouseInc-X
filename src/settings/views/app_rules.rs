@@ -935,14 +935,17 @@ impl Settings {
         if let Some(options) = self.scheme.clone() {
             return self.scheme_view(options, w, cx);
         }
-        if self.app_list.sync(&self.draft, &mut self.app) {
-            w.focus(&self.app_focus, cx);
-        }
+        let removed = self.app_list.sync(&self.draft, &mut self.app);
         let picker = self.app_picker(w, cx);
         let mut body = col().gap_3().child(picker);
-        let show_saved = !self.app_list.names.is_empty()
+        let count = self.app_list.names.len();
+        let show_saved = count > 0
+            && (count > 1 || self.app_list.selected.is_none())
             && self.running_apps.is_none()
             && self.controls.scan_apps.is_none();
+        if removed && show_saved {
+            w.focus(&self.app_focus, cx);
+        }
         let wide = show_saved && !self.app.is_empty() && w.viewport_size().width >= px(1120.);
         let list = show_saved.then(|| self.saved_apps(wide, cx));
         let editor = if self.draft.app_profiles.contains_key(&self.app) {
@@ -982,6 +985,9 @@ impl Settings {
         let policy = self.draft.app_profiles[&self.app].clone();
         let title = row()
             .min_w_0()
+            .when(self.app_list.names.len() == 1, |header| {
+                header.child(icon_box(self.icon_for(&self.app), 22., cx))
+            })
             .child(heading(self.app.clone()).flex_1().min_w_0().truncate())
             .when(
                 self.draft.installed(ModuleId::MouseGesture)
@@ -995,7 +1001,6 @@ impl Settings {
             .child(
                 danger_btn(cx, "delete-rule", "删除规则", |settings| {
                     settings.draft.app_profiles.remove(&settings.app);
-                    settings.clear_controls();
                     settings.clear_controls();
                     Ok(())
                 })
@@ -1076,37 +1081,54 @@ impl Settings {
         for id in ModuleId::builtins().filter(|&id| self.draft.installed(id)) {
             let module_policy = self.draft.module_policy(id, &self.app);
             let mut seg = segment_group(cx);
-            let inherit = if module_policy.scenario_override.is_some() {
-                "跟随场景"
-            } else {
-                "跟随全局"
+            let (source, inherited) = match module_policy.scenario_override {
+                Some(enabled) => ("跟随场景", enabled),
+                None => ("跟随全局", module_policy.global_enabled),
             };
+            let inherit = format!("{source} · {}", if inherited { "开" } else { "关" });
             for (value, title) in [
-                (None, inherit),
-                (Some(true), "强制开启"),
-                (Some(false), "强制关闭"),
+                (None, inherit.as_str()),
+                (Some(true), "强制开"),
+                (Some(false), "强制关"),
             ] {
-                seg = seg.child(segment(
-                    cx,
-                    format!("{id:?}-{title}"),
-                    title,
-                    policy.modules.get(&id).copied() == value,
-                    move |s| {
-                        if let Some(rule) = s.draft.app_profiles.get_mut(&s.app) {
-                            match value {
-                                Some(on) => rule.modules.insert(id, on),
-                                None => rule.modules.remove(&id),
-                            };
-                        }
-                        Ok(())
-                    },
-                ));
+                seg = seg.child(
+                    tab_button(
+                        cx,
+                        format!("policy-{id:?}-{value:?}"),
+                        title.to_owned(),
+                        module_policy.application_override == value,
+                        move |s| {
+                            if let Some(rule) = s.draft.app_profiles.get_mut(&s.app) {
+                                match value {
+                                    Some(on) => rule.modules.insert(id, on),
+                                    None => rule.modules.remove(&id),
+                                };
+                            }
+                            Ok(())
+                        },
+                    )
+                    .accessibility_label(format!("{} · {title}", id.label())),
+                );
             }
-            let mut description = row().min_w(px(186.)).flex_wrap().child(id.label()).child(
-                note(rule_status(module_policy), cx).when(module_policy.excluded, |label| {
-                    label.text_color(cx.theme().warning)
-                }),
-            );
+            let mut description = row()
+                .min_w_0()
+                .flex_wrap()
+                .child(
+                    Icon::empty()
+                        .data(module_icon(id))
+                        .size(px(18.))
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(id.label());
+            if !matches!(
+                module_policy.source,
+                config::ModulePolicySource::ApplicationRule
+                    | config::ModulePolicySource::Scenario
+                    | config::ModulePolicySource::GlobalDefault
+            ) {
+                description = description
+                    .child(note(rule_status(module_policy), cx).text_color(cx.theme().warning));
+            }
             if module_policy.excluded {
                 if id == ModuleId::MouseGesture
                     && let Some(fix) = self.gesture_fix(&self.app, cx)

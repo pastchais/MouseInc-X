@@ -9,6 +9,46 @@ use std::{cell::Cell, collections::BTreeSet, rc::Rc, sync::Arc};
 
 const ACCENT: &str = "键帽强调色";
 
+fn position_ratios(position: EchoPosition) -> (u16, u16) {
+    match position {
+        EchoPosition::TopCenter => (500, 0),
+        EchoPosition::BottomCenter => (500, 1000),
+        EchoPosition::BottomLeft => (0, 1000),
+        EchoPosition::BottomRight => (1000, 1000),
+        EchoPosition::Free { x, y } => (x, y),
+    }
+}
+
+fn position_title(position: EchoPosition) -> &'static str {
+    match position {
+        EchoPosition::TopCenter => "顶部居中",
+        EchoPosition::BottomCenter => "底部居中",
+        EchoPosition::BottomLeft => "左下角",
+        EchoPosition::BottomRight => "右下角",
+        EchoPosition::Free { .. } => "自定义位置",
+    }
+}
+
+pub(super) fn position_label(position: EchoPosition) -> String {
+    if let EchoPosition::Free { x, y } = position {
+        return format!(
+            "键帽位置：水平 {:.1}% · 垂直 {:.1}%",
+            f32::from(x) / 10.,
+            f32::from(y) / 10.
+        );
+    }
+    format!("键帽位置：{}", position_title(position))
+}
+
+pub(super) fn echo_marker(position: EchoPosition, cx: &App) -> Div {
+    let (horizontal, vertical) = position_ratios(position);
+    screen_marker(
+        f32::from(horizontal) / 1000.,
+        f32::from(vertical) / 1000.,
+        cx,
+    )
+}
+
 fn desktop_preview_available(status: &Status, busy: bool) -> bool {
     status.online && status.compatibility_error.is_none() && !status.paused && !busy
 }
@@ -43,7 +83,6 @@ pub(crate) struct Preview {
     image: Option<Arc<RenderImage>>,
     cache: Option<PreviewCache>,
     token: u64,
-    dragging: bool,
 }
 
 impl Preview {
@@ -60,7 +99,6 @@ impl Preview {
         self.subscriptions = None;
         self.trial = Trial::default();
         self.timer = None;
-        self.dragging = false;
         self.cache = None;
         self.bump();
     }
@@ -227,14 +265,11 @@ impl Settings {
             .gap_4()
             .child(modules)
             .when(!protected, |panel| panel.child(preview))
-            .child(row().child(link_btn(
+            .child(row().child(disclosure(
                 cx,
                 "echo-advanced",
-                if self.echo_advanced {
-                    "收起更多设置"
-                } else {
-                    "更多设置"
-                },
+                "更多设置",
+                self.echo_advanced,
                 |s| {
                     s.echo_advanced = !s.echo_advanced;
                     Ok(())
@@ -428,21 +463,21 @@ impl Settings {
                             row()
                                 .justify_between()
                                 .child("大小")
-                                .child(kbd(format!("{}%", options.size), cx)),
+                                .child(note(format!("{}%", options.size), cx)),
                         )
                         .child(size)
                         .child(
                             row()
                                 .justify_between()
                                 .child("不透明度")
-                                .child(kbd(format!("{}%", options.opacity), cx)),
+                                .child(note(format!("{}%", options.opacity), cx)),
                         )
                         .child(opacity)
                         .child(
                             row()
                                 .justify_between()
                                 .child("松开后停留")
-                                .child(kbd(format!("{} 毫秒", options.hold_ms), cx)),
+                                .child(note(format!("{} ms", options.hold_ms), cx)),
                         )
                         .child(hold)
                         .child(self.echo_switch(
@@ -471,17 +506,15 @@ impl Settings {
                     cx.notify();
                 }),
                 cx.observe_window_activation(win, |s, win, cx| {
-                    if !win.is_window_active() {
-                        s.echo_preview.dragging = false;
-                        if s.echo_preview
+                    if !win.is_window_active()
+                        && s.echo_preview
                             .focus
                             .as_ref()
                             .is_some_and(|f| f.is_focused(win))
-                        {
-                            s.echo_preview.clear(win);
-                            win.focus(&s.focus, cx);
-                            cx.notify();
-                        }
+                    {
+                        s.echo_preview.clear(win);
+                        win.focus(&s.focus, cx);
+                        cx.notify();
                     }
                 }),
             ]);
@@ -588,38 +621,39 @@ impl Settings {
         }
         let position = drag_position(f32::from(point.x), f32::from(point.y));
         if self.draft.live_echo.position != position {
-            self.draft.live_echo.position = position;
-            self.changed();
+            self.preview_edit("键帽位置", |cfg| cfg.live_echo.position = position);
             cx.notify();
         }
     }
 
     fn echo_position(&self, cx: &Context<Self>) -> Div {
         let current = self.draft.live_echo.position;
-        let mut positions = segment_group(cx).flex_wrap();
-        for (id, title, position) in [
-            ("echo-top", "顶部居中", EchoPosition::TopCenter),
-            ("echo-bottom", "底部居中", EchoPosition::BottomCenter),
-            ("echo-left", "左下角", EchoPosition::BottomLeft),
-            ("echo-right", "右下角", EchoPosition::BottomRight),
+        let mut positions = row().gap_1();
+        for (id, position) in [
+            ("echo-top", EchoPosition::TopCenter),
+            ("echo-bottom", EchoPosition::BottomCenter),
+            ("echo-left", EchoPosition::BottomLeft),
+            ("echo-right", EchoPosition::BottomRight),
         ] {
-            positions = positions.child(segment(cx, id, title, current == position, move |s| {
-                s.draft.live_echo.position = position;
-                Ok(())
-            }));
+            positions = positions.child(visual_choice(
+                cx,
+                id,
+                position_title(position),
+                current == position,
+                echo_marker(position, cx),
+                move |settings| {
+                    settings.draft.live_echo.position = position;
+                    Ok(())
+                },
+            ));
         }
-        let (x, y) = match current {
-            EchoPosition::TopCenter => (500, 0),
-            EchoPosition::BottomCenter => (500, 1000),
-            EchoPosition::BottomLeft => (0, 1000),
-            EchoPosition::BottomRight => (1000, 1000),
-            EchoPosition::Free { x, y } => (x, y),
-        };
+        let (x, y) = position_ratios(current);
         let origin = Rc::new(Cell::new(Point::default()));
         let down = origin.clone();
         let moving = origin.clone();
-        let map = div()
-            .id("echo-position-map")
+        let map = drag_surface("echo-position-map", cx)
+            .role(Role::Image)
+            .aria_label(position_label(current))
             .relative()
             .cursor_pointer()
             .w(px(MAP_WIDTH))
@@ -656,23 +690,16 @@ impl Settings {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                    s.echo_preview.dragging = true;
+                    s.finish_slider();
+                    s.controls.echo_drag = true;
                     s.move_echo(e.position - down.get(), cx);
                 }),
             )
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
-                if s.echo_preview.dragging && e.dragging() {
+                if s.controls.echo_drag && e.dragging() {
                     s.move_echo(e.position - moving.get(), cx);
                 }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|s, _, _, _| s.echo_preview.dragging = false),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|s, _, _, _| s.echo_preview.dragging = false),
-            );
+            }));
         card(cx)
             .child(
                 row()

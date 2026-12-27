@@ -2,6 +2,36 @@ use super::*;
 use crate::pointer::overlay::{halo_radius, spotlight_radius};
 use config::{PointerSensitivityPreset, Style};
 
+fn cursor_icon(size: f32) -> Icon {
+    Icon::empty().size(px(size)).data(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M3 2L21 10L13 13L10 21Z"/></svg>"#,
+    )
+}
+
+fn style_sample(style: Style, cx: &App) -> Div {
+    let spotlight = style == Style::Spotlight;
+    let magnify = matches!(style, Style::MagnifyCursor | Style::MagnifyWithHalo);
+    row()
+        .relative()
+        .w(px(42.))
+        .h(px(30.))
+        .justify_center()
+        .rounded(px(4.))
+        .when(spotlight, |sample| sample.bg(color(0x101828)))
+        .when(style != Style::MagnifyCursor, |sample| {
+            sample.child(
+                div()
+                    .absolute()
+                    .size(px(26.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(cx.theme().primary)
+                    .bg(cx.theme().background),
+            )
+        })
+        .child(cursor_icon(if magnify { 23. } else { 13. }).text_color(cx.theme().foreground))
+}
+
 fn effect_preview(
     pointer: &config::PointerConfig,
     palette: BrandPalette,
@@ -56,12 +86,18 @@ fn effect_preview(
         }
     }
     surface
-        .child(Icon::empty().size(px(cursor_size)).text_color(cx.theme().foreground).data(
-            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M3 2L21 10L13 13L10 21Z"/></svg>"#,
-        ))
-        .child(row().absolute().bottom_3().right_3().flex_wrap()
-            .child(button(cx, "try-pointer", "桌面预览", |settings| settings.demo(Request::TriggerPointerPreview)))
-            .child(practice_button(cx, practice::Kind::Pointer)))
+        .child(cursor_icon(cursor_size).text_color(cx.theme().foreground))
+        .child(
+            row()
+                .absolute()
+                .bottom_3()
+                .right_3()
+                .flex_wrap()
+                .child(button(cx, "try-pointer", "桌面预览", |settings| {
+                    settings.demo(Request::TriggerPointerPreview)
+                }))
+                .child(practice_button(cx, practice::Kind::Pointer)),
+        )
 }
 
 impl Settings {
@@ -189,22 +225,24 @@ impl Settings {
                     .child("灵敏度")
                     .child(div().w(px(276.)).child(presets)),
             );
-        let mut body = col()
-            .gap(px(23.))
-            .child(effect_preview(&p, palette, cx))
-            .child(section("触发方式", triggers));
-
-        let mut styles = segment_group(cx);
+        let mut styles = row().gap_1();
         for (style, title) in [
             (Style::MagnifyCursor, "纯指针放大"),
             (Style::HaloRing, "光环"),
             (Style::MagnifyWithHalo, "放大 + 雷达波纹"),
             (Style::Spotlight, "聚光灯暗角"),
         ] {
-            styles = styles.child(segment(cx, title, title, p.style == style, move |s| {
-                s.draft.pointer.style = style;
-                Ok(())
-            }));
+            styles = styles.child(visual_choice(
+                cx,
+                title,
+                title,
+                p.style == style,
+                style_sample(style, cx),
+                move |settings| {
+                    settings.draft.pointer.style = style;
+                    Ok(())
+                },
+            ));
         }
         let mut effects =
             settings_group(cx).child(settings_row(cx).flex_wrap().child("样式").child(styles));
@@ -249,24 +287,28 @@ impl Settings {
                 row()
                     .gap_4()
                     .child(div().w(px(235.)).child(scale))
-                    .child(kbd(size_text, cx).w(px(64.)).flex().justify_center()),
+                    .child(note(size_text, cx).w(px(64.)).flex().justify_end()),
             ),
         );
-        body = body.child(section("定位效果", effects));
-
-        body = body.child(row().child(link_btn(
-            cx,
-            "advanced",
-            if self.advanced {
-                "▾ 收起高级设置"
-            } else {
-                "▸ 高级设置"
-            },
-            |s| {
-                s.advanced = !s.advanced;
-                Ok(())
-            },
-        )));
+        let mut body = col()
+            .gap_5()
+            .child(
+                col()
+                    .gap_2()
+                    .child(effect_preview(&p, palette, cx))
+                    .child(effects),
+            )
+            .child(section("触发方式", triggers))
+            .child(row().child(disclosure(
+                cx,
+                "advanced",
+                "高级设置",
+                self.advanced,
+                |s| {
+                    s.advanced = !s.advanced;
+                    Ok(())
+                },
+            )));
 
         if self.advanced {
             let width = w.display(cx).map(|display| {
@@ -285,7 +327,7 @@ impl Settings {
                     row()
                         .justify_between()
                         .child("快甩触发门槛")
-                        .child(kbd(distance(p.fast_move_ratio), cx)),
+                        .child(note(distance(p.fast_move_ratio), cx)),
                 )
                 .child(self.slider_with_reset(
                     "快甩阈值",
@@ -299,7 +341,7 @@ impl Settings {
                     row()
                         .justify_between()
                         .child("摇动折返段数")
-                        .child(kbd(format!("{} 段", p.shake_min_reversals), cx)),
+                        .child(note(format!("{} 段", p.shake_min_reversals), cx)),
                 )
                 .child(self.slider_with_reset(
                     "摇动折返段数",
@@ -313,7 +355,7 @@ impl Settings {
                     row()
                         .justify_between()
                         .child("摇动单段最小幅度")
-                        .child(kbd(distance(p.shake_amplitude_ratio), cx)),
+                        .child(note(distance(p.shake_amplitude_ratio), cx)),
                 )
                 .child(self.slider_with_reset(
                     "摇动幅度",

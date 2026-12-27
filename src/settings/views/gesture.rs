@@ -65,6 +65,43 @@ pub(super) fn thumbnail(points: &[[f32; 2]], cx: &App) -> Div {
     tile.child(gesture_canvas::trace_preview(points, true, cx))
 }
 
+fn gesture_mapping(source: Div, action: Option<&Action>, cx: &App) -> Div {
+    let result = match action {
+        Some(Action::SendKeys { keys }) if !keys.trim().is_empty() => {
+            keycaps(keys, cx).flex_wrap().justify_center()
+        }
+        Some(action) => div()
+            .min_w_0()
+            .truncate()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(Settings::action_label(action)),
+        None => note("无动作", cx),
+    };
+    gesture_canvas::preview_surface(cx)
+        .flex()
+        .h(px(116.))
+        .items_center()
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(div().h_full().w(relative(0.42)).child(source))
+        .child(
+            Icon::empty()
+                .data(icon!("M3 12h18m-7-7 7 7-7 7"))
+                .size(px(20.))
+                .text_color(cx.theme().muted_foreground),
+        )
+        .child(
+            row()
+                .flex_1()
+                .min_w_0()
+                .px_2()
+                .justify_center()
+                .overflow_hidden()
+                .child(result),
+        )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GestureRow {
     Rule(usize),
@@ -786,14 +823,11 @@ impl Settings {
     fn gesture_packs(&self, selected_scope: usize, cx: &Context<Self>) -> Div {
         let mut packs = col().gap_2();
         if selected_scope == 0 {
-            packs = packs.child(row().child(link_btn(
+            packs = packs.child(row().child(disclosure(
                 cx,
                 "toggle-gesture-packs",
-                if self.packs_open {
-                    "收起手势包"
-                } else {
-                    "手势包 ›"
-                },
+                "手势包",
+                self.packs_open,
                 |state| {
                     state.packs_open = !state.packs_open;
                     state.pending_global_pack = None;
@@ -1033,8 +1067,11 @@ impl Settings {
                     .aria_label(format!("删除手势规则 {rule_label}")),
                 ),
         );
+        let act_len = rule.actions.len();
+        self.gesture_action = self.gesture_action.min(act_len.saturating_sub(1));
+        let action = rule.actions.get(self.gesture_action);
         let mut binding = row()
-            .child(note("绑定手势", cx))
+            .child(note("手势", cx))
             .child(div().flex_1().min_w_0().child(sign));
         if let Some(index) = self
             .draft
@@ -1046,35 +1083,40 @@ impl Settings {
             let points = &self.draft.gesture.templates[index].points;
             let sign = rule.sign.clone();
             let label = rule.name.clone();
-            let preview = gesture_canvas::preview_surface(cx)
-                .h(px(138.))
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().border)
-                .child(gesture_canvas::trace_preview(points, false, cx))
-                .child(div().absolute().top(px(8.)).right(px(8.)).child(button(
-                    cx,
-                    "gesture-redraw",
-                    "重绘",
-                    move |state| {
-                        state.trial_app = None;
-                        state.choose_template(Some(index));
-                        Ok(())
-                    },
-                )));
-            right = right.child(preview);
+            right = right.child(gesture_mapping(
+                gesture_canvas::trace_preview(points, false, cx),
+                action,
+                cx,
+            ));
             if let Some(similar) = self.similar_template_link(index, cx) {
                 right = right.child(similar);
             }
-            binding = binding.child(
-                Button::new("gesture-preview-gif")
-                    .compact()
-                    .label("预览 GIF")
-                    .on_click(cx.listener(move |state, _, _, cx| {
-                        state.open_gif_preview(&sign, &label, cx);
-                    })),
-            );
-        } else if edit::wheel_index(&rule.sign).is_none() {
+            binding = binding
+                .child(button(cx, "gesture-redraw", "重绘", move |state| {
+                    state.trial_app = None;
+                    state.choose_template(Some(index));
+                    Ok(())
+                }))
+                .child(
+                    Button::new("gesture-preview-gif")
+                        .compact()
+                        .label("预览 GIF")
+                        .on_click(cx.listener(move |state, _, _, cx| {
+                            state.open_gif_preview(&sign, &label, cx);
+                        })),
+                );
+        } else if let Some(direction) = edit::wheel_index(&rule.sign) {
+            let wheel = row()
+                .size_full()
+                .justify_center()
+                .child(
+                    Icon::empty()
+                        .data(icon!("M5 10a7 7 0 0 1 14 0v4a7 7 0 0 1-14 0zM12 7v4"))
+                        .size(px(22.)),
+                )
+                .child(if direction == 0 { "上滚" } else { "下滚" });
+            right = right.child(gesture_mapping(wheel, action, cx));
+        } else {
             let missing = rule.sign.clone();
             let impact = edit::reference_scope(&self.draft.gesture, &missing);
             right = right.child(
@@ -1142,42 +1184,27 @@ impl Settings {
             right = right.child(links);
         }
 
-        let act_len = rule.actions.len();
-        let mut act_bar = row().flex_wrap().gap_1().child(note("执行动作", cx));
+        let mut act_bar = row().flex_wrap().gap_1();
         if act_len > 1 {
-            for ai in 0..act_len {
-                act_bar = act_bar.child(pill_chip(
-                    cx,
-                    format!("gact-{ai}"),
-                    format!("#{}", ai + 1),
-                    self.gesture_action == ai,
-                    move |s| {
-                        s.gesture_action = ai;
-                        s.clear_controls();
-                        Ok(())
-                    },
-                ));
-            }
+            right = right.child(Self::action_tabs(
+                &rule.actions,
+                self.gesture_action,
+                |settings, index| settings.gesture_action = index,
+                cx,
+            ));
         }
-        act_bar = act_bar.child(div().flex_1()).child(link_btn(
-            cx,
-            "gact-add",
-            "添加动作",
-            move |s| {
-                let list =
-                    &mut edit::rules_mut(&mut s.draft.gesture, selected_scope)[rule_idx].actions;
-                list.push(Action::SendKeys {
-                    keys: "Ctrl+C".into(),
-                });
-                s.gesture_action = list.len() - 1;
-                s.clear_controls();
-                Ok(())
-            },
-        ));
-        if act_len > 0 {
-            let cur_ai = self.gesture_action.min(act_len - 1);
-            self.gesture_action = cur_ai;
-            act_bar = act_bar.child(
+        act_bar = act_bar.child(link_btn(cx, "gact-add", "添加动作", move |s| {
+            let list = &mut edit::rules_mut(&mut s.draft.gesture, selected_scope)[rule_idx].actions;
+            list.push(Action::SendKeys {
+                keys: "Ctrl+C".into(),
+            });
+            s.gesture_action = list.len() - 1;
+            s.clear_controls();
+            Ok(())
+        }));
+        if let Some(action) = action {
+            let cur_ai = self.gesture_action;
+            act_bar = act_bar.child(div().flex_1()).child(
                 danger_btn(cx, "gact-del", "删除动作", move |s| {
                     let rule = &mut edit::rules_mut(&mut s.draft.gesture, selected_scope)[rule_idx];
                     rule.actions.remove(cur_ai);
@@ -1190,16 +1217,9 @@ impl Settings {
                 })
                 .aria_label(format!("删除规则动作 {}", cur_ai + 1)),
             );
-            right = right.child(act_bar).child(self.action_editor(
-                rule.actions[cur_ai].clone(),
-                win,
-                cx,
-            ));
-        } else {
-            right = right.child(act_bar);
+            right = right.child(self.action_editor(action.clone(), win, cx));
         }
-
-        right
+        right.child(act_bar)
     }
 
     fn gesture_rule_row(
@@ -1252,7 +1272,12 @@ impl Settings {
                         }),
                 )
                 .when(summary != rule.name, |line| {
-                    line.child(note(summary, cx).max_w(relative(0.46)).truncate())
+                    let result = if matches!(rule.actions.as_slice(), [Action::SendKeys { .. }]) {
+                        compact_key(summary, cx)
+                    } else {
+                        note(summary, cx)
+                    };
+                    line.child(result.max_w(relative(0.49)).truncate())
                 }),
         );
         let wheel = edit::wheel_index(&rule.sign);
@@ -1507,19 +1532,18 @@ impl Settings {
                 state.choose_scope(index);
             },
         );
-        let scopes = row().child(div().w(px(192.)).child(scope)).child(link_btn(
-            cx,
-            "gesture-groups",
-            if self.gesture_groups_open {
-                "收起应用组"
-            } else {
-                "管理应用组"
-            },
-            |state| {
-                state.gesture_groups_open = !state.gesture_groups_open;
-                Ok(())
-            },
-        ));
+        let scopes = row()
+            .child(div().w(px(192.)).child(scope))
+            .child(disclosure(
+                cx,
+                "gesture-groups",
+                "管理应用组",
+                self.gesture_groups_open,
+                |state| {
+                    state.gesture_groups_open = !state.gesture_groups_open;
+                    Ok(())
+                },
+            ));
 
         let tabs = segment_group(cx)
             .child(
@@ -1752,14 +1776,11 @@ impl Settings {
             self.gesture_packs(selected_scope, cx),
             cx,
         ));
-        root = root.child(row().child(link_btn(
+        root = root.child(row().child(disclosure(
             cx,
             "toggle-gesture-adv",
-            if self.gesture_advanced {
-                "收起识别与轨迹设置"
-            } else {
-                "识别与轨迹设置 ›"
-            },
+            "识别与轨迹设置",
+            self.gesture_advanced,
             |s| {
                 s.gesture_advanced = !s.gesture_advanced;
                 if s.gesture_advanced {
@@ -1773,7 +1794,6 @@ impl Settings {
             let (excl_input, excl_name) = self.new_name("排除手势进程如 Photoshop.exe", win, cx);
             let mut params = card(cx)
                 .gap_2()
-                .child(heading("轨迹、识别参数与排除列表"))
                 .child(
                     row()
                         .flex_wrap()

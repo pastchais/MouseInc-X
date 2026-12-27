@@ -832,7 +832,12 @@ impl Settings {
     }
 
     pub(super) fn share_panel(&self, cx: &Context<Self>) -> Div {
-        let mut panel = card(cx).child(heading("分享功能包"));
+        let mut panel = settings_group(cx).child(
+            settings_row(cx)
+                .child(heading("分享功能包").flex_1())
+                .child(note("导出", cx).w(px(38.)).flex().justify_center())
+                .child(note("导入", cx).w(px(38.)).flex().justify_center()),
+        );
         for category in Category::ALL {
             if category
                 .module()
@@ -840,22 +845,42 @@ impl Settings {
             {
                 continue;
             }
-            panel = panel.child(
-                row()
-                    .child(div().flex_1().child(category.name()))
-                    .child(dialog_button(
-                        cx,
-                        format!("export-{category:?}"),
-                        "导出",
-                        move |s, dialog| s.export_package(category, dialog),
-                    ))
-                    .child(dialog_button(
-                        cx,
-                        format!("import-{category:?}"),
-                        "导入",
-                        move |s, dialog| s.import_package(category, dialog),
-                    )),
-            );
+            let icon = category
+                .module()
+                .map(module_icon)
+                .unwrap_or_else(|| nav_svg(9));
+            let mut line = settings_row(cx)
+                .border_t_1()
+                .child(
+                    Icon::empty()
+                        .data(icon)
+                        .size(px(18.))
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(div().flex_1().child(category.name()));
+            for (export, title, arrow) in [
+                (true, "导出", icon!("M12 16V3M6 9l6-6 6 6M4 15v6h16v-6")),
+                (false, "导入", icon!("M12 3v13M6 10l6 6 6-6M4 15v6h16v-6")),
+            ] {
+                let label = format!("{title}{}", category.name());
+                line = line.child(
+                    Button::new(SharedString::from(format!("share-{category:?}-{title}")))
+                        .compact()
+                        .ghost()
+                        .w(px(38.))
+                        .icon(Icon::empty().data(arrow))
+                        .accessibility_label(label.clone())
+                        .tooltip(label)
+                        .on_click(dialog_click(cx, move |settings, dialog| {
+                            if export {
+                                settings.export_package(category, dialog)
+                            } else {
+                                settings.import_package(category, dialog)
+                            }
+                        })),
+                );
+            }
+            panel = panel.child(line);
         }
         panel
     }

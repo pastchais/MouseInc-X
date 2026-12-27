@@ -6,6 +6,9 @@ use component::{
 };
 use gpui_kit::component::WindowExt as _;
 
+const SIDEBAR_WIDTH: f32 = 192.;
+const CONTENT_WIDTH: f32 = 928.;
+
 pub(super) fn window_hwnd(win: &Window) -> Option<windows::Win32::Foundation::HWND> {
     let handle = HasWindowHandle::window_handle(win).ok()?;
     let RawWindowHandle::Win32(window) = handle.as_raw() else {
@@ -195,7 +198,7 @@ pub fn col() -> Div {
     div().flex().flex_col().gap_3().min_w_0()
 }
 pub fn card(cx: &App) -> Div {
-    settings_group(cx).p(px(16.)).gap(px(12.))
+    settings_group(cx).p(px(16.)).gap_3()
 }
 pub fn settings_group(cx: &App) -> Div {
     let surface = crate::theme::active_palette()
@@ -204,7 +207,7 @@ pub fn settings_group(cx: &App) -> Div {
     let mut group = col()
         .gap_0()
         .relative()
-        .rounded(px(10.))
+        .rounded(cx.theme().radius_lg)
         .border_1()
         .border_color(cx.theme().border)
         .bg(surface)
@@ -228,14 +231,14 @@ pub fn settings_row(cx: &App) -> Div {
     row()
         .justify_between()
         .min_w_0()
-        .min_h(px(52.))
-        .px(px(18.))
-        .py(px(8.))
+        .min_h(px(46.))
+        .px(px(16.))
+        .py(px(5.))
         .gap(px(12.))
-        .border_color(cx.theme().border.opacity(0.7))
+        .border_color(cx.theme().border.opacity(0.65))
 }
 pub fn section(title: impl Into<SharedString>, body: Div) -> Div {
-    col().gap(px(12.)).child(heading(title)).child(body)
+    col().gap_2().child(heading(title)).child(body)
 }
 
 pub fn color_choices(
@@ -309,14 +312,115 @@ pub fn kbd(text: impl Into<SharedString>, cx: &App) -> Div {
         .py(px(2.))
         .rounded(px(4.))
         .border_1()
+        .border_b_2()
         .border_color(cx.theme().border)
         .bg(surface)
         .font_family(cx.theme().mono_font_family.clone())
         .font_features(tabular_digits())
         .text_size(px(12.))
-        .text_color(cx.theme().muted_foreground)
+        .text_color(cx.theme().foreground)
         .child(text.into())
 }
+pub fn compact_key(text: impl Into<SharedString>, cx: &App) -> Div {
+    kbd(text, cx).px(px(5.)).py(px(1.)).text_size(px(11.))
+}
+
+pub fn keycaps(chord: &str, cx: &App) -> Div {
+    if chord.split('+').any(|key| key.trim().is_empty()) {
+        return kbd(chord.to_owned(), cx);
+    }
+    let mut keys = row().gap_1();
+    for key in chord.split('+') {
+        keys = keys.child(kbd(key.trim().to_owned(), cx));
+    }
+    keys
+}
+
+pub(super) fn drag_surface(id: &'static str, cx: &Context<Settings>) -> Stateful<Div> {
+    let release =
+        |settings: &mut Settings, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Settings>| {
+            if settings.controls.snap_drag.is_some() || settings.controls.echo_drag {
+                settings.finish_slider();
+                cx.notify();
+            }
+        };
+    let mut surface = div().id(id).capture_any_mouse_up(cx.listener(release));
+    for button in MouseButton::all() {
+        surface = surface.on_mouse_up_out(button, cx.listener(release));
+    }
+    surface
+}
+
+pub fn screen_miniature(cx: &App) -> Div {
+    div()
+        .relative()
+        .flex_shrink_0()
+        .w(px(34.))
+        .h(px(22.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(cx.theme().muted_foreground)
+        .bg(cx.theme().background)
+}
+
+pub fn screen_marker(horizontal: f32, vertical: f32, cx: &App) -> Div {
+    screen_miniature(cx).child(
+        div()
+            .absolute()
+            .left(px(2. + 16. * horizontal))
+            .top(px(2. + 10. * vertical))
+            .w(px(12.))
+            .h(px(6.))
+            .rounded(px(2.))
+            .bg(cx.theme().primary),
+    )
+}
+
+pub fn visual_choice(
+    cx: &Context<Settings>,
+    id: impl Into<SharedString>,
+    label: &'static str,
+    active: bool,
+    preview: Div,
+    edit: impl Fn(&mut Settings) -> Result<()> + 'static,
+) -> Button {
+    Button::new(id.into())
+        .ghost()
+        .compact()
+        .h(px(40.))
+        .px(px(10.))
+        .accessibility_label(label)
+        .tooltip(label)
+        .toggled(active)
+        .selected(active)
+        .when(active, |button| {
+            button
+                .border_1()
+                .border_color(cx.theme().primary)
+                .bg(cx.theme().sidebar_accent)
+        })
+        .child(preview)
+        .on_click(cx.listener(move |settings, _, _, cx| settings.run_control(&edit, cx)))
+}
+
+pub fn disclosure(
+    cx: &Context<Settings>,
+    id: &'static str,
+    title: &'static str,
+    expanded: bool,
+    edit: impl Fn(&mut Settings) -> Result<()> + 'static,
+) -> Button {
+    let arrow = if expanded {
+        icon!("M6 9l6 6 6-6")
+    } else {
+        icon!("M9 5l7 7-7 7")
+    };
+    button(cx, id, title, edit)
+        .ghost()
+        .aria_expanded(expanded)
+        .icon(Icon::empty().data(arrow).size(px(14.)))
+}
+
 pub fn heading(text: impl Into<SharedString>) -> Div {
     div()
         .font_weight(FontWeight::SEMIBOLD)
@@ -332,6 +436,7 @@ pub fn module_switch(cx: &Context<Settings>, id: ModuleId, on: bool) -> Switch {
             if s.busy {
                 return;
             }
+            s.finish_slider();
             let guide_echo = *next
                 && id == ModuleId::LiveEcho
                 && s.draft.live_echo.keyboard
@@ -413,6 +518,7 @@ pub fn toggle(
         .checked(on)
         .accessibility_label(label.into())
         .on_change(cx.listener(move |s, on, _, cx| {
+            s.finish_slider();
             f(s, *on);
             s.changed();
             if s.draft.theme != s.last_theme {
@@ -432,6 +538,24 @@ pub fn segment_group(cx: &App) -> Div {
         .bg(cx.theme().sidebar)
         .border_1()
         .border_color(cx.theme().border)
+}
+
+pub fn tab_button(
+    cx: &Context<Settings>,
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    active: bool,
+    edit: impl Fn(&mut Settings) -> Result<()> + 'static,
+) -> Button {
+    button(cx, id, label, edit)
+        .ghost()
+        .toggled(active)
+        .selected(active)
+        .when(active, |item| {
+            item.bg(cx.theme().sidebar_accent)
+                .text_color(cx.theme().sidebar_accent_foreground)
+                .font_weight(FontWeight::SEMIBOLD)
+        })
 }
 
 pub fn segment_item(
@@ -542,8 +666,8 @@ pub fn link_btn(
         .rounded(px(r))
         .cursor_pointer()
         .text_size(px(14.))
-        .text_color(primary)
-        .hover(move |s| s.bg(hover_bg))
+        .text_color(cx.theme().foreground)
+        .hover(move |s| s.bg(hover_bg).text_color(primary))
         .child(label)
         .on_click(cx.listener(move |s, _, _, cx| {
             s.run_control(&f, cx);
@@ -829,6 +953,7 @@ impl Settings {
                 }
                 match event {
                     InputEvent::Change => {
+                        s.finish_slider();
                         edit(s, field.read(cx).value().to_string());
                         if !s.numbers.contains_key(key) {
                             s.changed();
@@ -1233,9 +1358,11 @@ impl Settings {
                 })
                 .child(module_switch(cx, id, enabled));
         } else if self.view == 0 {
-            header = header.child(note(self.overview_count(), cx));
+            header = header.child(self.overview_filter(cx));
         } else if self.view == 6 && self.import_plan.is_none() && !self.reviewing {
             header = header.child(self.preference_tabs(cx));
+        } else if self.view == 9 {
+            header = header.child(self.extension_tabs(cx));
         }
         header
     }
@@ -1392,10 +1519,10 @@ impl Render for Settings {
                     )
                     .child(note("搜索设置", cx)),
             )
-            .child(note("Ctrl K", cx).text_size(px(12.)))
+            .child(compact_key("Ctrl+K", cx))
             .on_click(cx.listener(|s, _, w, c| s.search(w, c)));
 
-        let compact = w.viewport_size().height < px(740.);
+        let compact = w.viewport_size().height < px(700.);
         let item_height = if compact { 32. } else { 36. };
         let nav_button = |view| self.nav_button(view, &pal, cx).h(px(item_height));
         let mut nav_list = div()
@@ -1448,7 +1575,7 @@ impl Render for Settings {
             .child(self.core_status(&pal, cx));
         let nav = col()
             .gap_0()
-            .w(px(196.))
+            .w(px(SIDEBAR_WIDTH))
             .flex_shrink_0()
             .bg(if self.mica {
                 rgb(pal.sidebar).opacity(pal.sidebar_mica_alpha)
@@ -1485,14 +1612,14 @@ impl Render for Settings {
             search::SELECTION_BAR => self.drag_tools(ModuleId::SelectionBar, cx),
             _ => self.overview(w, cx),
         };
-        let margin = ((f32::from(w.viewport_size().width) - 920.) / 6. + 28.).clamp(28., 48.);
+        let margin = ((f32::from(w.viewport_size().width) - 920.) / 12. + 20.).clamp(20., 48.);
         let review_page = self.reviewing && self.view == 6;
         let show_title = self.view != search::ABOUT && !review_page && self.scheme.is_none();
         let page = col()
             .w_full()
-            .max_w(px(880.))
+            .max_w(px(CONTENT_WIDTH))
             .mx_auto()
-            .gap(px(23.))
+            .gap(px(if compact { 14. } else { 20. }))
             .when(self.reviewing && !review_page, |page| {
                 page.child(row().child(link_btn(
                     cx,
@@ -1530,8 +1657,8 @@ impl Render for Settings {
                     .min_h_0()
                     .overflow_y_scroll()
                     .px(px(margin))
-                    .pt(px(if self.view == search::ABOUT { 38. } else { 30. }))
-                    .pb(px(76.))
+                    .pt(px(if compact { 16. } else { 26. }))
+                    .pb(px(48.))
                     .child(page),
             );
         let invalid = self.input_error();
@@ -1620,7 +1747,7 @@ impl Render for Settings {
                     .flex_shrink_0()
                     .px(px(margin))
                     .py_3()
-                    .child(div().max_w(px(880.)).mx_auto().child(banner)),
+                    .child(div().max_w(px(CONTENT_WIDTH)).mx_auto().child(banner)),
             );
         }
         let toast_el = self.toast.as_ref().map(|toast| {
@@ -1633,9 +1760,6 @@ impl Render for Settings {
             let message = toast.message.clone();
             let can_undo = toast.undo;
             div()
-                .absolute()
-                .right_5()
-                .bottom(px(18.))
                 .max_w(px(440.))
                 .overflow_hidden()
                 .px(px(14.))
@@ -1691,8 +1815,24 @@ impl Render for Settings {
             .map(|source| self.gif_modal(source, w, cx));
 
         frame
+            .when(
+                self.controls.snap_drag.is_some() || self.controls.echo_drag,
+                |frame| {
+                    frame.on_mouse_move(cx.listener(|settings, event: &MouseMoveEvent, _, cx| {
+                        if !event.dragging() {
+                            settings.finish_slider();
+                            cx.notify();
+                        }
+                    }))
+                },
+            )
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, c| {
                 if s.echo_preview.focused(w) {
+                    return;
+                }
+                if e.keystroke.key == "escape" && s.controls.radial_press.take().is_some() {
+                    c.stop_propagation();
+                    c.notify();
                     return;
                 }
                 if s.pause_menu && e.keystroke.key == "escape" {
@@ -1764,7 +1904,17 @@ impl Render for Settings {
             )
             .when_some(self.query.as_ref(), |d, q| d.child(self.palette(q, cx)))
             .when_some(gif_modal, |d, m| d.child(m))
-            .when_some(toast_el, |d, t| d.child(t))
+            .when_some(toast_el, |frame, toast| {
+                frame.child(
+                    row()
+                        .absolute()
+                        .left(px(SIDEBAR_WIDTH))
+                        .right_0()
+                        .bottom(px(12.))
+                        .justify_center()
+                        .child(toast),
+                )
+            })
     }
 }
 

@@ -372,6 +372,14 @@ pub struct Toast {
     pub undo: bool,
 }
 
+fn history_feedback(verb: &str, change: &str) -> String {
+    let subject = change
+        .strip_prefix("已更新 ")
+        .or_else(|| change.strip_prefix('已'))
+        .unwrap_or(change);
+    format!("{verb} · {subject}")
+}
+
 fn describe_change(before: &Config, after: &Config) -> String {
     let module_changes: Vec<_> = before
         .modules
@@ -412,6 +420,18 @@ fn describe_change(before: &Config, after: &Config) -> String {
     }
     if before.theme.appearance != after.theme.appearance {
         return format!("已切换为 {}", after.theme.appearance.label());
+    }
+    if before.drag_tools.local_only != after.drag_tools.local_only {
+        return if after.drag_tools.local_only {
+            "划词工具栏 · 仅复制".into()
+        } else {
+            "划词工具栏 · 复制和搜索".into()
+        };
+    }
+    if before.window_enhance.snap.columns != after.window_enhance.snap.columns
+        || before.window_enhance.snap.rows != after.window_enhance.snap.rows
+    {
+        return "已调整分屏布局".into();
     }
     if before.gesture.global_rules != after.gesture.global_rules {
         let old = &before.gesture.global_rules;
@@ -1211,6 +1231,12 @@ pub struct RunningApp {
 }
 #[derive(Default)]
 pub struct Controls {
+    pub(super) agent_json_open: bool,
+    pub(super) agent_tools_open: bool,
+    pub(super) echo_drag: bool,
+    pub(super) radial_press: Option<usize>,
+    pub(super) snap_drag: Option<views::snap::DividerDrag>,
+    pub(super) snap_precision: bool,
     pub(super) input_check: Option<views::diagnosis::InputCheck>,
     pub(super) repair_template: Option<(usize, usize, String)>,
     pub keyboard_chord: Option<String>,
@@ -1427,6 +1453,14 @@ impl Settings {
         win.on_window_should_close(cx, move |_, cx| {
             settings.update(cx, Self::request_close).unwrap_or(true)
         });
+        cx.observe_window_activation(win, |settings, win, cx| {
+            if !win.is_window_active() {
+                settings.finish_slider();
+                settings.hover = None;
+                cx.notify();
+            }
+        })
+        .detach();
         let focus = cx.focus_handle();
         win.focus(&focus, cx);
         cx.spawn(async move |this, cx| {
@@ -1988,6 +2022,9 @@ impl Settings {
     }
     pub(super) fn input_error(&self) -> Option<String> {
         if let Some(name) = self.numbers.keys().next() {
+            if let Some(error) = self.snap_field_error() {
+                return Some(error);
+            }
             return Some(format!("{name} 数值无效"));
         }
         if self.active_slider.is_none() && self.draft != self.saved {
@@ -2063,9 +2100,16 @@ impl Settings {
         Ok(())
     }
 
-    pub fn changed(&mut self) {
-        self.active_slider = None;
+    fn clear_drag_state(&mut self) -> Option<&'static str> {
+        self.controls.snap_drag = None;
+        self.controls.echo_drag = false;
+        self.controls.radial_press = None;
         self.preview_due = None;
+        self.active_slider.take()
+    }
+
+    pub fn changed(&mut self) {
+        self.clear_drag_state();
         if self.draft == self.undo_baseline {
             self.changes.take();
             return;
@@ -2084,11 +2128,14 @@ impl Settings {
         value: f32,
         edit: impl FnOnce(&mut Config, f32),
     ) {
-        if self.active_slider != Some(key) {
+        self.preview_edit(key, |config| edit(config, value));
+    }
+    pub(super) fn preview_edit(&mut self, key: &'static str, edit: impl FnOnce(&mut Config)) {
+        if self.active_slider.is_some_and(|active| active != key) {
             self.finish_slider();
-            self.active_slider = Some(key);
         }
-        edit(&mut self.draft, value);
+        self.active_slider = Some(key);
+        edit(&mut self.draft);
         self.controls.inputs.remove(key);
         self.numbers.remove(key);
         self.invalidate_draft_views();
@@ -2105,10 +2152,9 @@ impl Settings {
         }
     }
     pub(super) fn finish_slider(&mut self) {
-        let Some(key) = self.active_slider.take() else {
+        let Some(key) = self.clear_drag_state() else {
             return;
         };
-        self.preview_due = None;
         if self.reviewing || self.setup.is_some() {
             self.changed();
             return;
@@ -2201,7 +2247,7 @@ impl Settings {
         self.finish_slider();
         match self.history.undo(&self.draft) {
             Ok(Some((before, label))) => {
-                self.restore_history(before, format!("已撤销 · {label}"), cx)
+                self.restore_history(before, history_feedback("已撤销", &label), cx)
             }
             Ok(None) => return false,
             Err(error) => self.error = format!("撤销失败 · {error:#}"),
@@ -2215,7 +2261,7 @@ impl Settings {
         self.finish_slider();
         match self.history.redo(&self.draft) {
             Ok(Some((after, label))) => {
-                self.restore_history(after, format!("已重做 · {label}"), cx)
+                self.restore_history(after, history_feedback("已重做", &label), cx)
             }
             Ok(None) => return false,
             Err(error) => self.error = format!("重做失败 · {error:#}"),
@@ -2883,8 +2929,8 @@ impl Settings {
 mod tests {
     use super::{
         CloseIntent, Config, Event, History, Job, ModuleId, Settings, Status, StorageSwitchMode,
-        check_core, compatibility_error, describe_change, merge_draft, merge_switches,
-        pending_write, save_changes,
+        check_core, compatibility_error, describe_change, history_feedback, merge_draft,
+        merge_switches, pending_write, save_changes,
     };
     use std::time::{Duration, Instant};
 
@@ -3202,6 +3248,27 @@ mod tests {
         assert_eq!(draft.gesture.sensitive, 73);
         crate::config::validate(&draft)
     }
+    #[test]
+    fn history_feedback_names_the_change_without_repeating_the_status() {
+        assert_eq!(
+            history_feedback("已撤销", "已更新 分屏行高"),
+            "已撤销 · 分屏行高"
+        );
+        assert_eq!(
+            history_feedback("已重做", "已开启 鼠标手势"),
+            "已重做 · 开启 鼠标手势"
+        );
+        let mut search = Config::default();
+        search.drag_tools.local_only = false;
+        let mut copy = search.clone();
+        copy.drag_tools.local_only = true;
+        assert_eq!(
+            history_feedback("已撤销", &describe_change(&search, &copy)),
+            "已撤销 · 划词工具栏 · 仅复制"
+        );
+        assert_eq!(describe_change(&copy, &search), "划词工具栏 · 复制和搜索");
+    }
+
     #[test]
     fn history_describes_changes_merges_typing_and_round_trips_redo() {
         let base = Config::default();

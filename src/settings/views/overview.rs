@@ -1,19 +1,32 @@
 use super::*;
 use config::{MAX_TRAY_PINS, TrayPin};
 
-fn detail(cfg: &Config, id: ModuleId) -> String {
-    match id {
+fn detail(cfg: &Config, id: ModuleId, cx: &App) -> Div {
+    let text = match id {
         ModuleId::PointerLocator => {
             let pointer = &cfg.pointer;
             match (pointer.fast_move_enabled, pointer.shake_enabled) {
-                (true, true) => "快甩+摇动".into(),
+                (true, true) => "快甩、摇动".into(),
                 (true, false) => format!("快甩 {:.0}%", pointer.fast_move_ratio * 100.),
                 (false, true) => "摇动".into(),
                 _ => "未启用".into(),
             }
         }
-        ModuleId::RadialMenu => cfg.radial.hotkey.clone(),
-        ModuleId::MouseGesture => gesture::trigger_label(&cfg.gesture),
+        ModuleId::RadialMenu => return keycaps(&cfg.radial.hotkey, cx),
+        ModuleId::MouseGesture => {
+            let label = gesture::trigger_label(&cfg.gesture);
+            if cfg
+                .gesture
+                .triggers
+                .iter()
+                .filter(|binding| binding.enabled)
+                .count()
+                == 1
+            {
+                return keycaps(&label, cx);
+            }
+            label
+        }
         ModuleId::Hotkeys => format!("{} 条", cfg.hotkeys.rules.len()),
         ModuleId::WheelEdge => {
             let edges = &cfg.wheel_edge;
@@ -38,16 +51,34 @@ fn detail(cfg: &Config, id: ModuleId) -> String {
             .count();
             format!("{count} 项")
         }
-        ModuleId::ClipboardTools => format!("{} 条", cfg.clipboard.max_items),
+        ModuleId::ClipboardTools => format!("最多 {} 条", cfg.clipboard.max_items),
         ModuleId::BongoCat => cfg.pet.model.label().into(),
-        ModuleId::LiveEcho => format!("{} ms", cfg.live_echo.hold_ms),
-        ModuleId::SuperDrag => match cfg.drag_tools.edge {
-            crate::drag_tools::Edge::Left => "左侧".into(),
-            crate::drag_tools::Edge::Right => "右侧".into(),
-        },
+        ModuleId::LiveEcho => {
+            return row()
+                .child(note(format!("{} ms", cfg.live_echo.hold_ms), cx))
+                .child(
+                    presentation::echo_marker(cfg.live_echo.position, cx)
+                        .id("overview-echo")
+                        .role(Role::Image)
+                        .aria_label(presentation::position_label(cfg.live_echo.position)),
+                );
+        }
+        ModuleId::SuperDrag => {
+            let label = match cfg.drag_tools.edge {
+                crate::drag_tools::Edge::Left => "左侧停靠",
+                crate::drag_tools::Edge::Right => "右侧停靠",
+            };
+            return row().child(
+                drag_tools::dock_marker(cfg.drag_tools.edge, cx)
+                    .id("overview-dock")
+                    .role(Role::Image)
+                    .aria_label(label),
+            );
+        }
         ModuleId::SelectionBar if cfg.drag_tools.local_only => "仅复制".into(),
-        ModuleId::SelectionBar => "复制+搜索".into(),
-    }
+        ModuleId::SelectionBar => "复制、搜索".into(),
+    };
+    note(text, cx)
 }
 
 fn app_module_profile(
@@ -233,23 +264,43 @@ impl Settings {
             }))
     }
 
-    pub fn overview_count(&self) -> String {
+    pub fn overview_filter(&self, cx: &Context<Self>) -> Div {
         let installed = ModuleId::AVAILABLE
             .into_iter()
             .filter(|&id| self.draft.installed(id))
             .count();
         if self.managing {
-            return format!("已安装 {installed} / {}", ModuleId::AVAILABLE.len());
+            return note(
+                format!("已安装 {installed} / {}", ModuleId::AVAILABLE.len()),
+                cx,
+            );
         }
         let configured = ModuleId::AVAILABLE
             .into_iter()
             .filter(|&id| module_enabled(&self.draft, id))
             .count();
-        format!("已配置 {configured} / {installed}")
+        let count = format!("已配置 {configured} / {installed}");
+        let mut filter = segment_group(cx);
+        for (only, title) in [(false, "全部"), (true, count.as_str())] {
+            filter = filter.child(tab_button(
+                cx,
+                format!("filter-{only}"),
+                title.to_owned(),
+                self.enabled_only == only,
+                move |settings| {
+                    settings.enabled_only = only;
+                    Ok(())
+                },
+            ));
+        }
+        filter
     }
 
     pub fn overview(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
-        let mut body = col().w_full().gap_5();
+        let mut body = col()
+            .w_full()
+            .gap_5()
+            .when(w.viewport_size().height < px(700.), |body| body.gap_3());
         let mut bar = row().flex_wrap().gap_2();
         let manage = button(
             cx,
@@ -323,23 +374,7 @@ impl Settings {
                 .child(row().justify_end().child(manage))
                 .child(self.tray_pins(w, cx));
         } else {
-            let mut filter = segment_group(cx);
-            for (only, title) in [(false, "全部"), (true, "已配置")] {
-                filter = filter.child(
-                    segment_item(
-                        format!("filter-{only}"),
-                        title,
-                        self.enabled_only == only,
-                        cx,
-                    )
-                    .on_click(cx.listener(move |settings, _, _, cx| {
-                        settings.enabled_only = only;
-                        cx.notify();
-                    })),
-                );
-            }
             bar = bar
-                .child(filter)
                 .child(div().flex_1())
                 .child(link_btn(cx, "open-practice", "桌面练习", |settings| {
                     settings.go(8);
@@ -368,7 +403,7 @@ impl Settings {
             if !enhancements.is_empty() {
                 group = group.child(self.enhancement_summary(&enhancements, !core.is_empty(), cx));
             }
-            body = body.child(col().child(bar).child(group));
+            body = body.child(col().gap_2().child(bar).child(group));
         } else {
             body = body.child(bar);
             if extensions.is_empty() {
@@ -391,7 +426,12 @@ impl Settings {
                             },
                         ))
                     });
-            body = body.child(col().child(title).child(self.module_list(&extensions, cx)));
+            body = body.child(
+                col()
+                    .gap_2()
+                    .child(title)
+                    .child(self.module_list(&extensions, cx)),
+            );
         }
         if self.managing {
             body = body.child(self.maintenance_modules(cx));
@@ -593,7 +633,7 @@ impl Settings {
                                     .flex_shrink_0(),
                             );
                     }
-                    name.child(kbd(detail(&self.draft, id), cx).flex_shrink_0())
+                    name.child(detail(&self.draft, id, cx).flex_shrink_0())
                 });
             let mut line = settings_row(cx)
                 .gap_4()
@@ -795,14 +835,7 @@ impl Settings {
         use practice::Kind::*;
         let mut list = settings_group(cx);
         let mut count = 0;
-        for (kind, hint) in [
-            (Pointer, "按平常速度移动，再快速甩动两次"),
-            (Radial, "使用当前快捷键练习松键和点击选择"),
-            (Gesture(0), "按触发键试画全局手势"),
-            (WheelEdge, "将指针移至屏幕边缘滚动滚轮"),
-            (HotCorner, "将指针移到屏幕角落并停留"),
-            (Window, "在练习窗口尝试拖动与缩放"),
-        ] {
+        for kind in [Pointer, Radial, Gesture(0), WheelEdge, HotCorner, Window] {
             let id = kind.module();
             if !self.draft.installed(id) {
                 continue;
@@ -817,14 +850,8 @@ impl Settings {
                             .size(px(19.))
                             .text_color(cx.theme().muted_foreground),
                     )
-                    .child(
-                        col()
-                            .gap_0()
-                            .flex_1()
-                            .min_w_0()
-                            .child(heading(id.label()))
-                            .child(note(hint, cx).truncate()),
-                    )
+                    .child(div().flex_1().child(id.label()))
+                    .child(detail(&self.draft, id, cx))
                     .when(id == ModuleId::MouseGesture, |line| {
                         line.child(link_btn(cx, "try-gesture", "试画手势", |settings| {
                             settings.go(4);

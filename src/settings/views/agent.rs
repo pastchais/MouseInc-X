@@ -1,12 +1,15 @@
 use super::*;
 
 impl Settings {
-    pub fn agent_view(&self, cx: &Context<Self>) -> Div {
-        let ag = self.draft.agent.clone();
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("MouseInc-X.exe"));
-        let snippet = crate::mcp::mcp_config_snippet(&exe, &self.path);
-        let snippet_copy = snippet.clone();
+    fn client_json(&self) -> Result<String> {
+        Ok(crate::mcp::mcp_config_snippet(
+            &std::env::current_exe()?,
+            &self.path,
+        ))
+    }
 
+    pub fn agent_view(&self, cx: &Context<Self>) -> Div {
+        let ag = &self.draft.agent;
         let status_card = settings_group(cx)
             .child(settings_row(cx).child("MCP 服务器").child(toggle(
                 cx,
@@ -44,12 +47,20 @@ impl Settings {
                     )),
             );
 
-        let setup_card = col()
+        let setup_card = settings_group(cx)
             .child(
-                row()
-                    .justify_between()
+                settings_row(cx)
                     .flex_wrap()
-                    .child(heading("客户端接入"))
+                    .child(disclosure(
+                        cx,
+                        "agent-mcp-json",
+                        "客户端配置",
+                        self.controls.agent_json_open,
+                        |settings| {
+                            settings.controls.agent_json_open = !settings.controls.agent_json_open;
+                            Ok(())
+                        },
+                    ))
                     .child(
                         row()
                             .child(
@@ -57,11 +68,19 @@ impl Settings {
                                     .compact()
                                     .primary()
                                     .label("复制 MCP JSON")
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            snippet_copy.clone(),
-                                        ));
-                                        s.toast("已复制 MCP 配置 JSON 到剪贴板");
+                                    .on_click(cx.listener(|settings, _, _, cx| {
+                                        match settings.client_json() {
+                                            Ok(json) => {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    json,
+                                                ));
+                                                settings.toast("已复制 MCP JSON");
+                                            }
+                                            Err(error) => {
+                                                settings.error =
+                                                    format!("读取程序路径失败 · {error}")
+                                            }
+                                        }
                                         cx.notify();
                                     })),
                             )
@@ -79,21 +98,36 @@ impl Settings {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .id("agent-mcp-json")
-                    .max_h(px(96.))
-                    .overflow_y_scroll()
-                    .p_2()
-                    .rounded(px(6.))
-                    .border_1()
+            .when(self.controls.agent_json_open, |group| {
+                let code = div()
+                    .min_w_0()
+                    .border_t_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().sidebar)
+                    .p_4()
                     .font_family(cx.theme().mono_font_family.clone())
-                    .text_size(px(12.))
-                    .child(snippet),
-            );
-
+                    .text_size(px(12.));
+                group.child(match self.client_json() {
+                    Ok(json) => code.child(json),
+                    Err(error) => code
+                        .text_color(cx.theme().danger)
+                        .child(format!("读取程序路径失败 · {error}")),
+                })
+            })
+            .child(settings_row(cx).border_t_1().child(disclosure(
+                cx,
+                "agent-tools",
+                "MCP 工具",
+                self.controls.agent_tools_open,
+                |settings| {
+                    settings.controls.agent_tools_open = !settings.controls.agent_tools_open;
+                    Ok(())
+                },
+            )));
+        let body = col().gap_5().child(status_card);
+        if !self.controls.agent_tools_open {
+            return body.child(setup_card);
+        }
         let tools = [
             ("mouseinc_get_status / set_module", "模块状态与开关"),
             (
@@ -117,20 +151,17 @@ impl Settings {
             ),
             ("mouseinc_launch_background", "后台启动程序"),
         ];
-        let mut tool_card = settings_group(cx);
-        for (index, (name, desc)) in tools.into_iter().enumerate() {
+        let mut tool_card = setup_card;
+        for (name, desc) in tools {
             tool_card = tool_card.child(
                 settings_row(cx)
-                    .when(index > 0, |line| line.border_t_1())
+                    .border_t_1()
+                    .flex_wrap()
                     .child(desc)
                     .child(note(name, cx).font_family(cx.theme().mono_font_family.clone())),
             );
         }
 
-        col()
-            .gap(px(24.))
-            .child(status_card)
-            .child(setup_card)
-            .child(section("MCP 工具", tool_card))
+        body.child(tool_card)
     }
 }

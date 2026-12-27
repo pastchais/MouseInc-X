@@ -6,6 +6,53 @@ use crate::{
 };
 use windows::core::w;
 
+fn monitor_map(cx: &App) -> Div {
+    div()
+        .relative()
+        .flex_shrink_0()
+        .w(px(304.))
+        .h(px(192.))
+        .rounded(cx.theme().radius_lg)
+        .border_2()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().sidebar)
+}
+
+fn binding_dot(enabled: bool, cx: &App) -> Div {
+    div()
+        .size(px(8.))
+        .flex_shrink_0()
+        .rounded_full()
+        .border_1()
+        .border_color(cx.theme().muted_foreground)
+        .when(enabled, |dot| {
+            dot.bg(cx.theme().primary).border_color(cx.theme().primary)
+        })
+}
+
+fn action_caption(actions: &[Action], cx: &App) -> Div {
+    let Some(first) = actions.first() else {
+        return row().justify_center().child(
+            Icon::empty()
+                .data(icon!("M12 5v14M5 12h14"))
+                .size(px(18.))
+                .text_color(cx.theme().muted_foreground),
+        );
+    };
+    row()
+        .gap_1()
+        .min_w_0()
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .child(Settings::action_label(first)),
+        )
+        .when(actions.len() > 1, |line| {
+            line.child(note(format!("+{}", actions.len() - 1), cx))
+        })
+}
+
 fn choose_volume_sound(settings: &mut Settings, dialog: Dialog<'_, '_>, reuse: bool) -> Result<()> {
     let current = settings.draft.wheel_edge.volume.custom_sound_path.clone();
     settings.show_dialog(
@@ -255,12 +302,12 @@ impl Settings {
         if !rules.is_empty() && self.enhance_item >= rules.len() {
             self.enhance_item = rules.len() - 1;
         }
-        let active = cx.theme().primary;
         let hover = cx.theme().accent;
         let mut left = card(cx).flex_1().min_w_0().gap_2().child(
             row()
+                .flex_wrap()
                 .justify_between()
-                .child(heading(format!("热键列表（{}）", rules.len())))
+                .child(heading(format!("热键 · {}", rules.len())))
                 .child(
                     self.diagnosis_button(
                         rules
@@ -292,11 +339,14 @@ impl Settings {
             let sel = self.enhance_item == i;
             let trigger =
                 SideShortcut::parse(&rule.keys).map_or(rule.keys.as_str(), |key| key.label());
-            let summary = rule
-                .actions
-                .first()
-                .map(Self::action_summary)
-                .unwrap_or_else(|| "无动作".into());
+            let summary = match rule.actions.as_slice() {
+                [] => None,
+                [action] if win.viewport_size().width >= px(1080.) || rule.name.is_empty() => {
+                    Some(Self::action_label(action)).filter(|label| *label != rule.name)
+                }
+                [_] => None,
+                actions => Some(format!("{} 个动作", actions.len())),
+            };
             left = left.child(
                 div()
                     .id(("hk-row", i))
@@ -322,11 +372,21 @@ impl Settings {
                                         row()
                                             .min_w_0()
                                             .child(
-                                                note(trigger.to_owned(), cx)
-                                                    .text_color(active)
+                                                compact_key(trigger.to_owned(), cx)
+                                                    .min_w_0()
                                                     .truncate(),
                                             )
-                                            .child(note(summary, cx).flex_1().min_w_0().truncate()),
+                                            .when_some(summary, |line, label| {
+                                                line.child(
+                                                    Icon::empty()
+                                                        .data(icon!("M4 12h16m-6-6 6 6-6 6"))
+                                                        .size(px(14.))
+                                                        .text_color(cx.theme().muted_foreground),
+                                                )
+                                                .child(
+                                                    note(label, cx).flex_1().min_w_0().truncate(),
+                                                )
+                                            }),
                                     )
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -338,13 +398,16 @@ impl Settings {
                                         }),
                                     ),
                             )
+                            .when(rule.actions.is_empty(), |line| {
+                                line.child(note("无动作", cx).flex_shrink_0())
+                            })
                             .child(toggle(
                                 cx,
                                 format!("hk-on-{i}"),
                                 format!("启用热键规则 {}", i + 1),
                                 rule.valid,
-                                move |s, v| {
-                                    s.draft.hotkeys.rules[i].valid = v;
+                                move |settings, enabled| {
+                                    settings.draft.hotkeys.rules[i].valid = enabled;
                                 },
                             ))
                             .child(
@@ -363,7 +426,10 @@ impl Settings {
             );
         }
 
-        let mut right = card(cx).w(px(360.)).gap_2().child(heading("编辑选中热键"));
+        if rules.is_empty() {
+            return body.child(left);
+        }
+        let mut right = card(cx).w(relative(0.50)).gap_2();
         if let Some(rule) = rules.get(self.enhance_item).cloned() {
             let idx = self.enhance_item;
             let side = SideShortcut::parse(&rule.keys);
@@ -374,7 +440,6 @@ impl Settings {
                 .position(|&key| Some(key) == side)
                 .map_or(0, |index| index + 1);
             right = right
-                .child(note("名称", cx))
                 .child(
                     self.input("热键名称", rule.name.clone(), win, cx, move |s, v| {
                         s.draft.hotkeys.rules[idx].name = v;
@@ -437,8 +502,6 @@ impl Settings {
             right = self.append_action_list_editor(right, rule.actions, win, cx, move |s| {
                 &mut s.draft.hotkeys.rules[idx].actions
             });
-        } else {
-            right = right.child(note("点击左侧「+ 新增热键」开始配置", cx));
         }
 
         body.child(row().items_start().gap_3().child(left).child(right))
@@ -628,7 +691,7 @@ impl Settings {
             .child(
                 settings_row(cx)
                     .border_t_1()
-                    .child("Ctrl + 边缘滚轮调前台应用音量")
+                    .child(row().child(kbd("Ctrl", cx)).child("滚轮调节前台音量"))
                     .child(toggle(
                         cx,
                         "we-app-volume",
@@ -642,7 +705,7 @@ impl Settings {
             .child(
                 settings_row(cx)
                     .border_t_1()
-                    .child("Shift + 边缘滚轮调亮度")
+                    .child(row().child(kbd("Shift", cx)).child("滚轮调节亮度"))
                     .child(toggle(
                         cx,
                         "we-brightness",
@@ -675,129 +738,97 @@ impl Settings {
         ];
         let idx = self.enhance_item.min(3);
         self.enhance_item = idx;
-        let active = cx.theme().primary;
-        let border = cx.theme().border;
-        let hover = cx.theme().accent;
-
-        // 虚拟显示器映射图：左右上下四块感应区直接点击切换绑定，不再堆叠边缘列表。
-        let (map_w, map_h) = (300., 184.);
-        let (strip, side_w) = (36., 44.);
-        let slots = [
-            (0., 0., side_w, map_h, "左"),
-            (map_w - side_w, 0., side_w, map_h, "右"),
-            (side_w, 0., map_w - side_w * 2., strip, "上"),
-            (side_w, map_h - strip, map_w - side_w * 2., strip, "下"),
-        ];
-        let mut left = card(cx).w(px(352.)).gap_2().child(heading("屏幕边缘映射"));
-        let mut monitor = div()
-            .relative()
-            .w(px(map_w))
-            .h(px(map_h))
-            .rounded(px(14.))
-            .overflow_hidden()
-            .border_1()
-            .border_color(border)
-            .bg(cx.theme().muted)
-            .child(
-                div()
-                    .absolute()
-                    .left(px(side_w))
-                    .top(px(strip))
-                    .w(px(map_w - side_w * 2.))
-                    .h(px(map_h - strip * 2.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("{} · {}", edges[idx].0, edges[idx].1.name)),
-                    )
-                    .child(note(
-                        format!(
-                            "上 {} / 下 {} / 按 {}",
-                            edges[idx].1.up_actions.len(),
-                            edges[idx].1.down_actions.len(),
-                            edges[idx].1.press_actions.len()
-                        ),
-                        cx,
-                    )),
-            );
-        for (i, &(x, y, w, h, label)) in slots.iter().enumerate() {
-            let selected = idx == i;
-            let bound = edges[i].1.valid;
-            monitor = monitor.child(
-                div()
-                    .id(("edge-map", i))
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(w))
-                    .h(px(h))
-                    .cursor_pointer()
-                    .bg(if selected {
-                        active.opacity(0.22)
-                    } else {
-                        Hsla::transparent_black()
-                    })
-                    .hover(move |style| {
-                        style.bg(if selected { active.opacity(0.3) } else { hover })
-                    })
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap_1()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if selected {
-                        active
-                    } else {
-                        cx.theme().foreground
-                    })
-                    .child(label)
-                    .child(div().size(px(6.)).rounded_full().bg(if bound {
-                        active
-                    } else {
-                        border
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |s, _, _, cx| {
-                            s.enhance_item = i;
-                            s.enhance_slot = 0;
-                            s.enhance_action = 0;
-                            s.clear_controls();
-                            cx.notify();
-                        }),
-                    ),
-            );
-        }
-        left = left.child(monitor);
-
-        let current = edges[idx].1.clone();
-        let migrate = legacy_volume_triplet(&current);
+        let current = &edges[idx].1;
+        let migrate = legacy_volume_triplet(current);
         let slot = self.enhance_slot.min(2);
         self.enhance_slot = slot;
-        let mut slot_tabs = segment_group(cx);
-        for (si, name) in ["向上滚动", "向下滚动", "中键按压"].into_iter().enumerate() {
-            slot_tabs = slot_tabs.child(
-                segment(cx, format!("eslot-{si}"), name, slot == si, move |s| {
-                    s.enhance_slot = si;
-                    s.enhance_action = 0;
-                    s.clear_controls();
-                    Ok(())
-                })
-                .flex_1(),
+        let bindings = [
+            (
+                "向上滚动",
+                icon!("M12 20V4m-7 7 7-7 7 7"),
+                &current.up_actions,
+            ),
+            (
+                "向下滚动",
+                icon!("M12 4v16m-7-7 7 7 7-7"),
+                &current.down_actions,
+            ),
+            (
+                "中键按压",
+                icon!("M5 10a7 7 0 0 1 14 0v4a7 7 0 0 1-14 0zM12 7v4"),
+                &current.press_actions,
+            ),
+        ];
+        let mut monitor = monitor_map(cx);
+        for (index, (left, top, width, height)) in [
+            (5., 5., 36., 178.),
+            (259., 5., 36., 178.),
+            (47., 5., 206., 28.),
+            (47., 155., 206., 28.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (label, edge) = &edges[index];
+            monitor = monitor.child(
+                visual_choice(
+                    cx,
+                    format!("edge-map-{index}"),
+                    label,
+                    index == idx,
+                    binding_dot(edge.valid, cx),
+                    move |settings| {
+                        settings.enhance_item = index;
+                        settings.enhance_slot = 0;
+                        settings.enhance_action = 0;
+                        settings.clear_controls();
+                        Ok(())
+                    },
+                )
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(width))
+                .h(px(height))
+                .bg(if index == idx {
+                    cx.theme().sidebar_accent
+                } else {
+                    cx.theme().background
+                }),
             );
         }
-        let actions = match slot {
-            0 => current.up_actions.clone(),
-            1 => current.down_actions.clone(),
-            _ => current.press_actions.clone(),
-        };
+        let mut directions = col()
+            .absolute()
+            .left(px(47.))
+            .top(px(39.))
+            .w(px(206.))
+            .gap_1();
+        for (index, (name, icon, actions)) in bindings.iter().enumerate() {
+            let caption = row()
+                .w(px(180.))
+                .text_size(px(13.))
+                .child(Icon::empty().data(icon).size(px(16.)))
+                .child(action_caption(actions, cx));
+            directions = directions.child(
+                visual_choice(
+                    cx,
+                    format!("eslot-{index}"),
+                    name,
+                    index == slot,
+                    caption,
+                    move |settings| {
+                        settings.enhance_slot = index;
+                        settings.enhance_action = 0;
+                        settings.clear_controls();
+                        Ok(())
+                    },
+                )
+                .h(px(34.))
+                .w_full(),
+            );
+        }
+        let left = monitor.child(directions);
+        let (direction, _, actions) = bindings[slot];
         let mut right = card(cx)
             .flex_1()
             .min_w_0()
@@ -805,18 +836,18 @@ impl Settings {
             .child(
                 row()
                     .justify_between()
-                    .child(heading(format!("编辑 {}", edges[idx].0)))
-                    .child(row().child(note("启用", cx)).child(toggle(
+                    .child(heading(edges[idx].0))
+                    .child(toggle(
                         cx,
                         format!("edge-on-{idx}"),
                         format!("启用{}", edges[idx].0),
                         current.valid,
                         move |settings, enabled| settings.edge_mut(idx).valid = enabled,
-                    ))),
+                    )),
             )
             .child(self.input(
                 "边缘名称",
-                current.name,
+                current.name.clone(),
                 win,
                 cx,
                 move |settings, name| {
@@ -844,8 +875,13 @@ impl Settings {
                 },
             ));
         }
-        right = right.child(slot_tabs);
-        right = self.append_action_list_editor(right, actions, win, cx, move |s| {
+        right = right.child(
+            heading(direction)
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .pt_2(),
+        );
+        right = self.append_action_list_editor(right, actions.clone(), win, cx, move |s| {
             let edge = s.edge_mut(idx);
             match slot {
                 0 => &mut edge.up_actions,
@@ -901,123 +937,57 @@ impl Settings {
         ];
         let idx = self.enhance_item.min(3);
         self.enhance_item = idx;
-        let active = cx.theme().primary;
-        let border = cx.theme().border;
-        let hover = cx.theme().accent;
-
-        // 虚拟显示器映射图：四角热点直接点击切换触发角绑定。
-        let (map_w, map_h) = (300., 184.);
-        let (hot_w, hot_h) = (122., 54.);
-        let slots = [
-            (8., 8.),
-            (map_w - hot_w - 8., 8.),
-            (8., map_h - hot_h - 8.),
-            (map_w - hot_w - 8., map_h - hot_h - 8.),
-        ];
-        let summary = corners[idx]
-            .1
-            .actions
-            .first()
-            .map(Self::action_summary)
-            .unwrap_or_else(|| "无动作".into());
-        let mut map = div()
-            .relative()
-            .w(px(map_w))
-            .h(px(map_h))
-            .rounded(px(14.))
-            .overflow_hidden()
-            .border_1()
-            .border_color(border)
-            .bg(cx.theme().muted)
-            .child(
-                div()
-                    .absolute()
-                    .left(px(0.))
-                    .right(px(0.))
-                    .top(px(68.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(corners[idx].0),
-                    )
-                    .child(note(summary, cx)),
+        let mut grid = monitor_map(cx);
+        for (index, (title, binding)) in corners.iter().enumerate() {
+            let mut caption = col().w(px(116.)).items_center().gap_1();
+            if !binding.actions.is_empty() && !binding.name.trim().is_empty() {
+                caption = caption.child(
+                    row()
+                        .w_full()
+                        .justify_center()
+                        .gap_1()
+                        .child(binding_dot(binding.valid, cx))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(binding.name.clone()),
+                        ),
+                );
+            }
+            caption = caption.child(
+                action_caption(&binding.actions, cx)
+                    .max_w(relative(1.))
+                    .text_size(px(12.))
+                    .text_color(cx.theme().muted_foreground),
             );
-        for (i, &(x, y)) in slots.iter().enumerate() {
-            let (title, binding) = &corners[i];
-            let selected = idx == i;
-            map = map.child(
-                div()
-                    .id(("corner-map", i))
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(hot_w))
-                    .h(px(hot_h))
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(if selected { active } else { border })
-                    .bg(if selected {
-                        active.opacity(0.18)
-                    } else {
-                        Hsla::transparent_black()
-                    })
-                    .hover(move |style| {
-                        style.bg(if selected {
-                            active.opacity(0.26)
-                        } else {
-                            hover
-                        })
-                    })
-                    .cursor_pointer()
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if selected {
-                                        active
-                                    } else {
-                                        cx.theme().foreground
-                                    })
-                                    .child(*title),
-                            )
-                            .child(div().size(px(6.)).rounded_full().bg(if binding.valid {
-                                active
-                            } else {
-                                border
-                            })),
-                    )
-                    .child(
-                        div()
-                            .mt_1()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(binding.name.clone()),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |s, _, _, cx| {
-                            s.enhance_item = i;
-                            s.enhance_action = 0;
-                            s.clear_controls();
-                            cx.notify();
-                        }),
-                    ),
+            grid = grid.child(
+                visual_choice(
+                    cx,
+                    format!("corner-map-{index}"),
+                    title,
+                    index == idx,
+                    caption,
+                    move |settings| {
+                        settings.enhance_item = index;
+                        settings.enhance_action = 0;
+                        settings.clear_controls();
+                        Ok(())
+                    },
+                )
+                .absolute()
+                .left(px(if index % 2 == 0 { 6. } else { 156. }))
+                .top(px(if index < 2 { 6. } else { 118. }))
+                .w(px(138.))
+                .h(px(64.))
+                .bg(if index == idx {
+                    cx.theme().sidebar_accent
+                } else {
+                    cx.theme().background
+                }),
             );
         }
-        let grid = card(cx)
-            .w(px(352.))
-            .gap_2()
-            .child(heading("触发角映射"))
-            .child(map);
 
         let current = corners[idx].1.clone();
         let mut right = card(cx)
@@ -1027,14 +997,14 @@ impl Settings {
             .child(
                 row()
                     .justify_between()
-                    .child(heading(format!("编辑 {}", corners[idx].0)))
-                    .child(row().child(note("启用", cx)).child(toggle(
+                    .child(heading(corners[idx].0))
+                    .child(toggle(
                         cx,
                         format!("hc-on-{idx}"),
                         format!("启用{}", corners[idx].0),
                         current.valid,
                         move |settings, enabled| settings.corner_mut(idx).valid = enabled,
-                    ))),
+                    )),
             )
             .child(self.input(
                 "触发角名称",
@@ -1108,7 +1078,7 @@ impl Settings {
                 settings_group(cx)
                     .child(
                         settings_row(cx)
-                            .child("Alt + 左键任意处拖动窗口")
+                            .child(row().child(keycaps("Alt+左键", cx)).child("拖动窗口"))
                             .child(toggle(
                                 cx,
                                 "winenh-drag",
@@ -1122,7 +1092,7 @@ impl Settings {
                     .child(
                         settings_row(cx)
                             .border_t_1()
-                            .child("Alt + 右键任意处调整窗口大小")
+                            .child(row().child(keycaps("Alt+右键", cx)).child("调整窗口大小"))
                             .child(toggle(
                                 cx,
                                 "winenh-resize",
@@ -1150,7 +1120,7 @@ impl Settings {
                     .child(
                         settings_row(cx)
                             .border_t_1()
-                            .child("自然滚动方向（反转滚轮）")
+                            .child("反转滚轮方向")
                             .child(toggle(
                                 cx,
                                 "winenh-nat",
@@ -1295,21 +1265,16 @@ impl Settings {
         mut_list: impl Fn(&mut Self) -> &mut Vec<Action> + Copy + 'static,
     ) -> Div {
         let len = actions.len();
-        let mut bar = row().flex_wrap().gap_1().child(note("动作列表", cx));
-        for ai in 0..len {
-            bar = bar.child(pill_chip(
+        let mut bar = row().flex_wrap().gap_1();
+        if len > 1 {
+            container = container.child(Self::action_tabs(
+                &actions,
+                self.enhance_action.min(len - 1),
+                |settings, index| settings.enhance_action = index,
                 cx,
-                format!("eact-{ai}"),
-                format!("#{}", ai + 1),
-                self.enhance_action == ai,
-                move |s| {
-                    s.enhance_action = ai;
-                    s.clear_controls();
-                    Ok(())
-                },
             ));
         }
-        bar = bar.child(button(cx, "eact-add", "+ 动作", move |s| {
+        bar = bar.child(button(cx, "eact-add", "添加动作", move |s| {
             let list = mut_list(s);
             list.push(Action::SendKeys {
                 keys: "Ctrl+C".into(),
@@ -1342,7 +1307,7 @@ impl Settings {
                     .child(bar)
                     .child(self.action_editor(actions[cur].clone(), win, cx));
         } else {
-            container = container.child(bar).child(note("未配置动作", cx));
+            container = container.child(bar);
         }
         container
     }

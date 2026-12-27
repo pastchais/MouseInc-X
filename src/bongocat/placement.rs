@@ -16,6 +16,19 @@ pub(super) struct Screen {
     primary: bool,
 }
 
+impl PetPosition {
+    pub(crate) fn percentages(self, options: &PetConfig) -> (u8, u8) {
+        match self {
+            Self::TopLeft => (0, 0),
+            Self::TopRight => (100, 0),
+            Self::BottomLeft => (0, 100),
+            Self::BottomRight => (100, 100),
+            Self::Center => (50, 50),
+            Self::Free => (options.x_percent, options.y_percent),
+        }
+    }
+}
+
 impl Screen {
     pub(super) fn selected(monitor: &str) -> Result<Self> {
         if monitor.is_empty() {
@@ -52,14 +65,7 @@ impl Screen {
 
     fn origin(&self, bounds: OverlayWindowBounds, options: &PetConfig) -> (i32, i32) {
         let (width, height) = self.remaining(bounds);
-        let (horizontal, vertical) = match options.position {
-            PetPosition::TopLeft => (0, 0),
-            PetPosition::TopRight => (100, 0),
-            PetPosition::BottomLeft => (0, 100),
-            PetPosition::BottomRight => (100, 100),
-            PetPosition::Center => (50, 50),
-            PetPosition::Free => (options.x_percent, options.y_percent),
-        };
+        let (horizontal, vertical) = options.position.percentages(options);
         (
             self.work.left + (width * i32::from(horizontal) + 50) / 100,
             self.work.top + (height * i32::from(vertical) + 50) / 100,
