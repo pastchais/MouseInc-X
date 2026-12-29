@@ -144,6 +144,7 @@ impl Settings {
             ),
             ("mouseinc_delete_gesture_rule", "删除手势规则"),
             ("mouseinc_export_gesture_gif", "手势轨迹导出 GIF"),
+            ("mouseinc_list_hotkeys", "全局热键查询"),
             ("mouseinc_get_clipboard_history / clear", "剪贴板历史读写"),
             (
                 "mouseinc_list_windows / window_control_background",

@@ -7,6 +7,8 @@
 *.res
 *.exe.sha256
 MouseInc-X.backups/
+*.exe.previous
+*.exe.previous.sha256
 
 # Local development and audit files
 /.serena/
@@ -16,11 +18,15 @@ MouseInc-X.backups/
 /tmp-audit/
 /tmp-setup/
 /docs/*-PLAN.md
+/docs/*-PLAN-V*.md
 /prototype/
 
 # Personal settings, logs and exports
 MouseInc.json
 MouseInc-X.json*
+.backups/
+.settings.redirect*
+/exports/gestures/
 /logs/
 /backups/
 *.log

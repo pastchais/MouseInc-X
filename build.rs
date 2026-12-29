@@ -323,14 +323,15 @@ fn main() {
         return;
     }
 
-    println!("cargo:rerun-if-changed=version.rc");
+    let version_resource = "packaging/version.rc";
+    println!("cargo:rerun-if-changed={version_resource}");
     let version = [
         concat!("MX_VERSION=\"", env!("CARGO_PKG_VERSION"), "\""),
         concat!("MX_MAJOR=", env!("CARGO_PKG_VERSION_MAJOR")),
         concat!("MX_MINOR=", env!("CARGO_PKG_VERSION_MINOR")),
         concat!("MX_PATCH=", env!("CARGO_PKG_VERSION_PATCH")),
     ];
-    embed_resource::compile_for("version.rc", ["MouseInc-X"], version)
+    embed_resource::compile_for(version_resource, ["MouseInc-X"], version)
         .manifest_required()
         .expect("failed to embed Windows file version");
 
