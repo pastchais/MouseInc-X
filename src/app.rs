@@ -77,7 +77,7 @@ fn core_identity(path: &std::path::Path) -> Result<HSTRING> {
     )))
 }
 
-fn find_settings_window(path: &std::path::Path) -> Result<Option<HWND>> {
+fn find_settings_window(path: &std::path::Path) -> Result<Option<(HWND, u32)>> {
     struct Search {
         key: HSTRING,
         found: Option<HWND>,
@@ -94,8 +94,31 @@ fn find_settings_window(path: &std::path::Path) -> Result<Option<HWND>> {
         found: None,
     };
     unsafe { EnumWindows(Some(find_identity), LPARAM((&raw mut search) as isize))? };
-    Ok(search.found)
+    let Some(hwnd) = search.found else {
+        return Ok(None);
+    };
+    Ok(settings_window_pid(hwnd, &search.key)?.map(|pid| (hwnd, pid)))
 }
+
+fn settings_window_pid(hwnd: HWND, identity: &HSTRING) -> Result<Option<u32>> {
+    let pid = context::window_pid(hwnd);
+    let marker = unsafe { GetPropW(hwnd, identity) };
+    if pid == 0 || marker.is_invalid() {
+        return Ok(None);
+    }
+    ensure!(marker.0 as usize == pid as usize, "设置中心身份校验失败");
+    let owner = context::query_process_path_by_pid(pid);
+    if unsafe { GetPropW(hwnd, identity) } != marker || context::window_pid(hwnd) != pid {
+        return Ok(None);
+    }
+    let owner = owner?;
+    ensure!(
+        config::storage::paths_equal(std::path::Path::new(&owner), &std::env::current_exe()?),
+        "设置中心程序路径与常驻核心不一致"
+    );
+    Ok(Some(pid))
+}
+
 thread_local! {
     static RESTART: u32 = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     static FULLSCREEN_OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
@@ -451,23 +474,44 @@ impl SettingsLaunchState {
         window_ready: bool,
         module: Option<ModuleId>,
     ) -> SettingsLaunchAction {
+        if module.is_some() {
+            self.pending_module = module;
+        }
         if window_ready {
-            if let Some(module) = module {
-                self.pending_module = None;
-                return SettingsLaunchAction::Forward(module);
-            }
             return self
                 .pending_module
                 .take()
                 .map_or(SettingsLaunchAction::Focus, SettingsLaunchAction::Forward);
         }
         if launcher_running {
-            if module.is_some() {
-                self.pending_module = module;
-            }
             return SettingsLaunchAction::Wait;
         }
-        SettingsLaunchAction::Spawn(module.or_else(|| self.pending_module.take()))
+        SettingsLaunchAction::Spawn(self.pending_module.take())
+    }
+
+    fn deliver_pending(&mut self, path: &std::path::Path) -> Result<()> {
+        if self.pending_module.is_some()
+            && let Some((hwnd, _)) = find_settings_window(path)?
+        {
+            self.forward(hwnd, None)?;
+        }
+        Ok(())
+    }
+
+    fn forward(&mut self, hwnd: HWND, module: Option<ModuleId>) -> Result<()> {
+        let SettingsLaunchAction::Forward(id) = self.request(false, true, module) else {
+            return Ok(());
+        };
+        #[cfg(feature = "settings-ui")]
+        if let Err(error) = crate::settings::request_module(hwnd, id) {
+            if context::window_pid(hwnd) != 0 {
+                return Err(error);
+            }
+            self.pending_module = Some(id);
+        }
+        #[cfg(not(feature = "settings-ui"))]
+        let _ = (hwnd, id);
+        Ok(())
     }
 }
 
@@ -1663,29 +1707,22 @@ impl App {
         action
     }
 
-    fn discover_settings_window(&mut self) -> Result<bool> {
-        let hwnd = find_settings_window(&self.path)?;
-        let Some(hwnd) = hwnd else {
-            return Ok(false);
+    fn discover_settings_window(&mut self) -> Result<Option<HWND>> {
+        self.settings_window = None;
+        let Some((hwnd, pid)) = find_settings_window(&self.path)? else {
+            return Ok(None);
         };
-        let identity = settings_identity(&self.path)?;
-        let marker = unsafe { GetPropW(hwnd, &identity) };
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        ensure!(pid != 0, "无法获取设置中心进程");
-        ensure!(marker.0 as usize == pid as usize, "设置中心身份校验失败");
-        let owner = context::process_path(hwnd)?;
-        ensure!(
-            config::storage::paths_equal(std::path::Path::new(&owner), &std::env::current_exe()?),
-            "设置中心程序路径与常驻核心不一致"
-        );
         if self.settings_pid != Some(pid) {
-            let handle = unsafe {
+            let handle = match unsafe {
                 OpenProcess(
                     PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
                     false,
                     pid,
-                )?
+                )
+            } {
+                Ok(handle) => handle,
+                Err(_) if context::window_pid(hwnd) != pid => return Ok(None),
+                Err(error) => return Err(error.into()),
             };
             if let Some(previous) = self.settings_process.replace(handle) {
                 unsafe {
@@ -1695,31 +1732,7 @@ impl App {
         }
         self.settings_window = Some(hwnd);
         self.settings_pid = Some(pid);
-        if let Some(id) = self.settings_launch.pending_module.take() {
-            #[cfg(feature = "settings-ui")]
-            crate::settings::request_module(hwnd, id)?;
-            #[cfg(not(feature = "settings-ui"))]
-            let _ = id;
-        }
-        Ok(true)
-    }
-
-    fn deliver_pending_settings_module(&mut self) -> Result<()> {
-        if !self.discover_settings_window()? {
-            return Ok(());
-        }
-        let SettingsLaunchAction::Forward(id) = self.settings_launch.request(false, true, None)
-        else {
-            return Ok(());
-        };
-        #[cfg(feature = "settings-ui")]
-        {
-            let hwnd = self.settings_window.expect("discovered settings HWND");
-            crate::settings::request_module(hwnd, id)?;
-        }
-        #[cfg(not(feature = "settings-ui"))]
-        let _ = id;
-        Ok(())
+        Ok(Some(hwnd))
     }
 
     fn open_settings(&mut self, module: Option<ModuleId>) -> Result<()> {
@@ -1727,18 +1740,8 @@ impl App {
             self.report_settings_issue(format!("无法查询设置中心状态，核心保持运行：{error:#}"));
             return Ok(());
         }
-        if self.discover_settings_window()? {
-            let action = self.settings_launch.request(false, true, module);
-            if let SettingsLaunchAction::Forward(id) = action {
-                #[cfg(feature = "settings-ui")]
-                {
-                    let hwnd = self.settings_window.expect("discovered settings HWND");
-                    crate::settings::request_module(hwnd, id)?;
-                }
-                #[cfg(not(feature = "settings-ui"))]
-                let _ = id;
-            }
-            let hwnd = self.settings_window.expect("discovered settings HWND");
+        if let Some(hwnd) = self.discover_settings_window()? {
+            self.settings_launch.forward(hwnd, module)?;
             unsafe {
                 if IsIconic(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -1747,10 +1750,12 @@ impl App {
             }
             return Ok(());
         }
-        if self.settings_child.is_some() {
-            let _ = self.settings_launch.request(true, false, module);
+        let SettingsLaunchAction::Spawn(module) =
+            self.settings_launch
+                .request(self.settings_child.is_some(), false, module)
+        else {
             return Ok(());
-        }
+        };
         let mut command = std::process::Command::new(std::env::current_exe()?);
         command.arg("--settings").arg("--config").arg(&self.path);
         if let Some(id) = module {
@@ -1761,9 +1766,6 @@ impl App {
         self.settings_shutdown = false;
         self.settings_close_posted = false;
         self.settings_shutdown_reported = false;
-        if module.is_some() {
-            self.settings_launch.pending_module = module;
-        }
         Ok(())
     }
     fn poll_settings_child(&mut self) -> Result<SettingsExitAction> {
@@ -1792,11 +1794,15 @@ impl App {
         }
         let window_closed = self
             .settings_window
-            .is_none_or(|hwnd| !unsafe { IsWindow(Some(hwnd)) }.as_bool());
-        if self.settings_child.is_none()
-            && window_closed
+            .is_none_or(|hwnd| Some(context::window_pid(hwnd)) != self.settings_pid);
+        if window_closed
+            && self
+                .settings_child
+                .as_ref()
+                .is_none_or(|child| Some(child.id()) == self.settings_pid)
             && let Some(handle) = self.settings_process.take()
         {
+            self.settings_pid = None;
             unsafe {
                 let _ = CloseHandle(handle);
             }
@@ -1805,6 +1811,7 @@ impl App {
         if window_closed {
             self.settings_window = None;
             self.settings_close_posted = false;
+            self.settings_launch.pending_module = None;
         }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), SETTINGS_SHUTDOWN_TIMER);
@@ -1859,7 +1866,10 @@ impl App {
             SettingsExitAction::KeepCoreRunning | SettingsExitAction::QuitCore => return Ok(()),
             SettingsExitAction::Wait => {}
         }
-        if !found_settings && self.settings_child.is_none() && self.settings_process.is_none() {
+        if found_settings.is_none()
+            && self.settings_child.is_none()
+            && self.settings_process.is_none()
+        {
             unsafe { PostQuitMessage(0) };
             return Ok(());
         }
@@ -2126,7 +2136,9 @@ impl App {
         let mut msg = MSG::default();
         loop {
             self.poll_settings_child_or_wait();
-            if let Err(error) = self.deliver_pending_settings_module() {
+            if !self.settings_shutdown
+                && let Err(error) = self.settings_launch.deliver_pending(&self.path)
+            {
                 self.report_settings_issue(format!("无法转发设置中心模块请求：{error:#}"));
             }
             if IPC_PENDING.replace(HWND::default()) == self.hwnd {
@@ -2602,7 +2614,7 @@ mod settings_lifecycle_tests {
             "helper process path differs"
         );
         ensure!(
-            find_settings_window(&path)? == Some(helper_hwnd),
+            find_settings_window(&path)? == Some((helper_hwnd, helper.0.id())),
             "core enumeration did not find helper HWND"
         );
         let worker_path = path.clone();
